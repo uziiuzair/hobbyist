@@ -50,6 +50,12 @@ export interface CaddyRoute {
   // Where matched requests are reverse-proxied to, e.g. "127.0.0.1:7432"
   // for the daemon's own loopback API port.
   upstream: string
+  // Headers Caddy sets on every request it forwards on this route,
+  // replacing any value the client sent. Studio's route uses this to carry
+  // the front door secret (studio/routes.ts FRONT_DOOR_HEADER), which is how
+  // the daemon tells a request Caddy forwarded from one that reached the
+  // loopback port directly.
+  requestHeaders?: Record<string, string>
 }
 
 // The catch-all. One route, appended after every host-matched route, with no
@@ -109,6 +115,15 @@ function buildConfig(routes: Map<string, CaddyRoute>, fallback: CaddyFallback | 
       {
         handler: 'reverse_proxy',
         upstreams: [{ dial: route.upstream }],
+        ...(route.requestHeaders === undefined
+          ? {}
+          : {
+              headers: {
+                request: {
+                  set: Object.fromEntries(Object.entries(route.requestHeaders).map(([name, value]) => [name, [value]])),
+                },
+              },
+            }),
       },
     ],
   }))

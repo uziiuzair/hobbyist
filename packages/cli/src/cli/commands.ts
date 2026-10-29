@@ -1965,6 +1965,12 @@ export async function cmdStudioPasswd(io: Io, paths: Paths): Promise<number> {
   // keep in sync with that one.
   await setOperatorPassword(paths, first)
   io.out('studio operator password set.')
+  // Said out loud because rotating the password is the documented recovery
+  // from a leaked one, and the two credentials behave differently: a session
+  // is bound to the password it logged in with (studio/routes.ts
+  // currentCredential), while an API token is its own credential (ADR 0018).
+  io.out('every studio browser session has ended. api tokens still work: list them with')
+  io.out('`hobby token ls` and revoke any you no longer trust with `hobby token rm`.')
   return 0
 }
 

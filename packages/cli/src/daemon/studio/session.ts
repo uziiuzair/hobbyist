@@ -31,9 +31,10 @@ function cookieAttributes(maxAgeSeconds: number): string {
   // mitigation for a stored-XSS bug anywhere in Studio's own UI stealing it.
   // Secure: the browser refuses to send it over plain HTTP, so a
   // man-in-the-middle on the network never sees it in transit either.
-  // SameSite=Strict: the browser never attaches it to a request that did not
-  // originate from Studio's own origin, which is the mitigation for CSRF
-  // against every state-changing route this cookie authenticates.
+  // SameSite=Strict: the browser does not attach it to a request started by
+  // another site. That is site, not origin: other ports on the same host and
+  // sibling subdomains are the same site and do get the cookie, so this is
+  // not the CSRF defence. routes.ts refuseCrossOrigin is.
   return `Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${maxAgeSeconds}`
 }
 
@@ -96,6 +97,9 @@ const ABSOLUTE_TIMEOUT_MS = 30 * 24 * 60 * 60 * 1000
 interface SessionRecord {
   readonly issuedAt: number
   lastUsedAt: number
+  // The stored operator credential this session logged in with. A session
+  // presented against a different one is dead: see verify().
+  readonly credential: string
 }
 
 // One operator, so at most a handful of concurrent sessions (a few browser
@@ -107,10 +111,10 @@ export class SessionStore {
   // Injectable so a test can drive expiry without sleeping for twelve hours.
   constructor(private readonly now: () => number = Date.now) {}
 
-  issue(): string {
+  issue(credential = ''): string {
     const token = randomBytes(TOKEN_BYTES).toString('base64url')
     const at = this.now()
-    this.tokens.set(token, { issuedAt: at, lastUsedAt: at })
+    this.tokens.set(token, { issuedAt: at, lastUsedAt: at, credential })
     return token
   }
 
@@ -137,7 +141,10 @@ export class SessionStore {
   // length check (timingSafeEqual throws on a length mismatch rather than
   // returning false, which decodeToken's length check exists to avoid ever
   // triggering).
-  verify(token: string): boolean {
+  // `credential` is the operator credential as stored right now. A session
+  // issued under an earlier one is revoked here, which is how changing the
+  // password ends every session without the daemon being signalled.
+  verify(token: string, credential = ''): boolean {
     const candidate = decodeToken(token)
     if (candidate === null) {
       return false
@@ -164,6 +171,10 @@ export class SessionStore {
     // it forever simply by using it.
     const record = this.tokens.get(matched)
     if (record === undefined) {
+      return false
+    }
+    if (record.credential !== credential) {
+      this.tokens.delete(matched)
       return false
     }
     record.lastUsedAt = at

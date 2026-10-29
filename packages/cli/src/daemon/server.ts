@@ -13,6 +13,7 @@
 // order that teardown happens in is deliberate: see performShutdown below.
 
 import { execFile } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { chmod, rm } from 'node:fs/promises'
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
@@ -30,7 +31,7 @@ import { startHibernator } from './hibernator.js'
 import { startQueueEndpoint } from './queue-endpoint.js'
 import { drainableQueues, queueDeliverFn, queueStateOf } from './queues.js'
 import { handleRequest } from './routes.js'
-import { createStudioApp } from './studio/routes.js'
+import { createStudioApp, FRONT_DOOR_HEADER } from './studio/routes.js'
 import { parseTailscaleIp } from './tailnet.js'
 
 const execFileAsync = promisify(execFile)
@@ -444,6 +445,15 @@ export async function startDaemon(
   await listen(socketServer, opts.socketPath)
   await chmod(opts.socketPath, SOCKET_MODE)
 
+  // Proof that a request on the studio listener came through the managed
+  // Caddy. Caddy sets it on the studio route (below) and overwrites whatever
+  // a client sent, so only a request Caddy forwarded carries it, and only
+  // such a request may name its client in X-Forwarded-For. Peer addresses
+  // cannot make this distinction: Caddy uses host networking, and on Docker
+  // Desktop and OrbStack every container reaches host loopback too. Fresh
+  // per daemon start, held only in memory, because the route is re-pushed on
+  // every start anyway.
+  const frontDoorSecret = randomBytes(32).toString('base64url')
   let tcpServer: http.Server | null = null
   if (opts.apiPort !== null) {
     // Wrapped in createStudioApp, unlike the unix socket above: this is the
@@ -454,7 +464,7 @@ export async function startDaemon(
     // permissions remain its whole authentication story, exactly as task 4
     // built it, and createApp's own tests keep asserting that with no
     // studio code in the loop at all.
-    const studioApp = createStudioApp(ctx, app)
+    const studioApp = createStudioApp(ctx, app, { frontDoorSecret })
     tcpServer = http.createServer(studioApp)
     // 127.0.0.1 only, never 0.0.0.0: this is a database control plane that
     // is unauthenticated on this listener only in the sense that the unix
@@ -581,6 +591,7 @@ export async function startDaemon(
               id: 'hobby-studio',
               host: ctx.config.caddyStudioHost,
               upstream: `127.0.0.1:${opts.apiPort}`,
+              requestHeaders: { [FRONT_DOOR_HEADER]: frontDoorSecret },
             })
           } else if (ctx.config.caddyStudioHost !== null) {
             console.error(

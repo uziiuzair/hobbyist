@@ -232,6 +232,32 @@ test('addRoute posts the expected admin API payload for a new route', async () =
   ])
 })
 
+test('a route with request headers has Caddy set them, overwriting anything the client sent', async () => {
+  const runtime = createFakeRuntime()
+  const { fetchFn, calls } = fakeFetch()
+  const manager = createCaddyManager(runtime, { adminPort: 2019, fetchFn })
+
+  await manager.addRoute({
+    id: 'studio',
+    host: 'studio.local',
+    upstream: '127.0.0.1:7432',
+    requestHeaders: { 'X-Hobby-Front-Door': 'secret' },
+  })
+
+  const call = calls[0]
+  assert.ok(call !== undefined)
+  const body = JSON.parse(call.init.body as string) as {
+    apps: { http: { servers: { hobby: { routes: Array<{ handle: unknown[] }> } } } }
+  }
+  assert.deepEqual(body.apps.http.servers.hobby.routes[0]?.handle, [
+    {
+      handler: 'reverse_proxy',
+      upstreams: [{ dial: '127.0.0.1:7432' }],
+      headers: { request: { set: { 'X-Hobby-Front-Door': ['secret'] } } },
+    },
+  ])
+})
+
 test('addRoute is idempotent by id: adding the same id twice replaces, not duplicates', async () => {
   const runtime = createFakeRuntime()
   const { fetchFn, calls } = fakeFetch()
