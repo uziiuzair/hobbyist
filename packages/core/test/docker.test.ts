@@ -46,8 +46,10 @@ function sampleSpec(): ContainerSpec {
 
 test('ensureCreated issues docker create with the exact expected argv when absent', async () => {
   const calls: RecordedCall[] = []
-  const exec: ExecFn = async (cmd, args) => {
+  let createEnv: Record<string, string> | undefined
+  const exec: ExecFn = async (cmd, args, opts) => {
     calls.push({ cmd, args })
+    if (args[0] === 'create') createEnv = opts?.env
     if (args[0] === 'inspect') {
       throw notFoundError('Error: No such object: hobby-blog-primary')
     }
@@ -72,8 +74,11 @@ test('ensureCreated issues docker create with the exact expected argv when absen
       'create',
       '--name',
       'hobby-blog-primary',
+      // By name only. The value travels in the docker client's environment
+      // (asserted below), never on argv, where `ps` would show the superuser
+      // password to every local user.
       '-e',
-      'POSTGRES_PASSWORD=secret',
+      'POSTGRES_PASSWORD',
       // With an explicit loopback bind address, never a bare
       // "15432:5432": that shorthand means 0.0.0.0 and publishes the
       // database on every interface, reachable by anyone who can route to
@@ -90,6 +95,35 @@ test('ensureCreated issues docker create with the exact expected argv when absen
       'postgres:18-alpine',
     ],
   })
+  assert.deepEqual(createEnv, { POSTGRES_PASSWORD: 'secret' })
+  assert.ok(!calls.some((call) => call.args.some((arg) => arg.includes('secret'))), 'no secret on any argv')
+})
+
+test('a container variable the docker client reads for itself stays on argv', async () => {
+  let createArgs: string[] = []
+  let createEnv: Record<string, string> | undefined
+  const exec: ExecFn = async (_cmd, args, opts) => {
+    if (args[0] === 'inspect') {
+      throw notFoundError('Error: No such object: hobby-blog-primary')
+    }
+    if (args[0] === 'create') {
+      createArgs = args
+      createEnv = opts?.env
+    }
+    return { stdout: '[{}]\n', stderr: '' }
+  }
+
+  const runtime = createDockerRuntime(exec)
+  await runtime.ensureCreated({
+    ...sampleSpec(),
+    env: { PATH: '/app/bin', DOCKER_HOST: 'tcp://elsewhere:2375', API_KEY: 'k' },
+  })
+
+  // Putting these in the client's environment would repoint the client.
+  assert.ok(createArgs.includes('PATH=/app/bin'))
+  assert.ok(createArgs.includes('DOCKER_HOST=tcp://elsewhere:2375'))
+  assert.ok(createArgs.includes('API_KEY') && !createArgs.includes('API_KEY=k'))
+  assert.deepEqual(createEnv, { API_KEY: 'k' })
 })
 
 test('ensureCreated publishes every port on loopback unless the spec names an address', async () => {

@@ -435,7 +435,7 @@ test('POST /studio/login with the right password succeeds and sets a session coo
     })
     assert.equal(res.status, 200)
     const setCookie = res.headers.get('set-cookie') as string
-    assert.match(setCookie, /^hobby_studio_session=/)
+    assert.match(setCookie, /^__Host-hobby_studio_session=/)
     assert.match(setCookie, /HttpOnly/)
     assert.match(setCookie, /Secure/)
     assert.match(setCookie, /SameSite=Strict/)

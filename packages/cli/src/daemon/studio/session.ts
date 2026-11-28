@@ -16,7 +16,14 @@ import type { IncomingMessage } from 'node:http'
 // that need escaping.
 const TOKEN_BYTES = 32
 
-export const SESSION_COOKIE_NAME = 'hobby_studio_session'
+// The `__Host-` prefix is enforced by the browser: a cookie with this name is
+// only accepted with Secure, Path=/ and no Domain attribute, all of which
+// cookieAttributes below already sets. What it buys: an app deployed on a
+// sibling hostname (`<resource>.<project>.<domain>`, same site as Studio)
+// cannot plant a `Domain=<domain>` cookie of this name that the browser would
+// then send to Studio ahead of the real one, which locked the operator out
+// until they cleared cookies.
+export const SESSION_COOKIE_NAME = '__Host-hobby_studio_session'
 
 // An upper bound on how long a browser is asked to hold on to the cookie.
 // This is not a session lifetime: SessionStore has no expiry of its own (see
