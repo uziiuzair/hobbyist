@@ -613,6 +613,54 @@ function refuseCrossOrigin(req: IncomingMessage, res: ServerResponse): boolean {
   return false
 }
 
+// The names this listener answers to. A DNS rebinding page points its own
+// hostname at 127.0.0.1, so its requests arrive here same-origin as far as the
+// browser and refuseCrossOrigin below can tell (Origin and Host agree, both
+// are the attacker's name), and reached the login route to guess the operator
+// password. The one thing such a page cannot do is send a Host it does not
+// own: so anything but a name this box is actually reached by is refused,
+// before any route runs and before a throttle slot is spent.
+//
+// Loopback, the published Studio host, this machine's tailnet name (how
+// `tailscale serve` reaches it), and whatever the operator added with
+// HOBBY_STUDIO_HOSTS for a reverse proxy of their own. A request that came
+// through the managed Caddy needs no check: Caddy only routes the Studio host
+// here.
+const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]'])
+
+function hostnameOf(host: string | undefined): string | null {
+  if (host === undefined || host.length === 0) {
+    return null
+  }
+  try {
+    return new URL(`http://${host}`).hostname.toLowerCase()
+  } catch {
+    return null
+  }
+}
+
+async function refuseUnknownHost(ctx: DaemonContext, req: IncomingMessage, res: ServerResponse): Promise<boolean> {
+  if (cameThroughFrontDoor(req, stateFor(ctx).frontDoorSecret)) {
+    return false
+  }
+  const hostname = hostnameOf(req.headers.host)
+  if (hostname !== null) {
+    if (LOOPBACK_HOSTNAMES.has(hostname)) return false
+    if (ctx.config.caddyStudioHost !== null && hostname === ctx.config.caddyStudioHost.toLowerCase()) return false
+    if (ctx.config.studioHosts?.includes(hostname) === true) return false
+    const tailnet = await ctx.detectTailnet?.().catch(() => null)
+    if (typeof tailnet === 'string' && hostname === tailnet.toLowerCase()) return false
+  }
+  sendJson(res, 421, {
+    error: {
+      code: 'forbidden',
+      message: 'studio is not served under this hostname',
+      hint: 'reach it by the address `hobby studio` prints, or add this hostname to HOBBY_STUDIO_HOSTS on the box',
+    },
+  })
+  return true
+}
+
 function sameHost(origin: string, host: string | undefined): boolean {
   if (host === undefined) {
     return false
@@ -643,6 +691,9 @@ async function handle(
   next: (req: IncomingMessage, res: ServerResponse) => void,
   studioDistDir: string
 ): Promise<void> {
+  if (await refuseUnknownHost(ctx, req, res)) {
+    return
+  }
   if (refuseCrossOrigin(req, res)) {
     return
   }

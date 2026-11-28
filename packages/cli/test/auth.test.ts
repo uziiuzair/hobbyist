@@ -850,6 +850,58 @@ test('parallel wrong logins from one source are throttled, not all verified', as
   })
 })
 
+// A DNS rebinding page reaches this listener with its own hostname in Host
+// (and a matching Origin, so the cross-origin check passes). It must not get
+// as far as a login attempt.
+function rawStatus(baseUrl: string, method: string, path: string, headers: Record<string, string>, body?: string): Promise<number> {
+  const url = new URL(baseUrl)
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({ host: url.hostname, port: url.port, method, path, headers }, (res) => {
+      res.resume()
+      res.on('end', () => resolve(res.statusCode ?? 0))
+    })
+    req.on('error', reject)
+    req.end(body)
+  })
+}
+
+test('a request under a hostname this box is not reached by is refused before any route runs', async () => {
+  const ctx = buildContext()
+  await setOperatorPassword(ctx.paths, 'correct horse battery staple')
+
+  await withStudioServer(ctx, async (baseUrl) => {
+    const port = new URL(baseUrl).port
+    const login = JSON.stringify({ password: 'correct horse battery staple' })
+    const rebound = { host: `evil.example:${port}`, origin: `http://evil.example:${port}`, 'content-type': 'application/json' }
+
+    // The right password, under the wrong name: refused, not signed in.
+    assert.equal(await rawStatus(baseUrl, 'POST', '/studio/login', rebound, login), 421)
+    assert.equal(await rawStatus(baseUrl, 'GET', '/v1/health', { host: 'evil.example' }), 421)
+    assert.equal(await rawStatus(baseUrl, 'GET', '/', { host: 'evil.example' }), 421)
+
+    // And it spent no throttle slot: a real login straight after still works.
+    assert.equal((await call(baseUrl, 'POST', '/studio/login', { body: { password: 'correct horse battery staple' } })).status, 200)
+
+    for (const host of [`localhost:${port}`, `127.0.0.1:${port}`, `[::1]:${port}`]) {
+      assert.equal(await rawStatus(baseUrl, 'GET', '/v1/health', { host }), 200, host)
+    }
+  })
+})
+
+test('the studio host, the tailnet name and HOBBY_STUDIO_HOSTS entries are answered', async () => {
+  const ctx = buildContext()
+  ctx.config.caddyStudioHost = 'studio.example.com'
+  ctx.config.studioHosts = ['hobby.internal']
+  ctx.detectTailnet = async () => 'box.tail1234.ts.net'
+
+  await withStudioServer(ctx, async (baseUrl) => {
+    for (const host of ['studio.example.com', 'Hobby.Internal:8443', 'box.tail1234.ts.net']) {
+      assert.equal(await rawStatus(baseUrl, 'GET', '/v1/health', { host }), 200, host)
+    }
+    assert.equal(await rawStatus(baseUrl, 'GET', '/v1/health', { host: 'studio.example.com.evil.example' }), 421)
+  })
+})
+
 test('X-Forwarded-For is ignored unless the request came through the managed Caddy', async () => {
   const ctx = buildContext()
   await setOperatorPassword(ctx.paths, 'correct horse battery staple')

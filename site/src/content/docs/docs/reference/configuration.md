@@ -61,6 +61,8 @@ Start the daemon from the directory holding your `hobby.json`.
 | `caddyEnabled` | `HOBBY_CADDY_ENABLED` | `false` | Whether the Caddy front door runs at all. Only `1` or `true` turns it on; anything else is false |
 | `caddyAdminPort` | `HOBBY_CADDY_ADMIN_PORT` | `2019` | Caddy's admin API, on `127.0.0.1`. The daemon writes `$HOBBY_HOME/caddy/Caddyfile` holding only `admin 127.0.0.1:<port>` and mounts it into the container, so the port is honoured on every start. A `hobby-caddy` container created by a daemon older than this (issue #132) still has Caddy's default, 2019: `docker rm -f hobby-caddy` once and start the daemon again |
 | `caddyStudioHost` | `HOBBY_CADDY_STUDIO_HOST` | `null` | The public hostname for Studio. `null` publishes no Studio route |
+| (environment only) | `HOBBY_STUDIO_HOSTS` | none | Extra hostnames Studio answers to, comma-separated. Studio already answers on loopback, `caddyStudioHost` and this machine's tailnet name, and refuses any other `Host` with a 421. Set this if you put your own reverse proxy or tunnel in front of it |
+| (environment only) | `HOBBY_PROXY_CORS_ORIGINS` | none | Browser origins allowed to call the proxy's `/sql` and WebSocket endpoints, comma-separated and exact (`https://app.example.com`). A request from any other page in a browser is refused. Server-side use of the serverless driver sends no `Origin` and is unaffected. Read when the proxy process starts, so it takes `hobby daemon stop` and a start to change |
 
 Every numeric variable is validated by name (`envInteger`): a value that is
 not a whole number in range stops the daemon with a message naming the
