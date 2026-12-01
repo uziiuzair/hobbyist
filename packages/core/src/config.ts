@@ -32,6 +32,10 @@ export interface Paths {
   socketPath: string
   projectsDir: string
   configPath: string
+  // What `hobby setup` recorded about this box (box-config.ts). Not the
+  // project file above: that one is found by walking up from a working
+  // directory, this one belongs to the machine.
+  boxConfigPath: string
   // The resource's own directory, holding whichever parts its kind uses.
   resourceDir(project: string, resource: string): string
   resourcePath(project: string, resource: string, part: ResourcePart): string
@@ -46,6 +50,7 @@ export function resolvePaths(env: NodeJS.ProcessEnv = process.env): Paths {
     socketPath: join(home, 'hobby.sock'),
     projectsDir,
     configPath: join(home, 'hobby.json'),
+    boxConfigPath: join(home, 'config.json'),
     resourceDir(project: string, resource: string): string {
       return join(projectsDir, project, resource)
     },
