@@ -49,6 +49,34 @@ with `daemon` null when nothing answered or the daemon predates the
 
 ## Host and daemon
 
+### `hobby setup [--no-org | --org <name> --addressing <tailnet|domain|local> [--hostname <name>]]`
+
+The first-run wizard, and the command to change its answers later. It asks
+whether this box should have an Organization and, if so, how the box is
+reached: over Tailscale when it finds a tailnet signed in, at a custom domain,
+or by local names such as `studio.localhost` that only this machine can open.
+The answers are saved to `config.json` in `HOBBY_HOME`, mode `0600`.
+
+Typing `hobby` with nothing after it starts the same wizard, but only at a
+terminal and only on a machine Hobby has never been set up on. In a script or
+a pipe, and on any box that already has state, bare `hobby` prints help and
+exits `2` as it always has.
+
+Run it again at any time: it shows what is recorded and asks before changing
+anything. Nothing is written unless every question was answered.
+
+To run it without a terminal, answer with flags. `--no-org` sets up a box for
+your own projects. `--org <name>` with `--addressing tailnet`, `domain` or
+`local` records an Organization; `--addressing domain` needs `--hostname`.
+With no terminal and no flags it exits `2` rather than wait for input.
+
+**What it does not do yet.** It records that an Organization is wanted and
+does not create one: Organizations are planned, not built. It does not install
+Tailscale, check the DNS record it prints, or issue a certificate. It does not
+run the host checks `hobby init` runs.
+
+Accepts `--json`, with the flag form, and prints what it saved.
+
 ### `hobby init`
 
 Prepares the host. Creates `~/.hobby`, checks that Docker is reachable, and

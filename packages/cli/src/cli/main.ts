@@ -56,6 +56,8 @@ import {
   type Flags,
 } from './commands.js'
 import { cmdImport } from './import.js'
+import { cmdSetup, isFreshInstall, type SetupDeps } from './setup.js'
+import { createTailnetDetector } from '../daemon/tailnet.js'
 import { EXIT_DAEMON_UNREACHABLE, EXIT_NOT_BUILT, EXIT_OPERATION_FAILED, EXIT_USAGE, exitCodeForError } from './exit.js'
 
 export interface ReadLineOptions {
@@ -75,6 +77,12 @@ export interface Io {
   err(s: string): void
   env: NodeJS.ProcessEnv
   cwd: string
+  // Whether a person is at a terminal: stdin and stdout are both a tty.
+  // Optional, and absent means no: a script, a pipe, CI, and every fake Io
+  // written before this existed. Only the setup wizard reads it, to decide
+  // between asking a question and refusing to wait for an answer nobody
+  // will type.
+  isTTY?: boolean
   // Reads one line from stdin. Used by `rm`'s confirmation prompt and by
   // `studio passwd`'s two password prompts, per the brief's explicit
   // instruction to read through Io rather than process.stdin directly, so
@@ -186,6 +194,9 @@ export function parseArgs(args: string[], spec: FlagSpec): ParsedArgs {
 // of this source to check the CLI reference page documents every verb, so
 // the shape of each row (`['verb', 'hobby verb ...', '...']`) is load-bearing.
 const USAGE: ReadonlyArray<readonly [verb: string, usage: string, what: string]> = [
+  ['setup', 'hobby setup', 'set this box up: an organization or not, and how it is reached'],
+  ['setup', 'hobby setup --no-org', 'the same, with no questions: a box for your own projects'],
+  ['setup', 'hobby setup --org <name> --addressing <tailnet|domain|local>', 'the same, with no questions (--hostname with domain)'],
   ['init', 'hobby init', 'prepare the host, check the filesystem'],
   ['init', 'hobby init project <name>', 'start a project from this folder (planned, not built)'],
   ['daemon', 'hobby daemon', 'run the daemon in the foreground'],
@@ -406,7 +417,17 @@ export function handleError(err: unknown, io: Io, json: boolean): number {
   return EXIT_OPERATION_FAILED
 }
 
-export async function run(argv: string[], io: Io): Promise<number> {
+// What `run` needs from outside that a test has to be able to replace. Only
+// the setup wizard has any: its tailnet detector shells out to `tailscale`.
+export interface RunDeps {
+  setup: SetupDeps
+}
+
+function realSetupDeps(): SetupDeps {
+  return { detectTailnet: createTailnetDetector(), now: () => new Date() }
+}
+
+export async function run(argv: string[], io: Io, deps: Partial<RunDeps> = {}): Promise<number> {
   const json = argv.includes('--json')
   // Set inside the try once the local-only verbs are out of the way, and
   // read by the catch below to explain a rejected token (issue #113).
@@ -418,6 +439,18 @@ export async function run(argv: string[], io: Io): Promise<number> {
     const cmd = argv0 === '--version' ? 'version' : argv0
 
     if (cmd === undefined) {
+      // Typing `hobby` and nothing else, at a terminal, on a machine hobby
+      // has never been set up on, starts the setup wizard. Every other bare
+      // `hobby` is what it always was: help, and exit 2. A script or a pipe
+      // never gets a prompt, and a box that already has state is not a fresh
+      // install just because it predates the wizard (setup.ts's
+      // isFreshInstall).
+      if (io.isTTY === true) {
+        const paths = resolvePaths(io.env)
+        if (isFreshInstall(paths)) {
+          return await cmdSetup(io, paths, {}, deps.setup ?? realSetupDeps())
+        }
+      }
       printHelp(io)
       return EXIT_USAGE
     }
@@ -448,6 +481,18 @@ export async function run(argv: string[], io: Io): Promise<number> {
     // init and daemon never construct an Api: init has nothing to talk to
     // yet (see cmdInit's file comment in commands.ts), and daemon is the
     // thing that will eventually listen on that socket, not a client of it.
+    // The wizard by name: always asks (or takes its answers from flags), on a
+    // fresh box or to change what an earlier run recorded. Talks to no daemon.
+    if (cmd === 'setup') {
+      const { positionals, flags } = parseArgs(rest, {
+        bool: ['json', 'no-org'],
+        value: ['org', 'addressing', 'hostname'],
+      })
+      if (positionals.length > 0) {
+        throw new UsageError(`usage: hobby setup [--no-org | --org <name> --addressing <tailnet|domain|local>] (got: ${positionals.join(' ')})`)
+      }
+      return await cmdSetup(io, paths, flags, deps.setup ?? realSetupDeps())
+    }
     if (cmd === 'init') {
       // `init project <name>` is the planned way to start a project from a
       // folder. Only as the first word after `init`: bare `hobby init` and
@@ -912,6 +957,7 @@ function realReadLine(opts?: ReadLineOptions): Promise<string> {
 // one real, process-backed Io and hands it to run().
 export function main(argv: string[]): void {
   const io: Io = {
+    isTTY: process.stdin.isTTY === true && process.stdout.isTTY === true,
     out(s: string): void {
       process.stdout.write(`${s}\n`)
     },

@@ -44,7 +44,40 @@ changes its behaviour, its output or its exit code**, and that is tested
   still says what happened, why, and what to do. `--json` output is plain.
   Existing commands keep their current wording: their output is a contract.
 
-## Not here yet
+## `hobby setup`, the first-run wizard
 
-`hobby setup`, the first-run wizard, is specified in the same design (section
-11.6) and documented in this file when it lands.
+Real, in `cmdSetup`, `packages/cli/src/cli/setup.ts`. Answers are stored by
+`writeBoxConfig`, `packages/core/src/box-config.ts`, in `$HOBBY_HOME/config.json`.
+
+| Typed | At a terminal, fresh install | At a terminal, not fresh | No terminal |
+|---|---|---|---|
+| `hobby` | The wizard | Help, exit 2, as before | Help, exit 2, as before |
+| `hobby setup` | The wizard | Shows what is recorded, asks before changing it | Needs flags, otherwise exit 2 |
+
+- **Fresh** means neither `config.json` nor `state.db` exists
+  (`isFreshInstall`). An install that predates the wizard has `state.db`, so
+  typing `hobby` there never starts it.
+- **Nothing is written until every answer is in hand.** Three unusable answers
+  to a question that needs one (the Organization's name, a hostname) end the
+  wizard with exit 2 and the box untouched. An empty answer to a yes or no
+  question takes the default shown in capitals.
+- **Flags answer everything for unattended use:** `--no-org`, or `--org <name>`
+  with `--addressing <tailnet|domain|local>`, and `--hostname` with `domain`.
+- **A person is at a terminal** when `Io.isTTY` is true. It is optional and
+  absent means no, so every fake `Io` written before it existed is a script.
+
+### Recorded, not acted on
+
+This is the part a reader must not mistake for more than it is:
+
+- An Organization is **recorded as wanted**, with its name. None is created.
+- Addressing is **recorded**. Nothing reads it back yet except `hobby setup`.
+- The wizard uses a tailnet it finds. It does **not** offer to install
+  Tailscale.
+- For a custom domain it prints the DNS record to create, with the value
+  written as "this server's public IP address". It does not detect the
+  address, check the record, or issue a certificate.
+- It does **not** run the host checks `hobby init` runs. The design
+  (section 11.6) has setup running them. They are kept apart for now because
+  those checks fail on a machine with no container runtime, and the wizard has
+  to be walkable there. Joining them is owed in the next phase's plan.
