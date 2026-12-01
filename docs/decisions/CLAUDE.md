@@ -65,6 +65,8 @@ that matters, because it is the difference between a decision and a dogma.
 | [0020](0020-no-autoprewarm-and-no-declared-roles-or-databases.md) | No autoprewarm after a wake, and no declared roles or databases |
 | [0021](0021-the-proxy-sees-passwords-for-serverless-driver-traffic.md) | The proxy handles passwords for serverless driver traffic only, and requires TLS for it from other machines |
 | [0022](0022-no-pg-cron-and-no-preload-outside-an-allowlist.md) | No pg_cron, and no preload library outside an allowlist (`pg_stat_statements`, `auto_explain`) |
+| [0025](0025-hobbyist-is-the-infrastructure-a-business-runs-on.md) | PROPOSED. Hobbyist is the infrastructure a business runs on: two layers, one org per box, capabilities not software. Supersedes 0007 on acceptance |
+| [0026](0026-accounts-and-one-org-with-better-auth-in-the-daemon.md) | PROPOSED. Accounts and one org, with Better Auth inside the daemon. Supersedes 0008's single credential and 0018's tokens, by phase, on acceptance |
 
 0007 supersedes the scope section of the original root `CLAUDE.md` and is the one
 to read first if you are wondering why this is bigger than a database tool. 0001
@@ -78,3 +80,7 @@ still protects anything. 0007's other three guards are unaffected.
 autoprewarm after a wake (measured slower for the first queries), and declared
 roles and databases (they would change the routing contract or make the daemon
 a user store). 0019 already records the third, proxy login throttling.
+
+0023 and 0024 are held by PR #225 and PR #230 and are not on this branch. 0025
+and 0026 are proposed, not accepted: until they are, 0007, 0008 and 0018 are
+what is in force.

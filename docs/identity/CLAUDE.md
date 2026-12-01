@@ -1,0 +1,33 @@
+# `docs/identity/` accounts, the org, and Hobbyist as the login
+
+**Status:** PROPOSED. Nothing is built. Opened by ADR 0026, which depends on
+ADR 0025. The design is
+`docs/superpowers/specs/2026-11-30-orgs-identity-and-cli-phasing-design.md`.
+
+## What this capability is
+
+Everything about who a person is to a box and what they may do:
+
+- Accounts, sessions and password handling (Better Auth inside the daemon).
+- The org: one per box, or none.
+- Roles and CLI policy: who is an admin, who may use the CLI and Studio.
+- The portal, and app access.
+- Hobbyist as the OpenID Connect provider for products.
+- The address adapters: how the box and each product get a hostname and a
+  certificate (tailnet, custom domain, local names).
+
+## What does not belong here
+
+- **Studio's visual design** and its existing screens: `docs/studio/`.
+- **CLI output conventions and the command surface**: `docs/cli/`.
+- **Multi-node, the mesh and the shared index**: `docs/fleet/`, on PR #230.
+- **Any one product** (mail, drive): each gets its own folder when it is
+  started, with its own ADR.
+- **Project data and eject**: `docs/portability/`. Identity does not eject.
+
+## Layout
+
+```
+research/   prior art, the gate results, measurements. Dated, may be wrong.
+specs/      what is being built, actionable without the conversation.
+```

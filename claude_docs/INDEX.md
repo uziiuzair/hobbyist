@@ -41,6 +41,7 @@ The routing rule is in `docs/CLAUDE.md`. The project context is in the root
 | `storage/` | S3-compatible buckets, volumes | Phase 3 |
 | `sdk/` | Client libraries, React first | Phase 3 |
 | `decisions/` | Architecture decision records, numbered and immutable | n/a |
+| `identity/` | Accounts, the org, the portal, Hobbyist as the login for products. Proposed by ADR 0026, nothing built | n/a |
 
 ## The decisions that define the project
 
@@ -67,6 +68,8 @@ longer in force.
 | `docs/decisions/0013` | Queues as a resource kind, with the broker held outside the runtime |
 | `docs/decisions/0014` | Resource records exist before code: creating an `app` or `worker` and deploying code into it are two acts, not one |
 | `docs/decisions/0016` | Project snapshots by quiesce and clone, and no point-in-time recovery |
+| `docs/decisions/0025` | PROPOSED: Hobbyist is the infrastructure a business runs on |
+| `docs/decisions/0026` | PROPOSED: accounts and one org, with Better Auth inside the daemon |
 
 **The numbering was reserved, not sequential.** Three sessions were filing an
 ADR at once against a `main` that topped out at 0012: `record-before-code`, a
