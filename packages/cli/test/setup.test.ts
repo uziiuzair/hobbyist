@@ -50,7 +50,17 @@ async function hobby(
     setup: { detectTailnet: async () => opts.tailnet ?? null, now: () => NOW },
   })
   const paths = resolvePaths({ HOBBY_HOME: home })
-  return { code, out, err, asked, home, config: existsSync(paths.boxConfigPath) ? readBoxConfig(paths) : null }
+  // A file the test deliberately wrote in the wrong shape cannot be read
+  // back; such a case asserts on the output, and `config` is null for it.
+  let config: BoxConfig | null = null
+  if (existsSync(paths.boxConfigPath)) {
+    try {
+      config = readBoxConfig(paths)
+    } catch {
+      config = null
+    }
+  }
+  return { code, out, err, asked, home, config }
 }
 
 function text(session: Session): string {
@@ -242,6 +252,44 @@ test('bare hobby after setup has run prints help, never the wizard again', async
   const second = await hobby([], { isTTY: true, home: first.home })
   assert.equal(second.code, 2)
   assert.equal(second.asked, 0)
+})
+
+test('bare hobby on a machine that is only a client of another box prints help, never the wizard', async () => {
+  // `hobby login` leaves credentials.json and no state.db. That laptop is
+  // set up, as a client, and typing `hobby` there must not offer to make it
+  // a server.
+  const home = mkdtempSync(join(tmpdir(), 'hobby-setup-'))
+  writeFileSync(join(home, 'credentials.json'), '{"current":null,"remotes":{}}')
+  const s = await hobby([], { isTTY: true, home })
+  assert.equal(s.code, 2)
+  assert.equal(s.asked, 0)
+  assert.equal(s.out[0], 'hobby: your postgres, your box, their convenience')
+  assert.equal(s.config, null)
+})
+
+test('bare hobby on a home that exists and is empty is still a fresh install', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'hobby-setup-'))
+  const s = await hobby([], { answers: ['n'], isTTY: true, home })
+  assert.equal(s.code, 0)
+  assert.equal(s.out[0], 'Hello, and welcome to Hobbyist.')
+})
+
+test('three answers that are neither yes nor no end the wizard and write nothing', async () => {
+  // The answers after the third are what would be read next if the wizard
+  // carried on with the default instead of stopping.
+  const s = await hobby(['setup'], { answers: ['maybe', 'what', 'huh', 'Acme', 'n'], tailnet: null })
+  assert.equal(s.code, 2)
+  assert.equal(s.config, null)
+  assert.equal(s.out.filter((line) => line === 'Please answer y or n.').length, 3)
+})
+
+test('a config.json edited into the wrong shape is reported by name, not as a crash', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'hobby-setup-'))
+  writeFileSync(join(home, 'config.json'), '{"version":1}')
+  const s = await hobby(['setup'], { isTTY: true, home })
+  assert.equal(s.code, 2)
+  assert.match(s.err.join('\n'), /config\.json at .* is missing or has the wrong shape/)
+  assert.doesNotMatch(s.err.join('\n'), /Cannot read properties/)
 })
 
 // ---- voice -----------------------------------------------------------------

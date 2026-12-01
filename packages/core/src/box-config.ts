@@ -63,7 +63,43 @@ export function readBoxConfig(paths: Paths): BoxConfig | null {
       'it was written by a newer hobby, or edited by hand; update hobby, or delete the file and run `hobby setup` again'
     )
   }
-  return parsed as BoxConfig
+  if (!hasBoxConfigShape(parsed)) {
+    throw new HobbyError(
+      'usage',
+      `config.json at ${path} is missing or has the wrong shape for one of its fields`,
+      'it was probably edited by hand; fix it, or delete it and run `hobby setup` again'
+    )
+  }
+  return parsed
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null
+}
+
+// The file is meant to be readable and fixable by hand, which means it will
+// be edited by hand, which means a cast is not good enough: every reader
+// after this one trusts the type. Checked field by field, so a missing `org`
+// is a named complaint about this file and not a TypeError three calls away.
+function hasBoxConfigShape(value: unknown): value is BoxConfig {
+  if (!isRecord(value) || value['version'] !== 1 || typeof value['setupAt'] !== 'string') {
+    return false
+  }
+  const org = value['org']
+  if (!isRecord(org)) return false
+  if (org['intent'] === 'wanted') {
+    if (typeof org['name'] !== 'string' || org['name'].length === 0) return false
+  } else if (org['intent'] !== 'declined') {
+    return false
+  }
+  const addressing = value['addressing']
+  if (addressing === null) return true
+  if (!isRecord(addressing)) return false
+  if (addressing['kind'] === 'local') return true
+  if (addressing['kind'] === 'tailnet' || addressing['kind'] === 'domain') {
+    return typeof addressing['hostname'] === 'string' && addressing['hostname'].length > 0
+  }
+  return false
 }
 
 // Written to a sibling temp file and renamed into place, so a crash or a full

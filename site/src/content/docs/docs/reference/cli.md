@@ -58,9 +58,9 @@ or by local names such as `studio.localhost` that only this machine can open.
 The answers are saved to `config.json` in `HOBBY_HOME`, mode `0600`.
 
 Typing `hobby` with nothing after it starts the same wizard, but only at a
-terminal and only on a machine Hobby has never been set up on. In a script or
-a pipe, and on any box that already has state, bare `hobby` prints help and
-exits `2` as it always has.
+terminal and only when `HOBBY_HOME` does not exist or is empty. In a script or
+a pipe, on any box that already has state, and on a machine that is logged in
+to another box, bare `hobby` prints help and exits `2` as it always has.
 
 Run it again at any time: it shows what is recorded and asks before changing
 anything. Nothing is written unless every question was answered.

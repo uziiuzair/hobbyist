@@ -19,7 +19,7 @@
 // neighbour. Warm, plain sentences, Hobby is "I", no emoji, no jokes. Errors
 // still say what happened and what to do.
 
-import { existsSync } from 'node:fs'
+import { existsSync, readdirSync } from 'node:fs'
 import {
   HobbyError,
   normalizeHostname,
@@ -40,11 +40,24 @@ export interface SetupDeps {
   now(): Date
 }
 
-// A fresh install has neither a box config nor a state database. A box with
-// state.db and no config.json is an existing install that predates setup,
-// and it must never be dropped into the wizard by typing `hobby`.
+// A fresh install is a HOBBY_HOME that does not exist, or exists and holds
+// nothing. Anything in it means hobby has been used here: state.db is an
+// install that predates setup, credentials.json is a laptop that ran `hobby
+// login` and is a client of some other box, and neither must be dropped into
+// the wizard by typing `hobby`. Asking "is there anything at all" rather than
+// naming those files means the next file hobby learns to write is covered
+// without anyone remembering to add it here.
 export function isFreshInstall(paths: Paths): boolean {
-  return !existsSync(paths.boxConfigPath) && !existsSync(paths.statePath)
+  if (!existsSync(paths.home)) {
+    return true
+  }
+  try {
+    return readdirSync(paths.home).length === 0
+  } catch {
+    // Unreadable is not fresh: something is there and it is not ours to
+    // overwrite on a guess.
+    return false
+  }
 }
 
 const MAX_TRIES = 3
@@ -62,7 +75,10 @@ async function askYesNo(io: Io, question: string, fallback: boolean): Promise<bo
     if (answer === 'n' || answer === 'no') return false
     io.out('Please answer y or n.')
   }
-  return fallback
+  // Only an empty answer means "the default". Three answers that are neither
+  // yes nor no mean the question was not understood, and guessing the default
+  // for someone who is confused is how a box gets set up by accident.
+  throw new GaveUp()
 }
 
 async function askOrgName(io: Io): Promise<string> {
@@ -226,7 +242,14 @@ export async function cmdSetup(io: Io, paths: Paths, flags: Flags, deps: SetupDe
       io.out(line)
     }
     io.out('')
-    if (!(await askYesNo(io, 'Would you like to change it? (y/N)', false))) {
+    let change: boolean
+    try {
+      change = await askYesNo(io, 'Would you like to change it? (y/N)', false)
+    } catch (err) {
+      if (!(err instanceof GaveUp)) throw err
+      change = false
+    }
+    if (!change) {
       io.out('Nothing changed.')
       return 0
     }

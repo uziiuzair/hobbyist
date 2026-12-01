@@ -89,6 +89,27 @@ test('readBoxConfig refuses a version it does not know', () => {
   )
 })
 
+test('readBoxConfig refuses a version 1 file whose fields are missing or the wrong shape', () => {
+  const bad: unknown[] = [
+    { version: 1 },
+    { version: 1, org: { intent: 'declined' }, setupAt: SETUP_AT },
+    { version: 1, org: { intent: 'wanted' }, addressing: null, setupAt: SETUP_AT },
+    { version: 1, org: { intent: 'maybe' }, addressing: null, setupAt: SETUP_AT },
+    { version: 1, org: { intent: 'declined' }, addressing: { kind: 'pigeon' }, setupAt: SETUP_AT },
+    { version: 1, org: { intent: 'declined' }, addressing: { kind: 'domain' }, setupAt: SETUP_AT },
+    { version: 1, org: { intent: 'declined' }, addressing: null },
+  ]
+  for (const value of bad) {
+    const paths = freshPaths()
+    writeFileSync(paths.boxConfigPath, JSON.stringify(value))
+    assert.throws(
+      () => readBoxConfig(paths),
+      (err: unknown) => err instanceof HobbyError && err.code === 'usage' && err.message.includes(paths.boxConfigPath),
+      `expected ${JSON.stringify(value)} to be refused`
+    )
+  }
+})
+
 test('normalizeHostname accepts what a person would paste and stores the bare name', () => {
   assert.equal(normalizeHostname('https://Hobby.Acme.com/'), 'hobby.acme.com')
   assert.equal(normalizeHostname('hobby.acme.com.'), 'hobby.acme.com')

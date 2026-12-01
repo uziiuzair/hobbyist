@@ -28,6 +28,9 @@ changes its behaviour, its output or its exit code**, and that is tested
   (`commands.ts`), which `handleError` (`main.ts`) prints as two plain lines on
   stderr and turns into `EXIT_NOT_BUILT`, 7 (`exit.ts`). With `--json` it is
   the usual error envelope with the code `not_built`. It never exits 0.
+- **One invocation did change, knowingly.** `hobby init` ignores positionals,
+  so `hobby init project` used to run the host checks. It is now the planned
+  command and exits 7. Nobody is thought to have typed it.
 - **Shared verbs are split on the first word after the verb, and only that.**
   `hobby create org ...` and `hobby create project ...` are new. In
   `hobby create --project org postgres db`, `org` is a project's name and the
@@ -54,9 +57,12 @@ Real, in `cmdSetup`, `packages/cli/src/cli/setup.ts`. Answers are stored by
 | `hobby` | The wizard | Help, exit 2, as before | Help, exit 2, as before |
 | `hobby setup` | The wizard | Shows what is recorded, asks before changing it | Needs flags, otherwise exit 2 |
 
-- **Fresh** means neither `config.json` nor `state.db` exists
-  (`isFreshInstall`). An install that predates the wizard has `state.db`, so
-  typing `hobby` there never starts it.
+- **Fresh** means `HOBBY_HOME` does not exist, or exists and is empty
+  (`isFreshInstall`). An install that predates the wizard has `state.db`, and
+  a laptop that only ran `hobby login` has `credentials.json`, so typing
+  `hobby` on either never starts it.
+- **Three answers that are neither yes nor no end the wizard** the same way,
+  with nothing written. Only an empty answer means "the default".
 - **Nothing is written until every answer is in hand.** Three unusable answers
   to a question that needs one (the Organization's name, a hostname) end the
   wizard with exit 2 and the box untouched. An empty answer to a yes or no
