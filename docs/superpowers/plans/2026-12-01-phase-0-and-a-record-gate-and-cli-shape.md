@@ -52,7 +52,7 @@
 - [ ] **Step 3: Write `docs/identity/CLAUDE.md`** as the scope guard: identity is accounts, the org, roles and CLI policy, the portal, Hobby as the login for products, and the address adapters. Not filed here: Studio visual design (`docs/studio/`), CLI output conventions (`docs/cli/`), multi-node (`docs/fleet/` on PR #230).
 - [ ] **Step 4: File the research report.** Copy `/private/tmp/claude-501/-Users-uzairhayat-ooozzy-hobbyist/d9b9714d-b450-48f2-b6de-149ff02cb70d/scratchpad/reports/Internal routing and login callbacks.md` to the research path above. If the scratchpad file is gone, write a short note in its place that the report was lost and section 11.5 of the spec carries its conclusions. Add a header: `Status: NOTES`, the date, and this caveat verbatim: "Claims from specifications and vendor documentation are treated as sound. Claims sourced to blogs and Wikipedia are leads. The paragraph on `extra_hosts` is wrong: use the front door network alias pattern. A tailnet machine has one name, which this report misses: see section 11.5 of the design." Replace any em-dash.
 - [ ] **Step 5: Update the three indexes** with one row each for 0025, 0026 and the `identity/` folder.
-- [ ] **Step 6: Verify.** Run: `grep -rn "—" docs/decisions/0025-* docs/decisions/0026-* docs/identity/` Expected: no output. Run: `git status --short` Expected: only the files listed above.
+- [ ] **Step 6: Verify.** Run: `grep -rn $'\xe2\x80\x94' docs/decisions/0025-* docs/decisions/0026-* docs/identity/` Expected: no output. Run: `git status --short` Expected: only the files listed above.
 - [ ] **Step 7: Commit** with message `docs: propose ADR 0025 and 0026, open docs/identity`.
 
 ### Task 2: The gate
