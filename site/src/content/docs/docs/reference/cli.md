@@ -903,7 +903,7 @@ Manages a released project again.
 
 ## Exit codes
 
-Six codes a script can branch on. The mapping from the daemon's error codes to
+Seven codes a script can branch on. The mapping from the daemon's error codes to
 these lives in one table, `EXIT_CODE_BY_ERROR` in `packages/cli/src/cli/exit.ts`,
 which TypeScript refuses to compile if the daemon grows an error code with no
 exit code.
@@ -917,6 +917,7 @@ exit code.
 | `4` | Conflict: the name or state is already taken | `name_taken`, `conflict`, and `hobby init` when a port the daemon needs is taken or `proxyHost` cannot be bound |
 | `5` | The daemon could not be reached at all | none: this is a client-side condition, the socket refused or does not exist |
 | `6` | `hobby update --check` found a newer release. Not a failure: `0` from the same command means you are current | none |
+| `7` | The command is planned and not built yet. Nothing was done. `hobby --help` lists these under "planned, not built" | none: this is decided before any request is made |
 
 A daemon that cannot be reached says so and suggests `hobby init` then
 `hobby daemon`, rather than failing with a bare status. Two verbs return `1`

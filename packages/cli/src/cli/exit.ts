@@ -25,6 +25,11 @@ export const EXIT_DAEMON_UNREACHABLE = 5
 // distinct from 0 so a script can tell "update available" from "current"
 // without parsing the output (issue #136).
 export const EXIT_UPDATE_AVAILABLE = 6
+// A command that is planned and listed in `hobby --help`, and not built yet.
+// Its own code rather than 1 or 2: nothing failed and nothing was mistyped,
+// and a script must be able to tell "not there yet" from both. Never 0, so a
+// stub can never be mistaken for a command that worked.
+export const EXIT_NOT_BUILT = 7
 
 const EXIT_CODE_BY_ERROR: Record<ErrorCode, number> = {
   // The two "no such thing" codes. Both are, by name, exactly what exit 3

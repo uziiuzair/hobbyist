@@ -89,6 +89,21 @@ export interface Ctx {
 
 export class UsageError extends Error {}
 
+// Thrown by a command that is part of the planned surface and not built yet
+// (docs/cli/specs/2026-12-01-new-grammar.md). main.ts's handleError turns it
+// into two plain lines and EXIT_NOT_BUILT. `command` is what the person typed
+// after `hobby`, and `willDo` finishes the sentence "it will ...", so the
+// message says what is coming instead of only what is missing.
+export class NotBuiltError extends Error {
+  constructor(
+    readonly command: string,
+    readonly willDo: string
+  ) {
+    super(`hobby ${command} is not built yet`)
+    this.name = 'NotBuiltError'
+  }
+}
+
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
@@ -99,7 +114,9 @@ function errorMessage(err: unknown): string {
 // that report a failure with a return code rather than a throw (cmdStudio,
 // cmdLogout). `daemon_unreachable` is the one code that is not an
 // ErrorCode, since it is the client's own condition (exit 5, exit.ts).
-export function errorEnvelope(code: ErrorCode | 'daemon_unreachable', message: string, hint?: string): string {
+// `not_built` is the other: a planned command that does not exist yet (exit
+// 7), which the daemon never hears about at all.
+export function errorEnvelope(code: ErrorCode | 'daemon_unreachable' | 'not_built', message: string, hint?: string): string {
   return JSON.stringify({ error: hint === undefined ? { code, message } : { code, message, hint } })
 }
 

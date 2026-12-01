@@ -48,12 +48,13 @@ import {
   cmdVersion,
   cmdWake,
   errorEnvelope,
+  NotBuiltError,
   UsageError,
   type Ctx,
   type Flags,
 } from './commands.js'
 import { cmdImport } from './import.js'
-import { EXIT_DAEMON_UNREACHABLE, EXIT_OPERATION_FAILED, EXIT_USAGE, exitCodeForError } from './exit.js'
+import { EXIT_DAEMON_UNREACHABLE, EXIT_NOT_BUILT, EXIT_OPERATION_FAILED, EXIT_USAGE, exitCodeForError } from './exit.js'
 
 export interface ReadLineOptions {
   // Never echoes what is typed back to the terminal, and is the only mode
@@ -328,7 +329,21 @@ function isHelpFlag(arg: string): boolean {
 // it parses the daemon's (issue #109). The exit code is unchanged either
 // way. `json` is whether `--json` appears anywhere in argv rather than the
 // verb's parsed flag, because the error may be the parse itself.
-function handleError(err: unknown, io: Io, json: boolean): number {
+// Exported for not-built.test.ts, which checks the mapping from a thrown
+// error to output and an exit code without needing a command to throw it.
+export function handleError(err: unknown, io: Io, json: boolean): number {
+  // A planned command (commands.ts's NotBuiltError). Friendly, because the
+  // person did nothing wrong, and still a non-zero exit, because nothing
+  // happened.
+  if (err instanceof NotBuiltError) {
+    if (json) {
+      io.err(errorEnvelope('not_built', err.message, `it will ${err.willDo}`))
+    } else {
+      io.err(`hobby ${err.command} is not built yet. It is on the way.`)
+      io.err(`When it is ready, it will ${err.willDo}.`)
+    }
+    return EXIT_NOT_BUILT
+  }
   if (err instanceof DaemonUnreachableError) {
     const hint = 'is the daemon running? try `hobby init` then `hobby daemon`.'
     if (json) {
