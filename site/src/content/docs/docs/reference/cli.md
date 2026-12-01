@@ -89,6 +89,12 @@ can hold on macOS, and says what the length is and to use a shorter
 
 Accepts `--json`.
 
+### `hobby init project <name>`
+
+**Planned, not built.** Will start a project from the current folder and write
+its `hobby.json`. Today it prints that it is not built and exits `7`. Bare
+`hobby init` is unaffected.
+
 ### `hobby daemon`
 
 Runs the daemon in the foreground. It owns all state and all lifecycle, listens
@@ -211,6 +217,19 @@ Creates a resource row with no code deployed to it, resting in the state
 not exist yet.
 
 Accepts `--json`.
+
+### `hobby create project <name> [--empty] [--pin] [--extension <ext>...] [--setting <name=value>...]`
+
+The same command as `hobby new <name>`, under the name the newer commands
+use. Same flags (`--empty`, `--pin`, `--extension`, `--setting`), same output,
+same exit codes. `project` has to be the first word after `create`.
+
+Accepts `--json`.
+
+### `hobby create org <name>`
+
+**Planned, not built.** Will create an organization on this box, with you as
+its first admin. Today it prints that it is not built and exits `7`.
 
 ### `hobby pg create --project <p> <name> [--extension <ext>...] [--setting <name=value>...]`
 
@@ -665,6 +684,23 @@ Forgets a remote on this machine. The token stays valid on the box until you
 revoke it there with `hobby token rm`, and the output says so. Accepts
 `--json`, which prints `{ forgotten, tokenStillValid: true }`.
 
+### `hobby auth signin <url> [--name <name>]`
+
+The same command as `hobby login <url>`: same prompt, same `--name`, same
+token, same output.
+
+### `hobby auth signout [url]`
+
+The same command as `hobby logout [url]`.
+
+### `hobby auth whoami`
+
+Says who this machine is acting as, and on which box. Until people can sign
+in as themselves there is one answer to "who", the box operator, so today this
+is a quick way to see whether your commands go to this machine or to a remote.
+Accepts `--json`, which prints `{ principal, remote }`, with `remote` null on
+a machine with no remote.
+
 ### `hobby remote ls`
 
 Which boxes this machine is logged in to, with the current one marked.
@@ -900,6 +936,21 @@ managing the project.
 ### `hobby adopt <project>`
 
 Manages a released project again.
+
+## Organizations
+
+Planned. None of this is built except the listing.
+
+### `hobby add`
+
+Lists what can be added to an organization. Today that is a list of planned
+names (`mail`, `drive`, `chat`, `meet`) and a plain statement that none is
+built. Exits `0`. Accepts `--json`, which prints `{ planned, built }`.
+
+### `hobby add <capability>`
+
+**Planned, not built.** For a planned name it prints that it is not built and
+exits `7`. Any other name is a usage error, exit `2`.
 
 ## Exit codes
 

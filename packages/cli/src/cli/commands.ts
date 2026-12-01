@@ -3110,6 +3110,50 @@ export function cmdLogout(io: Io, paths: Paths, positionals: string[], flags: Fl
   return 0
 }
 
+// `hobby auth whoami`: who this machine is acting as, and against which box.
+// Until people can sign in as themselves there is exactly one answer to
+// "who": the box operator, which is what a token from `hobby login` and the
+// local unix socket both are (ADR 0018).
+export function cmdAuthWhoami(io: Io, paths: Paths, flags: Flags): number {
+  const remote = activeRemote(paths, io.env)
+  if (flags.json === true) {
+    io.out(JSON.stringify({ principal: 'box-operator', remote: remote?.url ?? null }))
+    return 0
+  }
+  io.out(remote === null ? 'You are the box operator on this machine.' : `You are the box operator on ${remote.url}.`)
+  return 0
+}
+
+// What `hobby add` will one day offer. Capabilities, not software: a person
+// asks for mail, and which mail server sits behind it is Hobbyist's choice
+// (ADR 0025, proposed). None of these is built, and the listing says so.
+export const PLANNED_CAPABILITIES = ['mail', 'drive', 'chat', 'meet'] as const
+
+// `hobby add` lists the catalogue; `hobby add <capability>` is a planned
+// command for each name in it and a usage error for anything else, so a typo
+// reads as a typo and not as "coming soon".
+export function cmdAdd(io: Io, positionals: string[], flags: Flags): number {
+  const capability = positionals[0]
+  if (capability === undefined) {
+    if (flags.json === true) {
+      io.out(JSON.stringify({ planned: PLANNED_CAPABILITIES, built: [] }))
+      return 0
+    }
+    io.out('Here is what I am planning to offer. None of these is built yet.')
+    io.out('')
+    for (const name of PLANNED_CAPABILITIES) {
+      io.out(`  ${name}`)
+    }
+    io.out('')
+    io.out('I will let you know here when one is ready.')
+    return 0
+  }
+  if (!(PLANNED_CAPABILITIES as readonly string[]).includes(capability)) {
+    throw new UsageError(`I do not know "${capability}". What I am planning to offer is mail, drive, chat and meet.`)
+  }
+  throw new NotBuiltError(`add ${capability}`, `add ${capability} to your organization and sign your people in to it`)
+}
+
 export function cmdRemote(io: Io, paths: Paths, positionals: string[], flags: Flags): number {
   const sub = positionals[0] ?? 'ls'
   if (sub !== 'ls') {

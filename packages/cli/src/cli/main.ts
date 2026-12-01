@@ -15,7 +15,9 @@ import {
   cmdDaemon,
   cmdDaemonRestart,
   cmdDaemonStop,
+  cmdAdd,
   cmdAdopt,
+  cmdAuthWhoami,
   cmdBranch,
   cmdCreate,
   cmdCron,
@@ -185,6 +187,7 @@ export function parseArgs(args: string[], spec: FlagSpec): ParsedArgs {
 // the shape of each row (`['verb', 'hobby verb ...', '...']`) is load-bearing.
 const USAGE: ReadonlyArray<readonly [verb: string, usage: string, what: string]> = [
   ['init', 'hobby init', 'prepare the host, check the filesystem'],
+  ['init', 'hobby init project <name>', 'start a project from this folder (planned, not built)'],
   ['daemon', 'hobby daemon', 'run the daemon in the foreground'],
   ['daemon', 'hobby daemon stop', 'stop the daemon and the proxy, ending sessions'],
   ['daemon', 'hobby daemon restart', 'restart the daemon, keeping the proxy and its sessions'],
@@ -213,6 +216,8 @@ const USAGE: ReadonlyArray<readonly [verb: string, usage: string, what: string]>
   ['deploy', 'hobby deploy <dir> --context <root>', 'a worker inside a workspace: install from the root'],
   ['deploy', 'hobby deploy [path] --verbose', 'the same, printing the build output when it succeeds too'],
   ['create', 'hobby create <kind> <name> --project <p>', 'a resource with no code yet'],
+  ['create', 'hobby create project <name>', 'the same as hobby new <name>, flags included'],
+  ['create', 'hobby create org <name>', 'an organization, with you as its first admin (planned, not built)'],
   ['env', 'hobby env set <target> K=V...', 'set variables on an app or worker, applied on its next wake'],
   ['env', 'hobby env set <target> --env-file <f>', 'the same, from a dotenv file'],
   ['env', 'hobby env ls <target>', 'its variable names (never the values)'],
@@ -260,6 +265,11 @@ const USAGE: ReadonlyArray<readonly [verb: string, usage: string, what: string]>
   ['cron', 'hobby cron ls [project]', 'worker cron triggers, with next and last firing'],
   ['login', 'hobby login <url>', 'connect this machine to a box'],
   ['logout', 'hobby logout [url]', 'forget a box'],
+  ['auth', 'hobby auth signin <url>', 'the same as hobby login <url>'],
+  ['auth', 'hobby auth signout [url]', 'the same as hobby logout [url]'],
+  ['auth', 'hobby auth whoami', 'who this machine is acting as, and on which box'],
+  ['add', 'hobby add', 'what can be added to an organization'],
+  ['add', 'hobby add <capability>', 'mail, drive, chat or meet (planned, not built)'],
   ['remote', 'hobby remote ls', 'which boxes this machine knows'],
   ['link', 'hobby link <project>', 'point this directory at a project'],
   ['token', 'hobby token create <name>', 'a token for another machine'],
@@ -287,12 +297,34 @@ function printConventions(io: Io): void {
   io.out('every command that returns data supports --json. every verb accepts --help.')
 }
 
+// A USAGE row is planned when its description ends with this. Kept as a
+// suffix on the row, in the one table, rather than as a second table: the
+// site's CLI reference check parses USAGE for verbs, and a planned verb is
+// still a verb the page has to document (as planned).
+const PLANNED_SUFFIX = '(planned, not built)'
+
+function isPlanned(what: string): boolean {
+  return what.endsWith(PLANNED_SUFFIX)
+}
+
 function printHelp(io: Io): void {
   io.out('hobby: your postgres, your box, their convenience')
   io.out('')
   io.out('usage:')
   for (const [, usage, what] of USAGE) {
-    io.out(usageLine(usage, what))
+    if (!isPlanned(what)) {
+      io.out(usageLine(usage, what))
+    }
+  }
+  // Planned commands are shown, so the direction is visible, and shown last
+  // under their own heading, so nobody takes one for a command that works.
+  // The repo rule is that a reader must never execute an aspiration.
+  io.out('')
+  io.out('planned, not built:')
+  for (const [, usage, what] of USAGE) {
+    if (isPlanned(what)) {
+      io.out(usageLine(usage, what))
+    }
   }
   io.out('')
   printConventions(io)
@@ -417,6 +449,12 @@ export async function run(argv: string[], io: Io): Promise<number> {
     // yet (see cmdInit's file comment in commands.ts), and daemon is the
     // thing that will eventually listen on that socket, not a client of it.
     if (cmd === 'init') {
+      // `init project <name>` is the planned way to start a project from a
+      // folder. Only as the first word after `init`: bare `hobby init` and
+      // `hobby init --json` are today's command, untouched.
+      if (rest[0] === 'project') {
+        throw new NotBuiltError('init project', 'start a project from this folder and write its hobby.json')
+      }
       const { flags } = parseArgs(rest, { bool: ['json'] })
       return await cmdInit(io, paths, config, Boolean(flags.json))
     }
@@ -440,6 +478,30 @@ export async function run(argv: string[], io: Io): Promise<number> {
     // reasoning as init and daemon above.
     // Talk to no daemon: login is how a credential is obtained in the first
     // place, and logout and remote only touch local files.
+    // The new spelling of login, logout and "which box am I on". signin and
+    // signout are the existing commands by another name, same flags, same
+    // output, so nothing about them can drift. Like login, none of these
+    // talks to a daemon through the Api.
+    if (cmd === 'auth') {
+      const { positionals, flags } = parseArgs(rest, { bool: ['json'], value: ['name'] })
+      const [sub, ...args] = positionals
+      if (sub === 'signin') {
+        return await cmdLogin(io, paths, args, flags)
+      }
+      if (sub === 'signout') {
+        return cmdLogout(io, paths, args, flags)
+      }
+      if (sub === 'whoami') {
+        return cmdAuthWhoami(io, paths, flags)
+      }
+      throw new UsageError('usage: hobby auth <signin|signout|whoami>')
+    }
+    // Lists the planned catalogue, or says a capability is not built. Never
+    // reaches a daemon: there is nothing on the other side to ask yet.
+    if (cmd === 'add') {
+      const { positionals, flags } = parseArgs(rest, { bool: ['json'] })
+      return cmdAdd(io, positionals, flags)
+    }
     if (cmd === 'login') {
       const { positionals, flags } = parseArgs(rest, { bool: ['json'], value: ['name'] })
       return await cmdLogin(io, paths, positionals, flags)
@@ -546,6 +608,23 @@ export async function run(argv: string[], io: Io): Promise<number> {
         return await cmdLs(ctx, flags)
       }
       case 'create': {
+        // `create org` and `create project` are decided on the first word
+        // after `create` and nothing else, before cmdCreate sees anything.
+        // Not "the first positional": in `hobby create --project org postgres
+        // db` the word org is a project's name, and that command has to keep
+        // meaning what it means today. No resource kind may ever be named org
+        // or project (new-grammar.test.ts pins that).
+        if (rest[0] === 'org') {
+          throw new NotBuiltError('create org', 'create your organization, with you as its first admin')
+        }
+        if (rest[0] === 'project') {
+          // hobby new, spelled the new way: same parser spec, same function.
+          const { positionals, flags } = parseArgs(rest.slice(1), {
+            bool: ['json', 'empty', 'pin'],
+            multi: ['extension', 'setting'],
+          })
+          return await cmdNew(ctx, positionals, flags)
+        }
         const { positionals, flags } = parseArgs(rest, { bool: ['json'], value: ['project'] })
         return await cmdCreate(ctx, positionals, flags)
       }
