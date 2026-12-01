@@ -367,7 +367,7 @@ The wizard does not run the preflight in this phase. `hobby init` is unchanged a
   - Flags only: `hobby setup --org Acme --addressing domain --hostname hobby.acme.com --json` with `isTTY: false` writes the config, prints it as JSON, calls `readLine` zero times.
   - `hobby setup` with `isTTY: false` and no flags exits `2` with the "I need a terminal" line and writes nothing.
   - Bare `hobby`: the three rows of the table above. For "terminal, not fresh", create an empty `state.db` in the temp home first and assert `readLine` was never called and stdout starts with the existing help text.
-  - No output line contains an emoji or an em-dash: assert against `/[—\u{1F300}-\u{1FAFF}]/u` over all captured output.
+  - No output line contains an emoji or an em-dash: assert against `/[\u{2014}\u{1F300}-\u{1FAFF}]/u` over all captured output.
 - [ ] **Step 2: Run to see them fail.**
 - [ ] **Step 3: Implement** `setup.ts`, the `Io.isTTY` field (real value in `main`'s `Io`, and add `isTTY: false` to every existing fake `Io` only where TypeScript requires it, which is a type-only change to those tests), the bare-`hobby` branch and the `setup` verb. `SetupDeps.detectTailnet` in production wraps `createTailnetDetector`.
 - [ ] **Step 4: Document** `hobby setup` and bare `hobby` in the grammar spec and the site CLI reference. Run: `cd site && npm run check:cli` Expected: passes.
