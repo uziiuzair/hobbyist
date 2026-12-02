@@ -2,7 +2,10 @@
 
 **Status:** RATIFIED, not built. Opened by ADR 0026, which depends on ADR
 0025. Both were accepted on 2026-12-02. The design is
-`docs/superpowers/specs/2026-11-30-orgs-identity-and-cli-phasing-design.md`.
+`docs/superpowers/specs/2026-11-30-orgs-identity-and-cli-phasing-design.md`,
+amended by `specs/2026-12-02-addresses-without-tailscale-and-local-certificates.md`.
+The plan for Phases B to E is
+`docs/superpowers/plans/2026-12-02-phases-b-to-e-accounts-org-provider-and-cli-sign-in.md`.
 
 ## What this capability is
 
