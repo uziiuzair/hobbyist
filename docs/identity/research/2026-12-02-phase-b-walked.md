@@ -80,4 +80,5 @@ Also fixed: signing in one way now ends the other kind of session on the
 server and not only in the browser, and a cookie that cannot be decoded is
 no longer a server error.
 
-The walk above was run before these fixes and has not been run again.
+The walk above was run again on the bench after these fixes, at `98e0e01`,
+with the same result at every step and the new cookie name.

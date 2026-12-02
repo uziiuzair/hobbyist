@@ -1,0 +1,102 @@
+# Who may call each control-plane route
+
+Status: RATIFIED
+Date:   2026-12-02
+
+The classification section 10.4 of
+`docs/superpowers/specs/2026-11-30-orgs-identity-and-cli-phasing-design.md`
+asks for, confirmed route by route against the code. The source of truth is
+`ROUTES` in `packages/cli/src/daemon/routes.ts`. This page is a copy for
+reading, and `packages/cli/test/route-classification.test.ts` fails when the
+two disagree.
+
+**Not enforced yet.** Until the gate of Phase C lands, every signed-in caller
+on the network listener is allowed every route below except the socket-only
+one, exactly as before. This page says what the gate will enforce.
+
+## The classes
+
+Over the network. The unix socket is never asked: it is the box owner.
+
+| Class | Who may call it |
+|---|---|
+| open | Anyone, signed in or not |
+| socket-only | Nobody over the network, the box owner included. It takes a shell on the box |
+| admin | The box owner (box password, or a token made with it) and admins |
+| developer | Those, and people an admin gave CLI access to |
+
+A member (a person with no CLI access) may call nothing here. A path that
+matches no route is treated as admin, and then answers 404.
+
+The third column marks routes whose answer or effect matters most, for when
+CLI access can be narrowed: `secrets` hands back credentials, `runs-code`
+runs what the caller sent. Nothing reads it yet.
+
+## The routes
+
+| Route | Class | Marked |
+|---|---|---|
+| `GET /v1/health` | open |  |
+| `GET /v1/version` | admin |  |
+| `POST /v1/identity/admins` | socket-only |  |
+| `POST /v1/import` | admin |  |
+| `GET /v1/preflight` | admin |  |
+| `GET /v1/projects` | developer |  |
+| `POST /v1/projects` | developer |  |
+| `GET /v1/projects/:name` | developer |  |
+| `DELETE /v1/projects/:name` | developer |  |
+| `POST /v1/projects/:name/resources` | developer |  |
+| `GET /v1/projects/:name/crons` | developer |  |
+| `GET /v1/projects/:name/allowlist` | admin |  |
+| `POST /v1/projects/:name/allowlist` | admin |  |
+| `DELETE /v1/projects/:name/allowlist` | admin |  |
+| `POST /v1/projects/:name/sleep-policy` | admin |  |
+| `POST /v1/projects/:name/branch` | developer |  |
+| `POST /v1/projects/:name/reset` | developer |  |
+| `POST /v1/projects/:name/expiry` | developer |  |
+| `POST /v1/projects/:name/diff` | developer |  |
+| `POST /v1/projects/:name/eject` | developer, admin with release=true | secrets |
+| `POST /v1/projects/:name/adopt` | admin |  |
+| `GET /v1/projects/:name/queues` | developer |  |
+| `POST /v1/projects/:name/snapshots` | developer |  |
+| `GET /v1/projects/:name/snapshots` | developer |  |
+| `DELETE /v1/snapshots/:id` | developer |  |
+| `POST /v1/snapshots/:id/restore` | developer |  |
+| `GET /v1/resources/:id` | developer |  |
+| `DELETE /v1/resources/:id` | developer |  |
+| `POST /v1/resources/:id/start` | developer |  |
+| `POST /v1/resources/:id/stop` | developer |  |
+| `GET /v1/resources/:id/connection` | developer | secrets |
+| `GET /v1/resources/:id/logs` | developer | secrets |
+| `POST /v1/resources/:id/query` | developer | runs-code |
+| `GET /v1/resources/:id/extensions` | developer |  |
+| `POST /v1/resources/:id/extensions` | developer |  |
+| `GET /v1/resources/:id/settings` | developer |  |
+| `POST /v1/resources/:id/settings` | developer |  |
+| `POST /v1/resources/:id/deploy` | developer | runs-code |
+| `POST /v1/resources/:id/env` | developer | secrets |
+| `GET /v1/resources/:id/queue/messages` | developer |  |
+| `POST /v1/resources/:id/queue/messages` | developer |  |
+| `DELETE /v1/resources/:id/queue/messages` | developer |  |
+| `POST /v1/resources/:id/queue/retention` | developer |  |
+
+## Where this differs from the design's starting list
+
+Section 17.8 of the design was a starting point to confirm. Three things came
+out of confirming it:
+
+- `POST /v1/projects/:name/eject` is one route with two classes. Plain, it is
+  a developer's. With `release=true` it stops Hobbyist managing the project,
+  and is an admin's.
+- Deleting a snapshot and restoring one (`/v1/snapshots/:id`) are a
+  developer's, as the design listed, including a restore in place.
+- `GET /v1/projects/:name/allowlist` is an admin's along with the two routes
+  that change it, so one screen is not half visible.
+
+## What is outside this table
+
+Not control-plane routes, and not classified here: the Studio routes
+(`/studio/login`, `/studio/logout`, `/studio/session`, `/studio/token`),
+`/identity/sign-in/email`, the Studio bundle, and everything that is not on
+this listener at all: the Postgres proxy, the HTTP wake router, the queue
+endpoint, the TLS ask path and MCP.
