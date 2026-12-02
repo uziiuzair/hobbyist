@@ -21,7 +21,8 @@
 set -euo pipefail
 
 REPO_URL="${HOBBY_REPO_URL:-https://github.com/uziiuzair/hobbyist.git}"
-REPO_REF="${HOBBY_REPO_REF:-main}"
+# Empty means "the latest release", resolved below once git is known to exist.
+REPO_REF="${HOBBY_REPO_REF:-}"
 SRC_DIR="${HOBBY_SRC_DIR:-$HOME/.hobby/src}"
 
 if [ -t 1 ]; then
@@ -75,6 +76,17 @@ command -v git >/dev/null 2>&1 || die "git is not installed." \
 # (exec 3</dev/tty, then read -u 3), or do it in install.sh, which bash
 # executes from a file and where fd 0 is free.
 
+# A fresh install lands on the latest release tag, the same place
+# `hobby update` moves an existing one to, not on whatever main happens to be
+# this minute: main moves with every merge, and this install ends up running
+# as root on somebody's box. HOBBY_REPO_REF=main still asks for main by name.
+# A repository with no release tags (a fork, a local mirror) falls back to it.
+if [ -z "$REPO_REF" ]; then
+  REPO_REF="$(git -c versionsort.suffix=- ls-remote --tags --refs --sort=v:refname "$REPO_URL" 'v*' 2>/dev/null \
+    | tail -n 1 | sed 's|.*refs/tags/||')" || REPO_REF=""
+  [ -n "$REPO_REF" ] || REPO_REF="main"
+fi
+
 if [ -d "$SRC_DIR/.git" ]; then
   # Already installed: this is an upgrade. Fetch and hard-reset rather than
   # pull, because a merge conflict in a directory the user never edits on
@@ -84,8 +96,12 @@ if [ -d "$SRC_DIR/.git" ]; then
   # unrelated repository that someone happens to keep at this path, it would
   # destroy their work without asking.
   ORIGIN_URL="$(git -C "$SRC_DIR" remote get-url origin 2>/dev/null || true)"
+  # Matched whole, not by substring: this branch ends in `reset --hard`, and
+  # "any URL with hobbyist in it" is not proof the checkout is ours.
   case "$ORIGIN_URL" in
-    *hobbyist*) ;;
+    "$REPO_URL"|"${REPO_URL%.git}"|"${REPO_URL%.git}.git") ;;
+    git@github.com:uziiuzair/hobbyist|git@github.com:uziiuzair/hobbyist.git) ;;
+    ssh://git@github.com/uziiuzair/hobbyist|ssh://git@github.com/uziiuzair/hobbyist.git) ;;
     *) die "$SRC_DIR is a git checkout, but its origin is not hobbyist." \
            "origin is: ${ORIGIN_URL:-(none)}
 

@@ -10,12 +10,28 @@ import type { Readable } from 'node:stream'
 import type { CloneMechanism, CloneResult, ElevatedTreeOps } from './copy.js'
 import { HobbyError } from './errors.js'
 import { DEFAULT_PORT_BIND } from './runtime.js'
-import type { BuildSpec, ComputeRuntime, ContainerId, ContainerSpec, ContainerStatus, ExecStream } from './runtime.js'
+import type {
+  BuildSpec,
+  ComputeRuntime,
+  ContainerId,
+  ContainerSpec,
+  ContainerStatus,
+  ExecStream,
+  FreezeOptions,
+  FreezeResult,
+} from './runtime.js'
 
 // `stdin`, when given, is piped to the child: `docker build -` reads its
 // build context from it (the streamed build below). Only that caller passes
 // one; every other call leaves stdin closed exactly as before.
-export type ExecFn = (cmd: string, args: string[], opts?: { stdin?: Readable }) => Promise<{ stdout: string; stderr: string }>
+// `env` is added to the child's own environment (never replacing it), for the
+// one caller that hands docker a container's variables by name: see
+// buildCreateArgs.
+export type ExecFn = (
+  cmd: string,
+  args: string[],
+  opts?: { stdin?: Readable; env?: Record<string, string> }
+) => Promise<{ stdout: string; stderr: string }>
 
 // The streaming counterpart of ExecFn, used only by execStream below. A
 // separate seam because ExecFn's contract is "run to completion and hand me
@@ -62,12 +78,17 @@ interface ExecError {
   message?: string
 }
 
-function defaultExec(cmd: string, args: string[], opts?: { stdin?: Readable }): Promise<{ stdout: string; stderr: string }> {
+function defaultExec(
+  cmd: string,
+  args: string[],
+  opts?: { stdin?: Readable; env?: Record<string, string> }
+): Promise<{ stdout: string; stderr: string }> {
   if (opts?.stdin !== undefined) {
     return execWithStdin(cmd, args, opts.stdin)
   }
   return new Promise((resolve, reject) => {
-    execFile(cmd, args, { maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
+    const env = opts?.env === undefined ? undefined : { ...process.env, ...opts.env }
+    execFile(cmd, args, { maxBuffer: 16 * 1024 * 1024, ...(env === undefined ? {} : { env }) }, (error, stdout, stderr) => {
       if (error) {
         const withOutput = error as NodeJS.ErrnoException & { stdout?: string; stderr?: string }
         withOutput.stdout = stdout
@@ -184,11 +205,14 @@ function toRuntimeUnavailable(action: string, err: unknown): HobbyError {
 async function inspectContainer(exec: ExecFn, name: string): Promise<ContainerStatus> {
   try {
     const { stdout } = await exec('docker', ['inspect', name])
-    const parsed = JSON.parse(stdout) as Array<{ State?: { Running?: boolean; ExitCode?: number } }>
+    const parsed = JSON.parse(stdout) as Array<{ State?: { Running?: boolean; Paused?: boolean; ExitCode?: number } }>
     const state = parsed[0]?.State
     return {
       exists: true,
       running: state?.Running ?? false,
+      // A paused container is `Running=true Paused=true`: reported apart so
+      // a frozen container is never read as a serving one.
+      paused: state?.Paused ?? false,
       exitCode: state?.ExitCode ?? null,
     }
   } catch (err) {
@@ -200,10 +224,32 @@ async function inspectContainer(exec: ExecFn, name: string): Promise<ContainerSt
   }
 }
 
-function buildCreateArgs(spec: ContainerSpec): string[] {
+// Variables the docker client reads for itself, or that decide which binary
+// `docker` even is. Handing one of these to the client's own environment
+// would change what the client does (DOCKER_HOST points it at another
+// daemon), so a container variable with one of these names stays on argv.
+function clientReadsVariable(key: string): boolean {
+  return key === 'PATH' || key === 'HOME' || key.startsWith('DOCKER_')
+}
+
+// A container's variables are passed by NAME (`-e KEY`), with the value in
+// the docker client's own environment, not as `-e KEY=VALUE`. argv is
+// readable by every local user through `ps` and /proc/<pid>/cmdline for as
+// long as the client runs, and these values are the Postgres superuser
+// password and an app's secrets; a process's environment is readable only by
+// its owner and root. `-e KEY` with no `=` makes the client copy the value
+// from its environment, which also keeps a value with a newline in it
+// intact, which --env-file would not.
+function buildCreateArgs(spec: ContainerSpec): { args: string[]; env: Record<string, string> } {
   const args = ['create', '--name', spec.name]
+  const env: Record<string, string> = {}
   for (const [key, value] of Object.entries(spec.env)) {
-    args.push('-e', `${key}=${value}`)
+    if (clientReadsVariable(key)) {
+      args.push('-e', `${key}=${value}`)
+    } else {
+      args.push('-e', key)
+      env[key] = value
+    }
   }
   for (const port of spec.ports) {
     // Always with an explicit bind address. `-p 15432:5432` (no address) is
@@ -234,7 +280,7 @@ function buildCreateArgs(spec: ContainerSpec): string[] {
   // After the image, as `docker create IMAGE [COMMAND] [ARG...]` reads it.
   // Every element is its own argv entry, never a shell string.
   args.push(...(spec.command ?? []))
-  return args
+  return { args, env }
 }
 
 // Merges the two output streams of `docker logs --timestamps` into one text
@@ -284,10 +330,97 @@ export function mergeTimestampedLogs(stdout: string, stderr: string): string {
   return out.length === 0 ? '' : `${out.join('\n')}\n`
 }
 
-export function createDockerRuntime(exec: ExecFn = defaultExec, spawnFn: SpawnFn = defaultSpawn): ComputeRuntime {
-  async function run(args: string[]): Promise<{ stdout: string; stderr: string }> {
+// The grace a frozen container gets when remove() has to stop it first. The
+// same ten seconds the app kind gives a stop.
+const REMOVE_PAUSED_STOP_SEC = 10
+
+// Runs inside the helper container, with the frozen container's full id as
+// $1. The cgroup is found by that id rather than built from a path, because
+// the path depends on the cgroup driver (`docker/<id>` under cgroupfs,
+// `system.slice/docker-<id>.scope` under systemd). `cgroup.freeze` reading 1
+// is the check that this is a v2 cgroup and that it is the frozen one: on a
+// cgroup v1 host there is no such file and nothing is written.
+//
+// memory.reclaim takes a byte count and fails when it cannot reclaim all of
+// it, having reclaimed what it could, so asking for everything a few times
+// and ignoring the failures is the whole algorithm. Without swap only file
+// pages can go, and the two numbers printed say how far it got.
+const RECLAIM_SCRIPT = [
+  'd=$(find /sys/fs/cgroup -type d -name "*$1*" 2>/dev/null | head -n 1)',
+  'if [ -z "$d" ] || [ "$(cat "$d/cgroup.freeze" 2>/dev/null)" != "1" ] || [ ! -e "$d/memory.reclaim" ]; then echo "hobby-reclaim unsupported"; exit 0; fi',
+  'before=$(cat "$d/memory.current")',
+  'i=0; while [ "$i" -lt 6 ]; do cat "$d/memory.current" > "$d/memory.reclaim" 2>/dev/null; i=$((i+1)); done',
+  'echo "hobby-reclaim $before $(cat "$d/memory.current")"',
+].join('\n')
+
+// Pushes a frozen container's pages out, from a short privileged helper
+// container with the host's cgroup tree mounted. The daemon cannot write
+// memory.reclaim itself: it may not be root (a user systemd unit is a
+// supported install), and on macOS it is not on the machine that has the
+// cgroup at all. Docker can, and whoever can run docker can already do this.
+//
+// Never a pull, for the reason createContainerTreeOps gives below: the first
+// candidate image already on the box is used, and none is not an error, it
+// is a freeze without a reclaim.
+async function reclaimFrozen(exec: ExecFn, name: string, images: string[]): Promise<FreezeResult> {
+  let image: string | null = null
+  for (const candidate of [...new Set(images.filter((i) => i.length > 0))]) {
     try {
-      return await exec('docker', args)
+      await exec('docker', ['image', 'inspect', '--format', '{{.Id}}', candidate])
+      image = candidate
+      break
+    } catch {
+      // Not on this box. Try the next.
+    }
+  }
+  if (image === null) {
+    return { reclaimed: false, detail: 'no reclaim image is present on this box' }
+  }
+  const { stdout: idOut } = await exec('docker', ['inspect', '--format', '{{.Id}}', name])
+  const id = idOut.trim()
+  if (!/^[0-9a-f]{12,64}$/.test(id)) {
+    return { reclaimed: false, detail: `docker did not report an id for ${name}` }
+  }
+  const { stdout } = await exec('docker', [
+    'run',
+    '--rm',
+    '--pull',
+    'never',
+    '--privileged',
+    '--cgroupns=host',
+    '--network',
+    'none',
+    '-v',
+    '/sys/fs/cgroup:/sys/fs/cgroup',
+    '--entrypoint',
+    'sh',
+    image,
+    '-c',
+    RECLAIM_SCRIPT,
+    'sh',
+    id,
+  ])
+  const parts =
+    stdout
+      .split('\n')
+      .map((l) => l.trim())
+      .find((l) => l.startsWith('hobby-reclaim '))
+      ?.split(/\s+/) ?? []
+  const before = Number(parts[1])
+  const after = Number(parts[2])
+  if (parts.length < 3 || !Number.isFinite(before) || !Number.isFinite(after)) {
+    return {
+      reclaimed: false,
+      detail: 'this host has no memory.reclaim for the container (cgroup v1, or a kernel older than 5.19)',
+    }
+  }
+  return { reclaimed: true, detail: `${before} bytes resident before, ${after} after` }
+}
+
+export function createDockerRuntime(exec: ExecFn = defaultExec, spawnFn: SpawnFn = defaultSpawn): ComputeRuntime {
+  async function run(args: string[], env?: Record<string, string>): Promise<{ stdout: string; stderr: string }> {
+    try {
+      return await (env === undefined || Object.keys(env).length === 0 ? exec('docker', args) : exec('docker', args, { env }))
     } catch (err) {
       throw toRuntimeUnavailable(`docker ${args[0] ?? ''}`, err)
     }
@@ -314,7 +447,8 @@ export function createDockerRuntime(exec: ExecFn = defaultExec, spawnFn: SpawnFn
       // error after: a failed pull used to arrive as the whole pull log in
       // the hint.
       await ensureImage(exec, spec.image)
-      await run(buildCreateArgs(spec))
+      const create = buildCreateArgs(spec)
+      await run(create.args, create.env)
       return spec.name
     },
 
@@ -344,6 +478,12 @@ export function createDockerRuntime(exec: ExecFn = defaultExec, spawnFn: SpawnFn
       }
     },
 
+    // Docker refuses to remove a paused container ("container is paused and
+    // must be unpaused first"). A frozen app is asleep by every measure the
+    // rest of the daemon uses, and callers remove a sleeping resource's
+    // container without stopping it first (envRoute in the daemon's
+    // routes.ts does), so that refusal is handled here: stop it, which ends
+    // a frozen container cleanly, and remove it again.
     async remove(name: string): Promise<void> {
       try {
         await exec('docker', ['rm', name])
@@ -352,7 +492,58 @@ export function createDockerRuntime(exec: ExecFn = defaultExec, spawnFn: SpawnFn
         if (isNotFound(e.stderr)) {
           return
         }
-        throw toRuntimeUnavailable('docker rm', err)
+        if (!/is paused/i.test(e.stderr ?? '')) {
+          throw toRuntimeUnavailable('docker rm', err)
+        }
+        try {
+          await exec('docker', ['stop', '-t', String(REMOVE_PAUSED_STOP_SEC), name])
+          await exec('docker', ['rm', name])
+        } catch (retryErr) {
+          if (isNotFound(errorOf(retryErr).stderr)) {
+            return
+          }
+          throw toRuntimeUnavailable('docker rm', retryErr)
+        }
+      }
+    },
+
+    // `docker pause` is the cgroup freezer. Pausing a container that is
+    // already paused is a success here, since the postcondition holds.
+    //
+    // Then the reclaim, which is what turns "not scheduled" into "not
+    // resident": a frozen process still holds every page it had. Measured
+    // 2026-12-02 on an Apple Silicon Mac (Docker 29.4.0 in OrbStack, cgroup
+    // v2, cgroupfs driver): a paused node process went from 141MB to 600KB
+    // resident, and the helper took 0.32s. Best effort by contract, see
+    // FreezeResult: any failure here leaves a correctly frozen container.
+    async freeze(name: string, opts?: FreezeOptions): Promise<FreezeResult> {
+      try {
+        await exec('docker', ['pause', name])
+      } catch (err) {
+        if (!/already paused/i.test(errorOf(err).stderr ?? '')) {
+          throw toRuntimeUnavailable('docker pause', err)
+        }
+      }
+      try {
+        return await reclaimFrozen(exec, name, opts?.reclaimImages ?? [])
+      } catch (err) {
+        const e = errorOf(err)
+        return { reclaimed: false, detail: (e.stderr ?? e.message ?? String(err)).trim() }
+      }
+    },
+
+    // Thawing a container that is not paused is a success for the same
+    // reason. One that is not running at all is not: there is nothing to
+    // thaw, and the caller has to start it instead.
+    async thaw(name: string): Promise<void> {
+      try {
+        await exec('docker', ['unpause', name])
+      } catch (err) {
+        const status = await inspectContainer(exec, name)
+        if (status.running && status.paused !== true) {
+          return
+        }
+        throw toRuntimeUnavailable('docker unpause', err)
       }
     },
 

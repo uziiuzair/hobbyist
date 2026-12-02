@@ -167,3 +167,117 @@ wake.
 
 Recorded as ADR 0020
 (`docs/decisions/0020-no-autoprewarm-and-no-declared-roles-or-databases.md`).
+
+## Amendment, 2026-12-02: a sleeping app is frozen, not stopped
+
+Until now "asleep" meant one thing for every kind: the container is stopped
+and the wake is a cold start. For an `app` it now means frozen by default.
+The research is
+`docs/compute/research/2026-08-23-sleep-is-a-policy-not-a-runtime.md`, filed
+in August and neither built nor declined until this change.
+
+**Built.** `ComputeRuntime` (`packages/core/src/runtime.ts`) has an optional
+`freeze` and `thaw`, and `ContainerStatus` has `paused`. The docker runtime
+(`packages/core/src/docker.ts`) implements freeze as `docker pause` followed
+by `reclaimFrozen`, which writes the container's `memory.reclaim` from a
+short privileged helper container, because the daemon may not be root and on
+macOS is not on the machine that has the cgroup. The helper runs the first
+image already on the box, never a pull. The reclaim is best effort: any
+failure leaves a correctly frozen container that holds its memory.
+
+`restContainer` (`packages/app/src/app.ts`) is the one place an app's
+container is put to rest, called by `stopApp` and by the end of
+`createAppResource` and of an in-place `deployApp`. `startApp` calls
+`thawIfFrozen` first and starts the container only when there was nothing to
+thaw. The resource state is still `sleeping` and the wake still goes through
+`startApp`, so the router, the wake holds, the CLI, Studio and MCP see no new
+state.
+
+**The switch.** `HobbyConfig.sleepMode` (`HOBBY_SLEEP_MODE`), `freeze` or
+`stop`, default `freeze`. Box-wide, not per project or per resource. What a
+wake does is decided by what the container is, not by the mode, so a box
+switched to `stop` still thaws what it froze earlier.
+
+**Only `app`.** Postgres always stops: a cleanly stopped data directory is
+what branching and snapshots clone, and a frozen postmaster is not one. A
+worker always stops: its runner flushes Durable Object storage on SIGTERM
+(`docs/compute/CLAUDE.md`, issue #95), and nothing has measured a frozen
+workerd.
+
+**Fallbacks, each tested against the fake runtime**
+(`packages/app/test/freeze.test.ts`):
+
+- A freeze that fails stops the container instead. The app is still asleep.
+- A thaw that fails stops the container and starts it cold.
+- A frozen container does not survive the host or docker restarting. It
+  comes back exited, and `startApp` starts it cold, as before.
+- A runtime with no `freeze` stops.
+
+**Reconcile** (`packages/cli/src/daemon/reconcile.ts`) has a `frozen` bucket.
+Docker reports a paused container as running and its published port still
+accepts a connection, so without the bucket every frozen app was relabeled
+awake at daemon start and never slept again.
+
+**Docker's behaviour with a paused container**, read off Docker 29.4.0 on
+2026-12-02 rather than assumed: `docker start` refuses it, `docker rm`
+refuses it (the runtime's `remove` stops it and removes it again), and
+`docker stop` ends it cleanly: the process ran its SIGTERM handler and exited
+0, in 140ms.
+
+**Measured, 2026-12-02.** A node HTTP fixture holding 60MB, not a Next.js
+app, so these show the mechanism and are not a cold start benchmark.
+
+| Box | Awake | Frozen | Wake to HTTP 200 |
+|---|---|---|---|
+| Apple Silicon Mac, Docker 29.4.0 in OrbStack, cgroupfs driver | 150MB | 516KB | thaw p50 40ms (n=5), cold start p50 181ms |
+| Ubuntu 26.04, kernel 7.0, 23GB RAM, 8GB swap, Docker 29.6.2, systemd driver | 112MB | 1.3MB | thaw 113ms to 194ms (n=5) |
+
+The Mac row ran the real `startApp` and `stopApp` against the real docker
+runtime. The Linux row ran the same docker commands and the same reclaim
+script by hand, not the compiled code. On both the woken process was the
+same process and its clock matched the host.
+
+**A frozen app keeps its database awake, for at most an hour.** A frozen app
+keeps its sockets open, which includes its connection pool to a bound
+database. Those connections go through the proxy (issue #53), so the proxy
+counts them and the hibernator (`tick`,
+`packages/cli/src/daemon/hibernator.ts`) never sleeps a database with a
+connection open. A stopped app closed them and its database slept after the
+threshold. The frozen process cannot run its own idle timers, and the proxy
+cannot tell which connections are the frozen app's on macOS, where the
+source address is the VM's gateway, so the connections cannot be closed from
+outside while it stays frozen.
+
+So sleep has a second stage. `stopLongFrozen` (same file) runs at the start
+of every hibernator tick and, for a `sleeping` resource whose kind declares
+`deepSleep` (`ResourceKindHandler`, `packages/core/src/kinds.ts`; only `app`
+does, as `deepSleepApp`), calls it once the resource has been asleep for
+`HobbyConfig.freezeStopAfterSeconds` (`HOBBY_FREEZE_STOP_AFTER_SECONDS`,
+default 3600, `null` for never). `deepSleepApp` stops the frozen container
+cleanly and leaves the app `sleeping`; its next wake is a cold start. The
+stop closes the pool, and the database then sleeps on its own threshold as
+it always did. The hour was chosen by the author on 2026-12-02, not
+measured.
+
+The clock is the daemon's own memory of when it first saw the resource
+asleep, since the store records no time of sleep, so a daemon restart starts
+every frozen app's hour again: later than an hour, never earlier. Each sleep
+gets one attempt. A stop that fails is logged and not retried, and the app
+stays frozen and wakeable. A project that is released or held by an
+operation is skipped and tried again on the next tick. Tested in
+`packages/cli/test/hibernator-frozen.test.ts`, against the fake runtime
+only: the claim that the stop lets the database sleep rests on how a stopped
+app behaved before this change, and was not run end to end with a real
+database.
+
+**Also not done:**
+
+- No box without swap was tested. There the reclaim can push out file pages
+  only, so a frozen app keeps most of its memory until the hour is up.
+- No Next.js app, no app with a database, and nothing above one app at a
+  time, on this change. The August research measured four frozen Next.js
+  apps on a 1GB droplet.
+- A pinned project's frozen app (one put to sleep by hand) is stopped after
+  the hour like any other. Pinning says "never auto-sleep", and this is not
+  the decision to sleep, only how deep an existing sleep is.
+- No CLI, Studio or MCP surface shows frozen apart from `sleeping`.

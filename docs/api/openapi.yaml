@@ -27,7 +27,7 @@ info:
     serves Studio and is what Caddy or a tailnet exposes, is gated
     (`isAuthenticated`, packages/cli/src/daemon/studio/routes.ts): every
     `/v1` route there needs either the operator session cookie
-    (`hobby_studio_session`, set by POST /studio/login) or an API token as
+    (`__Host-hobby_studio_session`, set by POST /studio/login) or an API token as
     `Authorization: Bearer <token>` (ADR 0018). Only `/studio/login`,
     `/studio/logout`, `/studio/session`, `/studio/token` and `/v1/health`
     answer unauthenticated there (`UNAUTHENTICATED_PATHS`). A request that
@@ -1010,7 +1010,7 @@ paths:
 
   /studio/login:
     post:
-      summary: "Operator sign-in. Sets the session cookie (hobby_studio_session). Wrong password, unknown password and no-credential-yet all fail with the same generic message; repeated failures are throttled per source address. Unauthenticated by necessity."
+      summary: "Operator sign-in. Sets the session cookie (__Host-hobby_studio_session). Wrong password, unknown password and no-credential-yet all fail with the same generic message; repeated failures are throttled per source address. Unauthenticated by necessity."
       security: []
       requestBody:
         content:
@@ -1101,7 +1101,7 @@ components:
     sessionCookie:
       type: apiKey
       in: cookie
-      name: hobby_studio_session
+      name: __Host-hobby_studio_session
       description: "Set by POST /studio/login (SESSION_COOKIE_NAME, packages/cli/src/daemon/studio/session.ts). Tried first because it is the cheap, in-memory check."
     bearerToken:
       type: http

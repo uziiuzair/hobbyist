@@ -105,7 +105,9 @@ test('creating an app from a Dockerfile builds, proves it serves, and leaves it 
   // Sleeping, not running: proving it boots is what create is for, and
   // sleeping is the correct resting state for a system whose premise is sleep.
   assert.equal(app.state, 'sleeping')
-  assert.equal((await runtime.inspect(app.config.containerName)).running, false)
+  // Asleep means frozen by default (freeze.test.ts): the process that proved
+  // it serves is kept, paused, for the first wake to thaw.
+  assert.equal((await runtime.inspect(app.config.containerName)).paused, true)
 })
 
 // No caps reach the runtime any more (issue #150): `docker build --memory`
@@ -1103,7 +1105,7 @@ test('after a rolling deploy, stop, wake and rm all act on the container the dep
   assert.equal(name, 'hobby-blog-web_b')
 
   await stopApp(deps, deployed)
-  assert.equal((await runtime.inspect(name)).running, false)
+  assert.equal((await runtime.inspect(name)).paused, true)
   assert.equal(deps.store.getResource(before.id)?.state, 'sleeping')
 
   const asleep = deps.store.getResource(before.id)
