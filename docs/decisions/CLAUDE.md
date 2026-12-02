@@ -83,5 +83,6 @@ a user store). 0019 already records the third, proxy login throttling.
 
 0023 and 0024 are held by PR #225 and PR #230 and are not on this branch. 0025
 and 0026 were accepted on 2026-12-02. 0025 supersedes 0007 for scope. 0026
-replaces 0008's single credential and 0018's tokens only as each phase ships:
-until then 0008 and 0018 still describe the code.
+replaces 0008's single credential and 0018's tokens only as each phase ships.
+As of 2026-12-02 accounts and the org exist beside them: the operator
+password and tokens of 0008 and 0018 still work, unchanged, as the box owner.

@@ -29,7 +29,7 @@ use, on hardware the business owns.**
 | Layer | For | Wedge | Built? |
 |---|---|---|---|
 | Developer primitives: databases, workers, containers, queues | Developers | Everything that can sleep does, and wakes on demand | Yes |
-| Business capabilities: identity, mail, drive, chat, meet | People who never open a terminal | Nothing is installed alone. Shared login is the floor, working together is the product | **Barely.** Admin accounts exist (`hobby auth admin create`). No org, no people, no apps |
+| Business capabilities: identity, mail, drive, chat, meet | People who never open a terminal | Nothing is installed alone. Shared login is the floor, working together is the product | **Identity only.** A box can have an Organization, with admins, people and CLI access (`hobby create org`, the People screen). No apps, and Hobbyist is not yet the login for anything |
 
 A box is **solo**, which is Hobbyist as described above, or it has **exactly
 one org**. An org brings accounts, a portal, and a Studio where an admin adds
@@ -165,14 +165,14 @@ Postgres. Volumes arrive in Phase 3, which keeps volume lifecycle out of the
 hardest phase.
 
 After Phase 3, by ADR 0025 and 0026, the org and identity arrive in their own
-phases. C to E are not built:
+phases. D and E are not built:
 
 | Phase | Ships |
 |---|---|
 | **0** | The record: ADR 0025 and 0026, the design, a gate proving Better Auth runs in the daemon. Done |
 | **A** | The new CLI shape: `hobby setup`, `create project`, `auth`, `add`, mostly as stubs. Done |
 | **B** | Accounts: box-created admins only. Done |
-| **C** | The org, roles, CLI policy, default deny |
+| **C** | The org, roles, CLI policy, default deny. Done |
 | **D** | The login provider, the portal, app access, the address adapters |
 | **E** | The CLI signs in as a person |
 

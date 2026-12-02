@@ -1,7 +1,9 @@
 # `docs/identity/` accounts, the org, and Hobbyist as the login
 
-**Status:** RATIFIED. Phase B (accounts) is built and walked
-(`research/2026-12-02-phase-b-walked.md`). Nothing after it is built. Opened by ADR 0026, which depends on ADR
+**Status:** RATIFIED. Phases B (accounts) and C (the org, people and roles)
+are built and walked (`research/2026-12-02-phase-b-walked.md`,
+`research/2026-12-02-phase-c-walked.md`). Who may call each route is in
+`specs/2026-12-02-route-classification.md`. Phases D and E are not built. Opened by ADR 0026, which depends on ADR
 0025. Both were accepted on 2026-12-02. The design is
 `docs/superpowers/specs/2026-11-30-orgs-identity-and-cli-phasing-design.md`,
 amended by `specs/2026-12-02-addresses-without-tailscale-and-local-certificates.md`.
