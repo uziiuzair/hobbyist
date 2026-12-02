@@ -395,11 +395,33 @@ async function logoutHandler(ctx: DaemonContext, req: IncomingMessage, res: Serv
   return { status: 200, body: { ok: true } }
 }
 
-function sessionHandler(ctx: DaemonContext, req: IncomingMessage): RouteResult {
-  const state = stateFor(ctx)
-  const token = readSessionCookie(req)
-  const authenticated = token !== null && state.sessions.verify(token, currentCredential(ctx))
-  return { status: 200, body: { authenticated } }
+// GET /studio/session. Open to everyone, because it is how the page finds
+// out it is not signed in. To a stranger it says `{ authenticated: false }`
+// and nothing else, on every box. To someone signed in on a box with
+// accounts it also says who they are, so the page can show a name and tell
+// the box owner their old credential is still live. On a box with no
+// accounts the answer is exactly what it has always been.
+//
+// Cookies only. A bearer token is never checked here: this route is open,
+// and checking one would let anyone spend the daemon's argon2 time for free.
+async function sessionHandler(ctx: DaemonContext, req: IncomingMessage): Promise<RouteResult> {
+  const principal = await resolveCookiePrincipal(ctx, req)
+  if (!mayReachControlPlane(principal)) {
+    return { status: 200, body: { authenticated: false } }
+  }
+  if (ctx.identity === undefined || principal === null) {
+    return { status: 200, body: { authenticated: true } }
+  }
+  const who =
+    principal.kind === 'box-owner'
+      ? { kind: 'box-owner' }
+      : {
+          kind: 'account',
+          name: principal.account.name,
+          email: principal.account.email,
+          isAdmin: principal.account.isAdmin,
+        }
+  return { status: 200, body: { authenticated: true, who } }
 }
 
 // Registers Studio's three routes on `app`. Session cookies are set by
@@ -454,7 +476,7 @@ export function mountStudioRoutes(app: Router, ctx: DaemonContext): void {
 
   app.add('POST', '/studio/logout', (routeCtx, req, res) => logoutHandler(routeCtx, req, res))
 
-  app.add('GET', '/studio/session', (routeCtx, req) => Promise.resolve(sessionHandler(routeCtx, req)))
+  app.add('GET', '/studio/session', (routeCtx, req) => sessionHandler(routeCtx, req))
 
   app.add('POST', '/studio/token', (routeCtx, req) => tokenHandler(routeCtx, req))
 }
@@ -518,26 +540,9 @@ export async function isAuthenticated(ctx: DaemonContext, req: IncomingMessage):
 // Throws ThrottledError exactly where the bearer check always has.
 export async function resolvePrincipal(ctx: DaemonContext, req: IncomingMessage): Promise<Principal | null> {
   const state = stateFor(ctx)
-  const operatorCookie = readSessionCookie(req)
-  const cookieHeader = typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined
-  const accountCookie = hasAccountCookie(cookieHeader)
-
-  // Both kinds of session, on a box that has accounts. On a box with none,
-  // an account cookie is noise and the box password session stands, exactly
-  // as before accounts existed.
-  if (operatorCookie !== null && accountCookie && ctx.identity !== undefined) {
-    return null
-  }
-
-  if (operatorCookie !== null && state.sessions.verify(operatorCookie, currentCredential(ctx))) {
-    return { kind: 'box-owner', via: 'operator-session' }
-  }
-
-  if (accountCookie && ctx.identity !== undefined && cookieHeader !== undefined) {
-    const account = await whoIs(ctx.identity, new Headers({ cookie: cookieHeader }))
-    if (account !== null) {
-      return { kind: 'account', account }
-    }
+  const fromCookie = await resolveCookiePrincipal(ctx, req)
+  if (fromCookie !== null || presentsBothSessions(ctx, req)) {
+    return fromCookie
   }
 
   const bearer = readBearerToken(req.headers.authorization)
@@ -553,6 +558,37 @@ export async function resolvePrincipal(ctx: DaemonContext, req: IncomingMessage)
   }
   state.throttle.succeed(key)
   return { kind: 'box-owner', via: 'legacy-token' }
+}
+
+// Both kinds of session cookie, on a box that has accounts. On a box with
+// none, an account cookie is noise and the box password session stands,
+// exactly as before accounts existed.
+function presentsBothSessions(ctx: DaemonContext, req: IncomingMessage): boolean {
+  const cookieHeader = typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined
+  return ctx.identity !== undefined && readSessionCookie(req) !== null && hasAccountCookie(cookieHeader)
+}
+
+// The first two of the three: who the request's cookies say it is. No token,
+// no throttle, nothing that costs a hash, so the open session route can use
+// it too.
+async function resolveCookiePrincipal(ctx: DaemonContext, req: IncomingMessage): Promise<Principal | null> {
+  if (presentsBothSessions(ctx, req)) {
+    return null
+  }
+
+  const operatorCookie = readSessionCookie(req)
+  if (operatorCookie !== null && stateFor(ctx).sessions.verify(operatorCookie, currentCredential(ctx))) {
+    return { kind: 'box-owner', via: 'operator-session' }
+  }
+
+  const cookieHeader = typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined
+  if (ctx.identity !== undefined && cookieHeader !== undefined && hasAccountCookie(cookieHeader)) {
+    const account = await whoIs(ctx.identity, new Headers({ cookie: cookieHeader }))
+    if (account !== null) {
+      return { kind: 'account', account }
+    }
+  }
+  return null
 }
 
 // Reduces a request to exactly the identity ../routes.ts's `dispatch` routes

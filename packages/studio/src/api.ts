@@ -60,7 +60,11 @@ function looksLikeErrorEnvelope(value: unknown): value is ErrorEnvelope {
   );
 }
 
-const LOGIN_PATHS = new Set(["/studio/login", "/studio/token"]);
+const LOGIN_PATHS = new Set([
+  "/studio/login",
+  "/studio/token",
+  "/identity/sign-in/email",
+]);
 const unauthorizedHandlers = new Set<() => void>();
 
 // Registers a listener for a 401 on any authenticated route. Returns the
@@ -154,8 +158,29 @@ export function logout(): Promise<void> {
   return request("/studio/logout", { method: "POST" });
 }
 
-export function session(): Promise<{ authenticated: boolean }> {
+// An account signing in with its own email and password (ADR 0026). Same
+// shape of answer as login above, and the same single failure message
+// whatever went wrong, so the form shows it as it comes.
+export function signIn(email: string, password: string): Promise<void> {
+  return request("/identity/sign-in/email", jsonBody({ email, password }));
+}
+
+// Who is signed in. Present only on a box that has accounts; a box with none
+// says `{ authenticated }` alone, as it always has.
+export type Who =
+  | { kind: "box-owner" }
+  | { kind: "account"; name: string; email: string; isAdmin: boolean };
+
+export function session(): Promise<{ authenticated: boolean; who?: Who }> {
   return request("/studio/session");
+}
+
+// The few words Studio shows for who is signed in, or null when the daemon
+// did not say.
+export function describeWho(who: Who | undefined): string | null {
+  if (who === undefined) return null;
+  if (who.kind === "box-owner") return "Signed in with the box password";
+  return who.name.trim().length > 0 ? who.name : who.email;
 }
 
 // --- Host ---

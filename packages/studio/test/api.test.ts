@@ -208,3 +208,38 @@ test('a network failure (fetch throws) becomes code unreachable', async () => {
     }
   )
 })
+
+// --- accounts (ADR 0026) ----------------------------------------------------
+
+test('signIn posts the email and password to /identity/sign-in/email', async () => {
+  const calls = installFakeFetch(() => jsonResponse(200, { ok: true }))
+  await api.signIn('ada@acme.test', 'a long enough password')
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0]?.url, '/identity/sign-in/email')
+  assert.equal(calls[0]?.method, 'POST')
+  assert.deepEqual(calls[0]?.body, { email: 'ada@acme.test', password: 'a long enough password' })
+})
+
+test('a wrong account password belongs to the form, and does not end the session view', async () => {
+  let dropped = 0
+  const off = api.onUnauthorized(() => {
+    dropped += 1
+  })
+  installFakeFetch(() => jsonResponse(401, { error: { code: 'unauthorized', message: 'invalid credentials' } }))
+  await assert.rejects(api.signIn('ada@acme.test', 'wrong wrong wrong'), (err: unknown) => err instanceof api.ApiError && err.message === 'invalid credentials')
+  off()
+  assert.equal(dropped, 0)
+})
+
+test('session passes through who is signed in, when the daemon says', async () => {
+  installFakeFetch(() => jsonResponse(200, { authenticated: true, who: { kind: 'account', name: 'Ada Admin', email: 'ada@acme.test', isAdmin: true } }))
+  const result = await api.session()
+  assert.deepEqual(result.who, { kind: 'account', name: 'Ada Admin', email: 'ada@acme.test', isAdmin: true })
+})
+
+test('describeWho says who is signed in, in words', () => {
+  assert.equal(api.describeWho(undefined), null)
+  assert.equal(api.describeWho({ kind: 'box-owner' }), 'Signed in with the box password')
+  assert.equal(api.describeWho({ kind: 'account', name: 'Ada Admin', email: 'ada@acme.test', isAdmin: true }), 'Ada Admin')
+  assert.equal(api.describeWho({ kind: 'account', name: '', email: 'ada@acme.test', isAdmin: true }), 'ada@acme.test')
+})

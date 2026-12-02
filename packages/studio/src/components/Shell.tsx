@@ -10,6 +10,7 @@ import type { ReactNode } from "react";
 import { useEffect, useRef, useState } from "react";
 import type { Project, Resource, WorkerResource } from "@hobby.sh/core";
 import { navigate } from "../lib/router.js";
+import { describeWho, type Who } from "../api.js";
 import { Wrapper } from "./reusable/wrapper.js";
 import { Button } from "./reusable/button.js";
 import { Badge } from "./reusable/badge.js";
@@ -322,6 +323,7 @@ export function Shell({
   wide,
   crumbs,
   onLogout,
+  who,
   children,
 }: {
   projects: RailProject[];
@@ -331,8 +333,12 @@ export function Shell({
   wide?: boolean;
   crumbs: ReactNode;
   onLogout: () => void;
+  // Who is signed in, on a box that has accounts. Undefined everywhere else,
+  // and then the foot of the rail is exactly what it always was.
+  who?: Who;
   children: ReactNode;
 }) {
+  const signedInAs = describeWho(who);
   const anyAwake = projects.some((row) =>
     row.resources.some((r) => r.state === "running"),
   );
@@ -441,6 +447,19 @@ export function Shell({
         )}
 
         <div className="rail-foot">
+          {signedInAs !== null && (
+            <div
+              className="dim text-xs leading-normal"
+              style={{ padding: "0 10px 8px" }}
+            >
+              <div>{signedInAs}</div>
+              {who?.kind === "box-owner" && (
+                <div>
+                  The box password still works. Retiring it is a later step.
+                </div>
+              )}
+            </div>
+          )}
           <Button
             type="button"
             className="rail-link"

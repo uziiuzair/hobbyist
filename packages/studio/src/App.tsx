@@ -27,7 +27,7 @@ import { findAccountItem, findProjectItem } from "./nav.js";
 import { useAuth } from "./providers/auth-provider.js";
 
 export function App() {
-  const { session, notice, handleLoggedIn, handleLogout } = useAuth();
+  const { session, notice, who, handleLoggedIn, handleLogout } = useAuth();
 
   const segments = useHashRoute();
 
@@ -122,6 +122,7 @@ export function App() {
         </>
       }
       onLogout={handleLogout}
+      who={who}
     >
       {loadError !== null && (
         <div className="page measure" style={{ paddingBottom: 0 }}>
