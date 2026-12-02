@@ -38,6 +38,7 @@ import { startQueueEndpoint } from './queue-endpoint.js'
 import { drainableQueues, queueDeliverFn, queueStateOf, retentionTargets } from './queues.js'
 import { deleteProject, handleRequest } from './routes.js'
 import { createStudioApp, FRONT_DOOR_HEADER } from './studio/routes.js'
+import { openIdentityIfPresent } from './identity.js'
 import { resolveProxyHosts } from './proxy-hosts.js'
 
 const execFileAsync = promisify(execFile)
@@ -471,6 +472,10 @@ export async function startDaemon(
   assertSocketPathFits(opts.socketPath)
 
   await removeStaleSocketIfAny(opts.socketPath)
+
+  // Accounts, when this box has them (identity.ts). Before any listener
+  // binds, so the first request already sees them.
+  await openIdentityIfPresent(ctx, (message) => console.error(message))
 
   const app = createApp(ctx)
   const socketServer = http.createServer(app)

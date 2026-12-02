@@ -17,6 +17,7 @@ import {
   cmdDaemonStop,
   cmdAdd,
   cmdAdopt,
+  cmdAuthAdminCreate,
   cmdAuthWhoami,
   cmdBranch,
   cmdCreate,
@@ -279,6 +280,7 @@ const USAGE: ReadonlyArray<readonly [verb: string, usage: string, what: string]>
   ['auth', 'hobby auth signin <url>', 'the same as hobby login <url>'],
   ['auth', 'hobby auth signout [url]', 'the same as hobby logout [url]'],
   ['auth', 'hobby auth whoami', 'who this machine is acting as, and on which box'],
+  ['auth', 'hobby auth admin create', 'an admin account for this box, made on the box itself'],
   ['add', 'hobby add', 'what can be added to an organization'],
   ['add', 'hobby add <capability>', 'mail, drive, chat or meet (planned, not built)'],
   ['remote', 'hobby remote ls', 'which boxes this machine knows'],
@@ -528,8 +530,25 @@ export async function run(argv: string[], io: Io, deps: Partial<RunDeps> = {}): 
     // output, so nothing about them can drift. Like login, none of these
     // talks to a daemon through the Api.
     if (cmd === 'auth') {
-      const { positionals, flags } = parseArgs(rest, { bool: ['json'], value: ['name'] })
+      const { positionals, flags } = parseArgs(rest, { bool: ['json', 'password-stdin'], value: ['name', 'email'] })
       const [sub, ...args] = positionals
+      if (sub === 'admin') {
+        if (args.length !== 1 || args[0] !== 'create') {
+          throw new UsageError('usage: hobby auth admin create [--name <name>] [--email <email>] [--password-stdin]')
+        }
+        // Local by definition, like `hobby token`: an admin is made with a
+        // shell on the box, never with a token from another machine, and the
+        // daemon refuses the route over the network regardless.
+        const elsewhere = activeRemote(paths, io.env)
+        if (elsewhere !== null) {
+          throw new HobbyError(
+            'usage',
+            `an admin is created on the box itself, and this machine is logged in to ${elsewhere.url}`,
+            'run `hobby auth admin create` in a shell on that box'
+          )
+        }
+        return await cmdAuthAdminCreate(io, paths, flags)
+      }
       if (sub === 'signin') {
         return await cmdLogin(io, paths, args, flags)
       }
@@ -539,7 +558,7 @@ export async function run(argv: string[], io: Io, deps: Partial<RunDeps> = {}): 
       if (sub === 'whoami') {
         return cmdAuthWhoami(io, paths, flags)
       }
-      throw new UsageError('usage: hobby auth <signin|signout|whoami>')
+      throw new UsageError('usage: hobby auth <signin|signout|whoami|admin create>')
     }
     // Lists the planned catalogue, or says a capability is not built. Never
     // reaches a daemon: there is nothing on the other side to ask yet.

@@ -175,6 +175,10 @@ export interface HealthResponse {
 export interface VersionResponse {
   version: string
 }
+export interface AdminResponse {
+  admin: { id: string; name: string; email: string }
+}
+
 export interface ProjectsResponse {
   projects: Project[]
   // The daemon's own default idle threshold (null when the box never
@@ -739,4 +743,16 @@ export function createApi(transport: string | DaemonClient): Api {
     deleteSnapshot: (id) => call(client, 'DELETE', `/v1/snapshots/${p(id)}`),
     importDatabase: (input) => call(client, 'POST', '/v1/import', input),
   }
+}
+
+// POST /v1/identity/admins. Deliberately not on Api: Api is the surface every
+// transport serves, a remote box included, and this route exists on the unix
+// socket alone (the daemon answers 404 to it over the network, whoever asks).
+// Taking a socket path, not a transport, keeps it from ever being aimed at
+// another machine.
+export function createAdminOverSocket(
+  socketPath: string,
+  input: { name: string; email: string; password: string }
+): Promise<AdminResponse> {
+  return call(createClient(socketPath), 'POST', '/v1/identity/admins', input)
 }

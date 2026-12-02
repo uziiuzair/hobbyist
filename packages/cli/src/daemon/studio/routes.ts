@@ -468,6 +468,18 @@ export function mountStudioRoutes(app: Router, ctx: DaemonContext): void {
 // required already being authenticated it could never usefully answer "no."
 // Everything else, without exception, needs a session: this list is the
 // entire exception surface, and the gate is default-deny around it.
+// Paths the control plane serves on the unix socket and this listener must
+// never serve, to anyone: not a stranger, not an admin, not the box owner
+// with the box password. Each one makes somebody who owns the box, so each
+// takes a shell on the box (ADR 0008, ADR 0026).
+//
+// "Needs the box owner" would not be enough: the box password and every
+// legacy token ARE the box owner over the network. So this is decided by
+// which listener the request arrived on, before anyone is asked who they are,
+// and it answers as an unknown route does, so the path does not even confirm
+// that it exists. Written as normalized segments, like the set below.
+const SOCKET_ONLY_PATHS = new Set(['v1/identity/admins'])
+
 const UNAUTHENTICATED_PATHS = new Set(['studio/login', 'studio/logout', 'studio/session', 'studio/token', 'v1/health'])
 
 // One gate for two credentials (ADR 0018). A browser presents the session
@@ -857,6 +869,12 @@ async function handle(
     if (segments !== null && serveStudioStatic(req, res, segments, studioDistDir)) {
       return
     }
+  }
+
+  if (SOCKET_ONLY_PATHS.has(pathKey(segments))) {
+    const pathname = segments === null ? '' : `/${segments.join('/')}`
+    sendJson(res, 404, { error: { code: 'not_found', message: `unknown route: ${req.method ?? 'GET'} ${pathname}` } })
+    return
   }
 
   if (!requiresAuth(pathKey(segments))) {

@@ -46,6 +46,7 @@ import {
   type IgnoredKey,
   type ProjectResponse,
   type RawResponse,
+  createAdminOverSocket,
 } from './client.js'
 import { CLI_VERSION } from '../version.js'
 import { activeRemote, forgetRemote, listRemotes, saveRemote } from './remote.js'
@@ -3121,6 +3122,72 @@ export function cmdAuthWhoami(io: Io, paths: Paths, flags: Flags): number {
     return 0
   }
   io.out(remote === null ? 'You are the box operator on this machine.' : `You are the box operator on ${remote.url}.`)
+  return 0
+}
+
+// `hobby auth admin create`: make an admin account on this box (ADR 0026).
+// The first one is what turns a box with only a box password into a box with
+// accounts. Run on the box itself and nowhere else: main.ts refuses it when a
+// remote is active, and the daemon refuses the route on its network listener.
+//
+// At a terminal it asks for what the flags did not say, and reads the
+// password without showing it, twice. With no terminal it needs --name,
+// --email and --password-stdin, and reads the password as one line.
+export async function cmdAuthAdminCreate(io: Io, paths: Paths, flags: Flags): Promise<number> {
+  const json = flags.json === true
+  const interactive = io.isTTY === true
+  let name = typeof flags.name === 'string' ? flags.name : undefined
+  let email = typeof flags.email === 'string' ? flags.email : undefined
+  const passwordFromStdin = flags['password-stdin'] === true
+
+  if (!interactive && (name === undefined || email === undefined || !passwordFromStdin)) {
+    throw new UsageError(
+      'with no terminal to ask at, pass --name, --email and --password-stdin (the password is read as one line from stdin)'
+    )
+  }
+
+  if (interactive && !json) {
+    io.out("Let's create an admin for this box.")
+  }
+  if (name === undefined) {
+    io.out('Name:')
+    name = (await io.readLine()).trim()
+  }
+  if (email === undefined) {
+    io.out('Email:')
+    email = (await io.readLine()).trim()
+  }
+  if (name === '' || email === '') {
+    throw new UsageError('I need both a name and an email to create an admin')
+  }
+
+  let password: string
+  if (passwordFromStdin) {
+    password = await io.readLine({ silent: true })
+  } else {
+    io.out(`Password (${MIN_PASSWORD_LENGTH} characters or more, I will not show it):`)
+    password = await io.readLine({ silent: true })
+    // Before the second prompt, so nobody types a short password twice.
+    if (password.length < MIN_PASSWORD_LENGTH) {
+      throw new UsageError(`a password needs at least ${MIN_PASSWORD_LENGTH} characters. Nothing was created`)
+    }
+    io.out('Once more, to be sure:')
+    if ((await io.readLine({ silent: true })) !== password) {
+      throw new UsageError('those two passwords did not match. Nothing was created')
+    }
+  }
+  if (password.length < MIN_PASSWORD_LENGTH) {
+    throw new UsageError(`a password needs at least ${MIN_PASSWORD_LENGTH} characters. Nothing was created`)
+  }
+
+  const { admin } = await createAdminOverSocket(paths.socketPath, { name, email, password })
+  if (json) {
+    io.out(JSON.stringify({ admin }))
+    return 0
+  }
+  io.out('')
+  io.out(`Done. ${admin.name} can now sign in to Studio with that email and password.`)
+  io.out('The box password and your existing tokens still work, as before.')
   return 0
 }
 

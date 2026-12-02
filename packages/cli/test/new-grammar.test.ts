@@ -255,11 +255,11 @@ test('hobby auth whoami names the remote when HOBBY_REMOTE style credentials are
   assert.deepEqual(JSON.parse(json.out.join('\n')), { principal: 'box-operator', remote: 'https://box.example.test' })
 })
 
-test('hobby auth alone, or with an unknown word, is a usage error listing the three', async () => {
+test('hobby auth alone, or with an unknown word, is a usage error listing what there is', async () => {
   for (const argv of [['auth'], ['auth', 'bogus']]) {
     const result = await hobby(argv, { HOBBY_HOME: tempHome() })
     assert.equal(result.code, 2)
-    assert.deepEqual(result.err, ['usage: hobby auth <signin|signout|whoami>'])
+    assert.deepEqual(result.err, ['usage: hobby auth <signin|signout|whoami|admin create>'])
   }
 })
 

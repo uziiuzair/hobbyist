@@ -9,6 +9,8 @@
 // a wire-shaped error response, so every route gets identical error
 // handling for free and none of them can accidentally diverge from it.
 
+import { assertAdminInput, createAdmin } from '@hobby.sh/identity'
+import { ensureIdentity } from './identity.js'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { existsSync } from 'node:fs'
 import { rmdir } from 'node:fs/promises'
@@ -2980,6 +2982,29 @@ async function dispatch(ctx: DaemonContext, req: IncomingMessage): Promise<Route
   // reads it over the unix socket or an authenticated remote (ADR 0018).
   if (method === 'GET' && segments.length === 2 && segments[1] === 'version') {
     return { status: 200, body: { version: CLI_VERSION } }
+  }
+
+  // POST /v1/identity/admins: create an admin account (ADR 0026). The first
+  // call on a box also creates identity.db and its secret.
+  //
+  // Socket-only. The network listener answers 404 for this path to every
+  // caller, the box owner included (studio/routes.ts, SOCKET_ONLY_PATHS):
+  // whoever can make an admin owns the box, so it takes a shell on the box,
+  // which is the root of trust (ADR 0008). The password arrives in the body
+  // and nothing here logs or echoes it.
+  if (method === 'POST' && segments.length === 3 && segments[1] === 'identity' && segments[2] === 'admins') {
+    const body = await readJsonBody(req)
+    const name = isRecord(body) ? body['name'] : undefined
+    const email = isRecord(body) ? body['email'] : undefined
+    const password = isRecord(body) ? body['password'] : undefined
+    if (typeof name !== 'string' || typeof email !== 'string' || typeof password !== 'string') {
+      throw new HobbyError('usage', 'name, email and password are required', 'POST /v1/identity/admins expects { "name": string, "email": string, "password": string }')
+    }
+    // Checked before the database is created, so a refused first admin does
+    // not leave an empty identity.db behind.
+    assertAdminInput({ name, email, password })
+    const admin = await createAdmin(await ensureIdentity(ctx), { name, email, password })
+    return { status: 201, body: { admin: { id: admin.id, name: admin.name, email: admin.email } } }
   }
 
   // POST /v1/import: copy an existing Postgres into a hobby resource

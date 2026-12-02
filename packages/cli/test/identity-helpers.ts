@@ -4,7 +4,7 @@
 
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, mkdtempSync } from 'node:fs'
 import { createServer, request as httpRequest } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -39,8 +39,7 @@ function testConfig(): HobbyConfig {
   }
 }
 
-export function buildContext(): DaemonContext {
-  const home = join(tmpdir(), `hobby-identity-daemon-test-${randomUUID()}`)
+export function buildContext(home: string = join(tmpdir(), `hobby-identity-daemon-test-${randomUUID()}`)): DaemonContext {
   mkdirSync(home, { recursive: true })
   return {
     store: openStore(':memory:'),
@@ -92,6 +91,25 @@ export function withNetworkListener(
 // What the unix socket serves: the bare control-plane app, no gate, no Studio.
 export function withSocketApp(ctx: DaemonContext, fn: (baseUrl: string) => Promise<void>): Promise<void> {
   return withServer(createApp(ctx), ctx, fn)
+}
+
+// A real daemon app on a real unix socket in its own HOBBY_HOME, for tests
+// that drive the CLI end to end. `env` is what to hand the CLI.
+export async function withSocketDaemon(fn: (env: NodeJS.ProcessEnv, ctx: DaemonContext) => Promise<void>): Promise<void> {
+  // Short, because a unix socket path has a small length limit.
+  const home = mkdtempSync(join(tmpdir(), 'hb-'))
+  const ctx = buildContext(home)
+  const server = createServer(createApp(ctx))
+  await new Promise<void>((resolve) => server.listen(ctx.paths.socketPath, () => resolve()))
+  try {
+    await fn({ HOBBY_HOME: home }, ctx)
+  } finally {
+    const closed = new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())))
+    server.closeAllConnections()
+    await closed
+    ctx.identity?.close()
+    ctx.store.close()
+  }
 }
 
 export interface JsonResponse {

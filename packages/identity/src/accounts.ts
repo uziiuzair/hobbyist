@@ -37,10 +37,10 @@ function checkPassword(password: string): void {
   }
 }
 
-export async function createAdmin(
-  identity: Identity,
-  input: { name: string; email: string; password: string }
-): Promise<Account> {
+// What an admin's details must look like, checked with no database in hand,
+// so a caller can refuse bad input before creating anything. Returns the
+// tidied name and email.
+export function assertAdminInput(input: { name: string; email: string; password: string }): { name: string; email: string } {
   const name = input.name.trim()
   const email = input.email.trim().toLowerCase()
   if (name === '') {
@@ -52,6 +52,14 @@ export async function createAdmin(
     throw new HobbyError('usage', `that does not look like an email address: ${input.email}`)
   }
   checkPassword(input.password)
+  return { name, email }
+}
+
+export async function createAdmin(
+  identity: Identity,
+  input: { name: string; email: string; password: string }
+): Promise<Account> {
+  const { name, email } = assertAdminInput(input)
 
   const ctx = await identity.auth.$context
   if ((await ctx.internalAdapter.findUserByEmail(email)) !== null) {

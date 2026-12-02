@@ -729,6 +729,26 @@ is a quick way to see whether your commands go to this machine or to a remote.
 Accepts `--json`, which prints `{ principal, remote }`, with `remote` null on
 a machine with no remote.
 
+### `hobby auth admin create [--name <name>] [--email <email>] [--password-stdin]`
+
+Creates an admin account on this box: a person who signs in to Studio with an
+email and a password of their own. The first one also creates the box's
+account database, `identity.db`, beside `state.db` in `HOBBY_HOME`.
+
+Run it in a shell on the box itself. It talks to the daemon over the unix
+socket only, and refuses to run while this machine is logged in to another
+box. There is no way to create an admin over the network, with any
+credential.
+
+At a terminal it asks for a name, an email and a password (12 characters or
+more, typed twice, never shown). With no terminal, pass `--name` and
+`--email`, and `--password-stdin` to have the password read as one line from
+stdin. Accepts `--json`, which prints `{ admin: { id, name, email } }` and
+never the password.
+
+Nothing existing changes. The box password set by `hobby studio passwd` and
+every token from `hobby login` keep working exactly as before.
+
 ### `hobby remote ls`
 
 Which boxes this machine is logged in to, with the current one marked.
