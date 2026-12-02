@@ -123,6 +123,24 @@ export interface HobbyConfig {
   // Optional so the many test config literals need not name it; absent
   // means 10 seconds (DEFAULT_DEPLOY_DRAIN_MS, packages/app/src/app.ts).
   deployDrainMs?: number
+  // What putting an app to sleep does to its container. `freeze` pauses it
+  // and pushes its memory out, so the wake is a thaw of the same process and
+  // nothing boots; `stop` ends the process, so the wake is a cold start.
+  // Read by the app kind only (stopApp, packages/app/src/app.ts): postgres
+  // always stops, because a cleanly stopped data directory is what branching
+  // and snapshots clone, and a worker always stops, because its runner
+  // flushes Durable Object storage on SIGTERM. Optional so the many test
+  // config literals need not name it; absent means `freeze`
+  // (HOBBY_SLEEP_MODE).
+  sleepMode?: SleepMode
+  // How long a frozen app stays frozen before the hibernator stops it for
+  // real (stopLongFrozen, packages/cli/src/daemon/hibernator.ts). Until then
+  // it wakes by thawing; after, by a cold start. The stop is what closes the
+  // app's connections to its database, so this is also how long a database
+  // is kept awake by a sleeping app. Null means never. Optional so the many
+  // test config literals need not name it; absent means an hour
+  // (DEFAULT_FREEZE_STOP_AFTER_SECONDS, HOBBY_FREEZE_STOP_AFTER_SECONDS).
+  freezeStopAfterSeconds?: number | null
   // Where the daemon's queue enqueue listener answers `POST /enqueue`.
   // Separate from apiPort: a compromised container should be able to reach
   // only this endpoint, with its own per-resource token, not the operator
@@ -251,6 +269,12 @@ export function assertSocketPathFits(socketPath: string): void {
 // use site happens to read it first.
 function sanitizeFileConfig(fileConfig: Partial<HobbyConfig>): Partial<HobbyConfig> {
   let sanitized = fileConfig
+  // Refused by name rather than passed through: an unrecognised word would
+  // otherwise reach stopApp as neither mode and be read as one of them by
+  // whichever comparison happened to be written.
+  if ('sleepMode' in sanitized && sanitized.sleepMode !== undefined) {
+    sanitized = { ...sanitized, sleepMode: parseSleepMode('sleepMode in the config file', sanitized.sleepMode) }
+  }
   if ('caddyEnabled' in sanitized) {
     const raw: unknown = sanitized.caddyEnabled
     sanitized = { ...sanitized, caddyEnabled: raw === true }
@@ -291,6 +315,26 @@ function envInteger(name: string, raw: string, min: number, max: number): number
 
 const PORT_MAX = 65535
 
+export type SleepMode = 'freeze' | 'stop'
+
+export const DEFAULT_SLEEP_MODE: SleepMode = 'freeze'
+
+// An hour. Long enough that someone who steps away from a site and comes
+// back finds it thawing, short enough that a box does not carry a day's worth
+// of frozen apps and the databases they hold awake.
+export const DEFAULT_FREEZE_STOP_AFTER_SECONDS = 3600
+
+function parseSleepMode(name: string, raw: unknown): SleepMode {
+  if (raw === 'freeze' || raw === 'stop') {
+    return raw
+  }
+  throw new HobbyError(
+    'usage',
+    `${name} must be "freeze" or "stop", got ${JSON.stringify(raw)}`,
+    'freeze pauses a sleeping app and wakes the same process; stop ends it and wakes with a cold start'
+  )
+}
+
 function readEnvConfig(env: NodeJS.ProcessEnv): Partial<HobbyConfig> {
   const config: Partial<HobbyConfig> = {}
   if (env.HOBBY_IMAGE !== undefined) config.image = env.HOBBY_IMAGE
@@ -323,6 +367,15 @@ function readEnvConfig(env: NodeJS.ProcessEnv): Partial<HobbyConfig> {
   }
   if (env.HOBBY_READINESS_POLL_MS !== undefined) {
     config.readinessPollMs = envInteger('HOBBY_READINESS_POLL_MS', env.HOBBY_READINESS_POLL_MS, 1, Number.MAX_SAFE_INTEGER)
+  }
+  if (env.HOBBY_SLEEP_MODE !== undefined) config.sleepMode = parseSleepMode('HOBBY_SLEEP_MODE', env.HOBBY_SLEEP_MODE)
+  if (env.HOBBY_FREEZE_STOP_AFTER_SECONDS !== undefined) {
+    // 'null' means never, on purpose, as it means pinned for the variable
+    // above.
+    config.freezeStopAfterSeconds =
+      env.HOBBY_FREEZE_STOP_AFTER_SECONDS === 'null'
+        ? null
+        : envInteger('HOBBY_FREEZE_STOP_AFTER_SECONDS', env.HOBBY_FREEZE_STOP_AFTER_SECONDS, 1, Number.MAX_SAFE_INTEGER)
   }
   if (env.HOBBY_DEPLOY_DRAIN_MS !== undefined) {
     // Zero is allowed: it means stop the old container as soon as the route

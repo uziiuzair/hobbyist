@@ -24,6 +24,7 @@ import {
   type Resource,
   type ResourceId,
   type Store,
+  DEFAULT_SLEEP_MODE,
   allocateHostPort,
   pruneImageTags,
   removeImageTags,
@@ -237,6 +238,46 @@ async function ensureContainer(deps: AppDeps, config: AppConfig, network: string
   await deps.runtime.ensureCreated(spec)
 }
 
+// Puts a serving container to rest: frozen by default, stopped when the box
+// says so (HobbyConfig.sleepMode) or the runtime cannot freeze. Every path
+// that leaves an app `sleeping` with a container that was just serving goes
+// through here (a sleep, and the end of a create or an in-place deploy), so
+// the first wake after a deploy is a thaw like every later one.
+//
+// Frozen, the process keeps its memory image, its open sockets and its
+// clock, and the wake is `docker unpause` rather than a boot. Measured in
+// docs/compute/research/2026-08-23-sleep-is-a-policy-not-a-runtime.md on a
+// 1GB droplet: 1754ms against 3635ms for a cold start with a cold page
+// cache, 2MB resident while asleep against 104MB awake.
+//
+// What a frozen container does not survive is the host or docker
+// restarting. That needs no handling here: it comes back as an exited
+// container, which startApp starts cold, exactly as before.
+//
+// A freeze that fails falls back to a stop rather than failing the sleep:
+// asleep the slow way is still asleep, and the next wake handles either.
+// The reclaim images are hobby's own postgres image first, since every box
+// with a database has it and it has a shell, then the app's own.
+async function restContainer(deps: AppDeps, config: AppConfig): Promise<void> {
+  const mode = deps.config.sleepMode ?? DEFAULT_SLEEP_MODE
+  if (mode === 'freeze' && deps.runtime.freeze !== undefined) {
+    try {
+      const result = await deps.runtime.freeze(config.containerName, {
+        reclaimImages: [deps.config.image, ...(config.image === null ? [] : [config.image])],
+      })
+      if (!result.reclaimed) {
+        console.error(
+          `app: ${config.containerName} is frozen, but its memory was not pushed out (${result.detail ?? 'no reason given'}); it stays resident until the kernel reclaims it`
+        )
+      }
+      return
+    } catch (err) {
+      console.error(`app: could not freeze ${config.containerName}, stopping it instead: ${errorMessage(err)}`)
+    }
+  }
+  await deps.runtime.stop(config.containerName, { timeoutSec: STOP_TIMEOUT_SEC })
+}
+
 async function replaceContainer(deps: AppDeps, config: AppConfig, network: string): Promise<void> {
   await deps.runtime.stop(config.containerName, { timeoutSec: STOP_TIMEOUT_SEC })
   await deps.runtime.remove(config.containerName)
@@ -380,7 +421,7 @@ export async function createAppResource(deps: AppDeps, opts: CreateAppOptions): 
     // correct resting state for a system whose whole premise is sleep, and
     // proving it boots at create time is what turns "the deploy succeeded but
     // the site is down" into an error at the moment the user is watching.
-    await deps.runtime.stop(containerName, { timeoutSec: STOP_TIMEOUT_SEC })
+    await restContainer(deps, config)
     deps.store.setResourceState(resource.id, 'sleeping')
   } catch (err) {
     if (!(err instanceof HobbyError && (err.code === 'wake_timeout' || err.code === 'wake_failed'))) {
@@ -418,6 +459,27 @@ function defaultProbeFactory(_deps: AppDeps): (config: AppConfig) => () => Promi
   return (config: AppConfig) => tcpProbe({ host: '127.0.0.1', port: config.hostPort, timeoutMs: 500 })
 }
 
+// True when the container was frozen and is now thawed, so there is nothing
+// to start. False when it was not frozen, or was and could not be thawed, in
+// which case it has been stopped and the caller starts it cold.
+async function thawIfFrozen(deps: AppDeps, config: AppConfig): Promise<boolean> {
+  const status = await deps.runtime.inspect(config.containerName)
+  if (status.paused !== true) {
+    return false
+  }
+  try {
+    if (deps.runtime.thaw === undefined) {
+      throw new Error('this runtime cannot thaw a container')
+    }
+    await deps.runtime.thaw(config.containerName)
+    return true
+  } catch (err) {
+    console.error(`app: could not thaw ${config.containerName}, starting it cold instead: ${errorMessage(err)}`)
+    await deps.runtime.stop(config.containerName, { timeoutSec: STOP_TIMEOUT_SEC })
+    return false
+  }
+}
+
 export async function startApp(deps: AppDeps, resource: AppResource): Promise<void> {
   const project = deps.store.getProject(resource.projectId)
   if (project === null) {
@@ -426,8 +488,16 @@ export async function startApp(deps: AppDeps, resource: AppResource): Promise<vo
 
   deps.store.setResourceState(resource.id, 'starting')
   try {
-    await ensureContainer(deps, resource.config, project.networkName)
-    await deps.runtime.start(resource.config.containerName)
+    // A frozen container is thawed, not started: docker refuses to start a
+    // paused container, and a thaw is the whole point of having frozen it.
+    // What the container is decides this, not the sleep mode: a box switched
+    // from freeze to stop still has frozen containers to wake. A thaw that
+    // fails ends the container and falls through to the cold start below,
+    // which is the same wake a stopped app has always had.
+    if (!(await thawIfFrozen(deps, resource.config))) {
+      await ensureContainer(deps, resource.config, project.networkName)
+      await deps.runtime.start(resource.config.containerName)
+    }
   } catch (err) {
     deps.store.setResourceState(resource.id, 'failed')
     throw err
@@ -460,13 +530,49 @@ export async function startApp(deps: AppDeps, resource: AppResource): Promise<vo
 export async function stopApp(deps: AppDeps, resource: AppResource): Promise<void> {
   deps.store.setResourceState(resource.id, 'stopping')
   try {
-    await deps.runtime.stop(resource.config.containerName, { timeoutSec: STOP_TIMEOUT_SEC })
+    await restContainer(deps, resource.config)
   } catch (err) {
     deps.store.setResourceState(resource.id, 'failed')
     throw err
   }
   deps.store.setResourceState(resource.id, 'sleeping')
   deps.activity?.reset(resource.id)
+}
+
+// The second stage of sleep: a frozen container is stopped for real. Frozen
+// is the right rest for an app someone will come back to in minutes, and the
+// wrong one for an app nobody has touched in an hour, for two reasons that
+// both get worse the longer it lasts. Its sockets stay open, and a connection
+// pool to its database is a connection the proxy counts, so the database
+// never sleeps under it (tick, packages/cli/src/daemon/hibernator.ts). And on
+// a box with no swap its memory was never pushed out at all.
+//
+// The same state moves stopApp makes, for the same reason: `stopping` is
+// written before the first await, so a wake cannot land between deciding to
+// stop this container and stopping it. Resolves true when it stopped a
+// frozen container, false when there was nothing frozen to stop.
+export async function deepSleepApp(deps: AppDeps, resource: AppResource): Promise<boolean> {
+  const current = deps.store.getResource(resource.id)
+  if (current === null || current.kind !== 'app' || current.state !== 'sleeping') {
+    return false
+  }
+  deps.store.setResourceState(resource.id, 'stopping')
+  try {
+    const status = await deps.runtime.inspect(current.config.containerName)
+    if (status.paused !== true) {
+      deps.store.setResourceState(resource.id, 'sleeping')
+      return false
+    }
+    await deps.runtime.stop(current.config.containerName, { timeoutSec: STOP_TIMEOUT_SEC })
+  } catch (err) {
+    // Still frozen, as far as anyone knows, and a frozen app is asleep and
+    // wakeable. Recording `failed` here would take a working app out of
+    // service over a stop that only ever was housekeeping.
+    deps.store.setResourceState(resource.id, 'sleeping')
+    throw err
+  }
+  deps.store.setResourceState(resource.id, 'sleeping')
+  return true
 }
 
 // Same shape as destroyPostgres: every step is attempted, real failures are
@@ -685,7 +791,7 @@ async function deployAppLocked(
       throw await notReady(deps, config, result)
     }
 
-    await deps.runtime.stop(config.containerName, { timeoutSec: STOP_TIMEOUT_SEC })
+    await restContainer(deps, config)
     deps.store.setResourceState(resource.id, 'sleeping')
     deps.activity?.reset(resource.id)
 
@@ -742,7 +848,9 @@ async function isServing(deps: AppDeps, resource: AppResource): Promise<boolean>
   if (resource.state !== 'running') {
     return false
   }
-  return (await deps.runtime.inspect(resource.config.containerName)).running
+  // A frozen container reports running and serves nothing.
+  const status = await deps.runtime.inspect(resource.config.containerName)
+  return status.running && status.paused !== true
 }
 
 function drainMs(deps: AppDeps): number {
