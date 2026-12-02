@@ -95,7 +95,7 @@ test('set-password on a box with no accounts is refused in the same words, and g
   })
 })
 
-test('an admin switches CLI access on and off, and makes and unmakes an admin', async () => {
+test('an admin switches CLI access on and off, and it takes effect on the next request', async () => {
   const { ctx, member } = await buildOrgBox()
   await withNetworkListener(ctx, async (baseUrl) => {
     const admin = await signInAs(baseUrl, ADA)
@@ -106,11 +106,52 @@ test('an admin switches CLI access on and off, and makes and unmakes an admin', 
     assert.equal((await send(baseUrl, 'POST', `/v1/people/${member.id}/cli-access`, { cookie: admin, body: { enabled: false } })).status, 200)
     assert.equal((await send(baseUrl, 'GET', '/v1/projects', { cookie: dana })).status, 403)
     assert.equal((await send(baseUrl, 'POST', `/v1/people/${member.id}/cli-access`, { cookie: admin, body: { enabled: 'yes' } })).status, 400)
+  })
+})
 
-    assert.equal((await send(baseUrl, 'POST', `/v1/people/${member.id}/admin`, { cookie: admin, body: { admin: true } })).status, 200)
-    assert.equal((await send(baseUrl, 'GET', '/v1/people', { cookie: dana })).status, 200)
-    assert.equal((await send(baseUrl, 'POST', `/v1/people/${member.id}/admin`, { cookie: admin, body: { admin: false } })).status, 200)
-    assert.equal((await send(baseUrl, 'GET', '/v1/people', { cookie: dana })).status, 403)
+test('over the socket: someone is made an admin and unmade, by email', async () => {
+  const { ctx } = await buildOrgBox()
+  await withSocketApp(ctx, async (baseUrl) => {
+    const made = await send(baseUrl, 'POST', '/v1/identity/admins/role', { body: { email: DANA.email, admin: true } })
+    assert.equal(made.status, 200)
+    assert.equal((made.body as { account: { isAdmin: boolean } }).account.isAdmin, true)
+    assert.equal((await send(baseUrl, 'POST', '/v1/identity/admins/role', { body: { email: ADA.email, admin: false } })).status, 200)
+    assert.equal((await send(baseUrl, 'POST', '/v1/identity/admins/role', { body: { email: DANA.email, admin: false } })).status, 409, 'the last admin')
+    assert.equal((await send(baseUrl, 'POST', '/v1/identity/admins/role', { body: { email: 'nobody@acme.test', admin: true } })).status, 400)
+    assert.equal((await send(baseUrl, 'POST', '/v1/identity/admins/role', { body: { email: DANA.email } })).status, 400)
+  })
+})
+
+test('the same set-password request gets the same answer on a box with accounts and a box without', async () => {
+  const answers: Array<Array<[number, unknown]>> = []
+  for (const make of [async () => buildContext(), async () => (await buildOrgBox()).ctx]) {
+    const ctx = await make()
+    await withNetworkListener(ctx, async (baseUrl) => {
+      const seen: Array<[number, unknown]> = []
+      for (const body of [
+        { token: 'x'.repeat(43), password: 'short' },
+        { token: 'x'.repeat(43), password: 'a long enough password' },
+        { token: 'x', password: 'a long enough password' },
+        { password: 'a long enough password' },
+      ]) {
+        const res = await send(baseUrl, 'POST', '/identity/set-password', { body })
+        seen.push([res.status, res.body])
+      }
+      answers.push(seen)
+    })
+  }
+  assert.deepEqual(answers[1], answers[0])
+  assert.deepEqual(answers[0]?.map(([status]) => status), [400, 401, 401, 400])
+})
+
+test('people routes on a box with accounts and no org refuse every change, so nothing lies in wait for the org', async () => {
+  const { ctx, admin } = await buildContextWithAdmin()
+  await withNetworkListener(ctx, async (baseUrl) => {
+    const cookie = await signInAs(baseUrl, ADA)
+    assert.equal((await send(baseUrl, 'GET', '/v1/people', { cookie })).status, 409)
+    assert.equal((await send(baseUrl, 'POST', `/v1/people/${admin.id}/cli-access`, { cookie, body: { enabled: true } })).status, 409)
+    assert.equal((await send(baseUrl, 'POST', `/v1/people/${admin.id}/reset-password`, { cookie, body: {} })).status, 409)
+    assert.equal((await send(baseUrl, 'DELETE', `/v1/people/${admin.id}`, { cookie })).status, 409)
   })
 })
 

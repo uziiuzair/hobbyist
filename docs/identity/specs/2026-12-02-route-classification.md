@@ -24,7 +24,7 @@ Over the network. The unix socket is never asked: it is the box owner.
 | Class | Who may call it |
 |---|---|
 | open | Anyone, signed in or not |
-| socket-only | Nobody over the network, the box owner included. It takes a shell on the box |
+| socket-only | Nobody over the network, the box owner included. It takes a shell on the box. Signed in, the answer is 404, in the words an unknown route gets. Not signed in, it is 401, like every other path |
 | admin | The box owner (box password, or a token made with it) and admins |
 | developer | Those, and people an admin gave CLI access to |
 
@@ -43,11 +43,11 @@ runs what the caller sent. Nothing reads it yet.
 | `GET /v1/version` | admin |  |
 | `POST /v1/identity/admins` | socket-only |  |
 | `POST /v1/identity/admins/password` | socket-only |  |
+| `POST /v1/identity/admins/role` | socket-only |  |
 | `GET /v1/org` | admin |  |
 | `POST /v1/org` | socket-only |  |
 | `GET /v1/people` | admin |  |
 | `POST /v1/people` | admin |  |
-| `POST /v1/people/:id/admin` | admin |  |
 | `POST /v1/people/:id/cli-access` | admin |  |
 | `POST /v1/people/:id/reset-password` | admin |  |
 | `DELETE /v1/people/:id` | admin |  |
@@ -57,7 +57,7 @@ runs what the caller sent. Nothing reads it yet.
 | `POST /v1/projects` | developer |  |
 | `GET /v1/projects/:name` | developer |  |
 | `DELETE /v1/projects/:name` | developer |  |
-| `POST /v1/projects/:name/resources` | developer |  |
+| `POST /v1/projects/:name/resources` | developer | runs-code |
 | `GET /v1/projects/:name/crons` | developer |  |
 | `GET /v1/projects/:name/allowlist` | admin |  |
 | `POST /v1/projects/:name/allowlist` | admin |  |
@@ -104,6 +104,20 @@ out of confirming it:
   developer's, as the design listed, including a restore in place.
 - `GET /v1/projects/:name/allowlist` is an admin's along with the two routes
   that change it, so one screen is not half visible.
+- **Who is an admin is decided on the box, never over the network.** The
+  design's People screen (10.5) let an admin make or unmake an admin, and its
+  security section (17.2) made creating an admin socket-only for every
+  caller. Section 17 overrides, and an independent review showed why it has
+  to: over the network one admin could unmake another, reset their password
+  with a link, redeem it, and make them an admin again, and a leaked box
+  token could mint an admin that outlives it. So making and unmaking an admin
+  is `POST /v1/identity/admins/role`, socket-only, behind `hobby auth admin
+  make` and `unmake`. An admin is also never removed over the network, and a
+  one-time link never sets an admin's password.
+- Creating a project is a developer's, but choosing how long it stays awake
+  while doing so is refused to a developer inside the handler
+  (`refuseSleepPolicyForDeveloper`), since the sleep-policy route is an
+  admin's.
 - A deploy that names a folder on the server is refused to a developer inside
   the handler, not by class (`refuseServerPathForDeveloper` in `routes.ts`):
   creating or redeploying an app from an image is still a developer's.

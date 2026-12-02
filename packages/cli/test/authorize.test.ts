@@ -25,7 +25,7 @@ const callers: Record<string, Caller> = {
 
 const expected: Record<RouteClass, Record<string, 'allow' | 401 | 403 | 404>> = {
   open: { anonymous: 'allow', boxOwner: 'allow', admin: 'allow', developer: 'allow', member: 'allow', outsider: 'allow' },
-  'socket-only': { anonymous: 404, boxOwner: 404, admin: 404, developer: 404, member: 404, outsider: 404 },
+  'socket-only': { anonymous: 401, boxOwner: 404, admin: 404, developer: 404, member: 404, outsider: 404 },
   admin: { anonymous: 401, boxOwner: 'allow', admin: 'allow', developer: 403, member: 403, outsider: 403 },
   developer: { anonymous: 401, boxOwner: 'allow', admin: 'allow', developer: 'allow', member: 403, outsider: 403 },
 }
@@ -144,15 +144,17 @@ test('switching CLI access off refuses the very next request, same cookie', asyn
   })
 })
 
-test('an admin who is unmade is refused admin routes on the very next request', async () => {
+test('an admin who is unmade is signed out, and signing in again finds them a member', async () => {
   const { ctx, admin, developer } = await buildOrgBox()
   await withNetworkListener(ctx, async (baseUrl) => {
     const cookie = await signInAs(baseUrl, ADA)
     assert.equal((await send(baseUrl, 'GET', '/v1/version', { cookie })).status, 200)
     await setAdmin(ctx.identity!, developer.id, true)
     await setAdmin(ctx.identity!, admin.id, false)
-    assert.equal((await send(baseUrl, 'GET', '/v1/version', { cookie })).status, 403)
-    assert.equal((await send(baseUrl, 'GET', '/v1/projects', { cookie })).status, 403)
+    assert.equal((await send(baseUrl, 'GET', '/v1/version', { cookie })).status, 401)
+    const again = await signInAs(baseUrl, ADA)
+    assert.equal((await send(baseUrl, 'GET', '/v1/version', { cookie: again })).status, 403)
+    assert.equal((await send(baseUrl, 'GET', '/v1/projects', { cookie: again })).status, 403)
   })
 })
 
@@ -201,16 +203,97 @@ test('on a box with accounts and no org, an admin still reaches everything and n
   })
 })
 
-test('socket-only routes are 404 to every kind of caller', async () => {
+test('socket-only routes are 404 to everyone signed in, and to a stranger look like any other path', async () => {
   const { ctx } = await buildOrgBox()
   await setOperatorPassword(ctx.paths, OPERATOR_PASSWORD)
   const token = await issueToken(ctx.paths, 'laptop')
   await withNetworkListener(ctx, async (baseUrl) => {
     const admin = await signInAs(baseUrl, ADA)
-    for (const path of ['/v1/identity/admins', '/v1/org', '/v1/identity/admins/password']) {
-      for (const opts of [{}, { cookie: admin }, { headers: { authorization: `Bearer ${token}` } }]) {
-        assert.equal((await send(baseUrl, 'POST', path, { ...opts, body: { name: 'X' } })).status, 404, path)
+    const developer = await signInAs(baseUrl, SAM)
+    const member = await signInAs(baseUrl, DANA)
+    const operator = (await send(baseUrl, 'POST', '/studio/login', { body: { password: OPERATOR_PASSWORD } })).setCookies[0]?.split(';')[0] ?? ''
+    const unknown = await send(baseUrl, 'POST', '/v1/no-such-route', { cookie: admin, body: {} })
+    for (const path of ['/v1/identity/admins', '/v1/org', '/v1/identity/admins/password', '/v1/identity/admins/role']) {
+      for (const opts of [{ cookie: admin }, { cookie: operator }, { headers: { authorization: `Bearer ${token}` } }]) {
+        const res = await send(baseUrl, 'POST', path, { ...opts, body: { name: 'X' } })
+        assert.equal(res.status, 404, path)
+        assert.deepEqual(
+          { ...(res.body as { error: object }).error, message: '' },
+          { ...(unknown.body as { error: object }).error, message: '' },
+          'the same shape as a route that does not exist'
+        )
       }
+      assert.equal((await send(baseUrl, 'POST', path, { cookie: developer, body: {} })).status, 404, path)
+      assert.equal((await send(baseUrl, 'POST', path, { cookie: member, body: {} })).status, 404, path)
+      assert.equal((await send(baseUrl, 'POST', path, { body: {} })).status, 401, `${path}, not signed in`)
     }
+  })
+})
+
+test('the box password session passes the gate as the box owner', async () => {
+  const { ctx } = await buildOrgBox()
+  await setOperatorPassword(ctx.paths, OPERATOR_PASSWORD)
+  await withNetworkListener(ctx, async (baseUrl) => {
+    const operator = (await send(baseUrl, 'POST', '/studio/login', { body: { password: OPERATOR_PASSWORD } })).setCookies[0]?.split(';')[0] ?? ''
+    assert.equal((await send(baseUrl, 'GET', '/v1/version', { cookie: operator })).status, 200)
+    assert.equal((await send(baseUrl, 'GET', '/v1/people', { cookie: operator })).status, 200)
+    assert.equal((await send(baseUrl, 'GET', '/v1/projects', { cookie: operator })).status, 200)
+  })
+})
+
+// --- from the review of the gate --------------------------------------------
+
+test('over the network nobody makes or unmakes an admin: not an admin, not the box owner', async () => {
+  const { ctx, admin, member } = await buildOrgBox()
+  await setOperatorPassword(ctx.paths, OPERATOR_PASSWORD)
+  const token = await issueToken(ctx.paths, 'laptop')
+  await withNetworkListener(ctx, async (baseUrl) => {
+    const cookie = await signInAs(baseUrl, ADA)
+    for (const opts of [{ cookie }, { headers: { authorization: `Bearer ${token}` } }]) {
+      assert.equal((await send(baseUrl, 'POST', `/v1/people/${member.id}/admin`, { ...opts, body: { admin: true } })).status, 404)
+      assert.equal((await send(baseUrl, 'POST', `/v1/people/${admin.id}/admin`, { ...opts, body: { admin: false } })).status, 404)
+      assert.equal((await send(baseUrl, 'DELETE', `/v1/people/${admin.id}`, opts)).status, 409)
+    }
+    const people = (await send(baseUrl, 'GET', '/v1/people', { cookie })).body as { people: Array<{ email: string; role: string }> }
+    assert.deepEqual(people.people.filter((p) => p.role === 'admin').map((p) => p.email), [ADA.email])
+  })
+})
+
+test('a developer cannot pin a project awake by creating it that way', async () => {
+  const { ctx } = await buildOrgBox()
+  await withNetworkListener(ctx, async (baseUrl) => {
+    const developer = await signInAs(baseUrl, SAM)
+    const admin = await signInAs(baseUrl, ADA)
+    for (const sleepAfterSeconds of [null, 999999]) {
+      const res = await send(baseUrl, 'POST', '/v1/projects', { cookie: developer, body: { name: 'pinned', sleepAfterSeconds } })
+      assert.equal(res.status, 403, String(sleepAfterSeconds))
+    }
+    assert.equal(ctx.store.listProjects().length, 0)
+    assert.equal((await send(baseUrl, 'POST', '/v1/projects', { cookie: developer, body: { name: 'plain' } })).status, 201)
+    assert.equal((await send(baseUrl, 'POST', '/v1/projects', { cookie: admin, body: { name: 'pinned', sleepAfterSeconds: null } })).status, 201)
+  })
+})
+
+test('a developer cannot have the daemon build from a server folder, for an app or a worker', async () => {
+  const { ctx } = await buildOrgBox()
+  await setOperatorPassword(ctx.paths, OPERATOR_PASSWORD)
+  ctx.store.createProject({ name: 'shop', sleepAfterSeconds: 300 })
+  await withNetworkListener(ctx, async (baseUrl) => {
+    const developer = await signInAs(baseUrl, SAM)
+    const operator = (await send(baseUrl, 'POST', '/studio/login', { body: { password: OPERATOR_PASSWORD } })).setCookies[0]?.split(';')[0] ?? ''
+    for (const kind of ['app', 'worker']) {
+      const res = await send(baseUrl, 'POST', '/v1/projects/shop/resources', {
+        cookie: developer,
+        body: { kind, name: `${kind}one`, source: { path: ctx.paths.home, context: ctx.paths.home, dockerfile: 'Dockerfile' } },
+      })
+      assert.equal(res.status, 403, kind)
+    }
+    assert.equal(ctx.store.listResources().length, 0)
+    const asOwner = await send(baseUrl, 'POST', '/v1/projects/shop/resources', {
+      cookie: operator,
+      body: { kind: 'app', name: 'web', source: { path: ctx.paths.home } },
+    })
+    assert.notEqual(asOwner.status, 403)
+    assert.notEqual(asOwner.status, 401)
   })
 })

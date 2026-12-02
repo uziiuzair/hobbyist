@@ -49,7 +49,7 @@ test('whatever makes an owner of the box is socket-only', () => {
     ROUTES.filter((r) => r.class === 'socket-only')
       .map((r) => `${r.method} ${r.pattern}`)
       .sort(),
-    ['POST v1/identity/admins', 'POST v1/identity/admins/password', 'POST v1/org']
+    ['POST v1/identity/admins', 'POST v1/identity/admins/password', 'POST v1/identity/admins/role', 'POST v1/org']
   )
 })
 
@@ -66,7 +66,6 @@ test('the routes that belong to an admin and not to a developer', () => {
     ['GET', 'v1/org'],
     ['GET', 'v1/people'],
     ['POST', 'v1/people'],
-    ['POST', 'v1/people/:id/admin'],
     ['POST', 'v1/people/:id/cli-access'],
     ['POST', 'v1/people/:id/reset-password'],
     ['DELETE', 'v1/people/:id'],
@@ -97,6 +96,7 @@ test('every route that runs what the caller sent is marked', () => {
   for (const [method, pattern] of [
     ['POST', 'v1/resources/:id/query'],
     ['POST', 'v1/resources/:id/deploy'],
+    ['POST', 'v1/projects/:name/resources'],
   ] as const) {
     assert.equal(find(method, pattern).sensitive, 'runs-code', `${method} ${pattern}`)
   }

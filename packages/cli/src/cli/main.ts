@@ -19,6 +19,7 @@ import {
   cmdAdopt,
   cmdAuthAdminCreate,
   cmdAuthAdminPasswd,
+  cmdAuthAdminRole,
   cmdCreateOrg,
   cmdAuthWhoami,
   cmdBranch,
@@ -284,6 +285,8 @@ const USAGE: ReadonlyArray<readonly [verb: string, usage: string, what: string]>
   ['auth', 'hobby auth whoami', 'who this machine is acting as, and on which box'],
   ['auth', 'hobby auth admin create', 'an admin account for this box, made on the box itself'],
   ['auth', 'hobby auth admin passwd', 'set a lost admin password, on the box itself'],
+  ['auth', 'hobby auth admin make', 'make someone an admin, on the box itself'],
+  ['auth', 'hobby auth admin unmake', 'take admin away from someone, on the box itself'],
   ['add', 'hobby add', 'what can be added to an organization'],
   ['add', 'hobby add <capability>', 'mail, drive, chat or meet (planned, not built)'],
   ['remote', 'hobby remote ls', 'which boxes this machine knows'],
@@ -536,8 +539,9 @@ export async function run(argv: string[], io: Io, deps: Partial<RunDeps> = {}): 
       const { positionals, flags } = parseArgs(rest, { bool: ['json', 'password-stdin'], value: ['name', 'email'] })
       const [sub, ...args] = positionals
       if (sub === 'admin') {
-        if (args.length !== 1 || (args[0] !== 'create' && args[0] !== 'passwd')) {
-          throw new UsageError('usage: hobby auth admin <create|passwd> [--name <name>] [--email <email>] [--password-stdin]')
+        const adminVerbs = ['create', 'passwd', 'make', 'unmake']
+        if (args.length !== 1 || !adminVerbs.includes(args[0] as string)) {
+          throw new UsageError('usage: hobby auth admin <create|passwd|make|unmake> [--name <name>] [--email <email>] [--password-stdin]')
         }
         // Local by definition, like `hobby token`: an admin is made, or let
         // back in, with a shell on the box, never with a token from another
@@ -550,7 +554,9 @@ export async function run(argv: string[], io: Io, deps: Partial<RunDeps> = {}): 
             `run \`hobby auth admin ${args[0]}\` in a shell on that box`
           )
         }
-        return args[0] === 'create' ? await cmdAuthAdminCreate(io, paths, flags) : await cmdAuthAdminPasswd(io, paths, flags)
+        if (args[0] === 'create') return await cmdAuthAdminCreate(io, paths, flags)
+        if (args[0] === 'passwd') return await cmdAuthAdminPasswd(io, paths, flags)
+        return await cmdAuthAdminRole(io, paths, flags, args[0] === 'make')
       }
       if (sub === 'signin') {
         return await cmdLogin(io, paths, args, flags)
@@ -561,10 +567,11 @@ export async function run(argv: string[], io: Io, deps: Partial<RunDeps> = {}): 
       if (sub === 'whoami') {
         return cmdAuthWhoami(io, paths, flags)
       }
-      throw new UsageError('usage: hobby auth <signin|signout|whoami|admin create|admin passwd>')
+      throw new UsageError('usage: hobby auth <signin|signout|whoami|admin create|passwd|make|unmake>')
     }
-    // Lists the planned catalogue, or says a capability is not built. Never
-    // reaches a daemon: there is nothing on the other side to ask yet.
+    // Lists the planned catalogue, or says a capability is not built. Asks
+    // the local daemon one thing, when there is one: whether this box has an
+    // Organization, to say that first when it is the nearer obstacle.
     if (cmd === 'add') {
       const { positionals, flags } = parseArgs(rest, { bool: ['json'] })
       return await cmdAdd(io, paths, positionals, flags)

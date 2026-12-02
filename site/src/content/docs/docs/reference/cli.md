@@ -275,8 +275,9 @@ and on a box with no admin `--admin-name`, `--admin-email` and
 Accepts `--json`, which prints `{ org: { id, name, slug }, admin }`, with
 `admin` null when one already existed, and never a password.
 
-What exists after it: people are added, made admins, given or refused CLI
-access, and removed in Studio, by an admin. A person with CLI access can use
+What exists after it: people are added, given or refused CLI access, and
+removed in Studio, by an admin. Who is an admin is decided on the box, with
+`hobby auth admin make` and `unmake`, and never in Studio. A person with CLI access can use
 Studio as a developer. A person without it can sign in and reach nothing in
 the control plane. Apps are not built, so there is nothing for them to open
 yet.
@@ -777,6 +778,20 @@ Sets an admin's password, for the admin who has lost theirs. Run it in a
 shell on the box itself: nobody can reset an admin's password over the
 network, not another admin and not the box password. It asks which admin by
 email, then for the new password twice. That admin is signed out everywhere.
+
+### `hobby auth admin make [--email <email>]` and `hobby auth admin unmake [--email <email>]`
+
+Makes someone who already has an account an admin, or takes admin away from
+one. Run in a shell on the box itself. There is no way to do either in Studio
+or over the network, with any credential, and that is on purpose: an admin
+who could unmake another admin could then reset their password and hold
+their account, and a leaked token could create an admin that outlives it.
+
+The person is signed out so the change takes effect. The last admin cannot be
+unmade (exit `4`). Someone who has not set a password yet cannot be made an
+admin. An admin cannot be removed in Studio: unmake them first.
+
+Both ask for the email at a terminal, and accept `--email` and `--json`.
 
 ### `hobby remote ls`
 

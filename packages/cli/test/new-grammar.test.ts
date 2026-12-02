@@ -255,7 +255,7 @@ test('hobby auth alone, or with an unknown word, is a usage error listing what t
   for (const argv of [['auth'], ['auth', 'bogus']]) {
     const result = await hobby(argv, { HOBBY_HOME: tempHome() })
     assert.equal(result.code, 2)
-    assert.deepEqual(result.err, ['usage: hobby auth <signin|signout|whoami|admin create|admin passwd>'])
+    assert.deepEqual(result.err, ['usage: hobby auth <signin|signout|whoami|admin create|passwd|make|unmake>'])
   }
 })
 

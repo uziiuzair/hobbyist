@@ -20,7 +20,7 @@ import {
   listPeople,
   removePerson,
   resetPassword,
-  setAdmin,
+  setAdminByEmail,
   setAdminPassword,
   setCliAccess,
   type Identity,
@@ -281,6 +281,7 @@ async function createProjectRoute(ctx: DaemonContext, req: IncomingMessage): Pro
     throw new HobbyError('usage', 'name is required', 'POST /v1/projects expects { "name": string }')
   }
   validateName(name)
+  refuseSleepPolicyForDeveloper(req, 'sleepAfterSeconds' in fields)
   const sleepAfterSeconds = parseSleepAfterSeconds(fields['sleepAfterSeconds'], 'POST /v1/projects')
   return ctx.store.createProject({
     name,
@@ -2972,9 +2973,26 @@ function requireIdentity(ctx: DaemonContext): Identity {
   return ctx.identity
 }
 
-// People belong to an org. Without one there is nobody to list or add.
-function requireOrgIdentity(ctx: DaemonContext): Identity {
-  return requireIdentity(ctx)
+// People belong to an org. Without one there is nobody to list, add or
+// change: in particular nobody can be given CLI access on a box with accounts
+// and no org, where it would lie dormant and switch itself on the day the
+// org is made.
+async function requireOrgIdentity(ctx: DaemonContext): Promise<Identity> {
+  const identity = requireIdentity(ctx)
+  if ((await getOrg(identity)) === null) {
+    throw new HobbyError('conflict', 'this box has no Organization yet', 'run `hobby create org` on the box first')
+  }
+  return identity
+}
+
+// Pinning a project awake spends the box's memory for everyone, which is why
+// changing a project's sleep policy is an admin's route. Creating a project
+// takes the same field, so it is refused there to anyone who is not one.
+function refuseSleepPolicyForDeveloper(req: IncomingMessage, given: boolean): void {
+  const caller = callerOf(req)
+  if (given && caller.kind === 'account' && caller.role !== 'admin') {
+    throw new HobbyError('forbidden', 'choosing how long a project stays awake needs an admin', 'create it without that, and it gets the box\'s usual sleep time')
+  }
 }
 
 // A developer may not have the daemon build from a path on this machine
@@ -3005,8 +3023,7 @@ function refuseServerPathForDeveloper(req: IncomingMessage, hasSource: boolean):
 //
 // `class` says who may call a route over the network. It is read by the gate
 // on the network listener (studio/authorize.ts) and by nothing here: the unix
-// socket serves every entry to whoever can open it. Until Phase C's gate
-// lands, every signed-in caller is allowed everything, as before.
+// socket serves every entry to whoever can open it.
 export const ROUTES: readonly RouteDef[] = [
   {
     method: 'GET',
@@ -3081,6 +3098,27 @@ export const ROUTES: readonly RouteDef[] = [
     },
   },
 
+  {
+    // POST /v1/identity/admins/role: make someone an admin, or unmake one, by
+    // email. Socket-only, for every caller (design 17.2). Who is an admin is
+    // decided on the box: over the network one admin could otherwise unmake
+    // another, reset their password with a link, and make them an admin
+    // again, and a leaked token could mint an admin that outlives it.
+    method: 'POST',
+    pattern: 'v1/identity/admins/role',
+    class: 'socket-only',
+    handler: async (ctx, req) => {
+      const body = await readJsonBody(req)
+      const email = isRecord(body) ? body['email'] : undefined
+      const admin = isRecord(body) ? body['admin'] : undefined
+      if (typeof email !== 'string' || typeof admin !== 'boolean') {
+        throw new HobbyError('usage', 'email and admin are required', 'expects { "email": string, "admin": true } or { ..., "admin": false }')
+      }
+      const account = await setAdminByEmail(requireIdentity(ctx), email, admin)
+      return { status: 200, body: { account: { id: account.id, name: account.name, email: account.email, isAdmin: account.isAdmin } } }
+    },
+  },
+
   // --- the org, and its people ------------------------------------------------
 
   {
@@ -3116,7 +3154,7 @@ export const ROUTES: readonly RouteDef[] = [
     method: 'GET',
     pattern: 'v1/people',
     class: 'admin',
-    handler: async (ctx) => ({ status: 200, body: { people: await listPeople(requireOrgIdentity(ctx)) } }),
+    handler: async (ctx) => ({ status: 200, body: { people: await listPeople(await requireOrgIdentity(ctx)) } }),
   },
   {
     // Adds a person and answers with the one-time link that lets them set a
@@ -3131,22 +3169,8 @@ export const ROUTES: readonly RouteDef[] = [
       if (typeof name !== 'string' || typeof email !== 'string') {
         throw new HobbyError('usage', 'name and email are required', 'POST /v1/people expects { "name": string, "email": string }')
       }
-      const { account, link } = await addPerson(requireOrgIdentity(ctx), { name, email })
+      const { account, link } = await addPerson(await requireOrgIdentity(ctx), { name, email })
       return { status: 201, body: { person: { ...account, role: 'member', hasPassword: false }, link } }
-    },
-  },
-  {
-    method: 'POST',
-    pattern: 'v1/people/:id/admin',
-    class: 'admin',
-    handler: async (ctx, req, { id }) => {
-      const body = await readJsonBody(req)
-      const admin = isRecord(body) ? body['admin'] : undefined
-      if (typeof admin !== 'boolean') {
-        throw new HobbyError('usage', 'admin is required', 'expects { "admin": true } or { "admin": false }')
-      }
-      await setAdmin(requireOrgIdentity(ctx), id as string, admin)
-      return { status: 200, body: { ok: true } }
     },
   },
   {
@@ -3161,7 +3185,7 @@ export const ROUTES: readonly RouteDef[] = [
       if (typeof enabled !== 'boolean') {
         throw new HobbyError('usage', 'enabled is required', 'expects { "enabled": true } or { "enabled": false }')
       }
-      await setCliAccess(requireOrgIdentity(ctx), id as string, enabled)
+      await setCliAccess(await requireOrgIdentity(ctx), id as string, enabled)
       return { status: 200, body: { ok: true } }
     },
   },
@@ -3171,7 +3195,7 @@ export const ROUTES: readonly RouteDef[] = [
     class: 'admin',
     handler: async (ctx, req, { id }) => {
       const caller = callerOf(req)
-      const link = await resetPassword(requireOrgIdentity(ctx), caller.kind === 'account' ? caller.account : null, id as string)
+      const link = await resetPassword(await requireOrgIdentity(ctx), caller.kind === 'account' ? caller.account : null, id as string)
       return { status: 200, body: { link } }
     },
   },
@@ -3180,7 +3204,7 @@ export const ROUTES: readonly RouteDef[] = [
     pattern: 'v1/people/:id',
     class: 'admin',
     handler: async (ctx, _req, { id }) => {
-      await removePerson(requireOrgIdentity(ctx), id as string)
+      await removePerson(await requireOrgIdentity(ctx), id as string)
       return { status: 200, body: { deleted: true } }
     },
   },
@@ -3242,9 +3266,11 @@ export const ROUTES: readonly RouteDef[] = [
     handler: (ctx, _req, { name }) => deleteProjectRoute(ctx, name as string),
   },
   {
+    // Creating an app or a worker builds and runs it in the same call.
     method: 'POST',
     pattern: 'v1/projects/:name/resources',
     class: 'developer',
+    sensitive: 'runs-code',
     handler: async (ctx, req, { name }) => {
       const created = await createResourceRoute(ctx, req, name as string)
       const url = publicUrl(ctx, created.resource)

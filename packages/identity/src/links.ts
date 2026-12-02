@@ -85,13 +85,25 @@ export async function redeemLink(identity: Identity, token: string, newPassword:
   if (row === null || !row.identifier.startsWith(IDENTIFIER_PREFIX)) {
     throw new HobbyError('unauthorized', REFUSED)
   }
-  // Spent before it is acted on: two requests carrying the same token cannot
-  // both get past this line.
-  await ctx.adapter.deleteMany({ model: 'verification', where: [{ field: 'id', value: row.id }] })
+  // Spent before it is acted on, and only the request whose delete actually
+  // removed the row goes on. Two requests carrying the same token both find
+  // it, and one of them deletes nothing: that one is refused.
+  const spent = await ctx.adapter.deleteMany({ model: 'verification', where: [{ field: 'id', value: row.id }] })
+  if (spent !== 1) {
+    throw new HobbyError('unauthorized', REFUSED)
+  }
   if (new Date(row.expiresAt).getTime() <= identity.now().getTime()) {
     throw new HobbyError('unauthorized', REFUSED)
   }
   const accountId = row.identifier.slice(IDENTIFIER_PREFIX.length)
+  // Never an admin's password. A link is something one admin hands another
+  // person, and an admin's password is only ever set on the box. Checked now,
+  // not when the link was made, because what the account is can change in
+  // between.
+  const target = await ctx.internalAdapter.findUserById(accountId)
+  if (target === null || Boolean((target as { isAdmin?: unknown }).isAdmin)) {
+    throw new HobbyError('unauthorized', REFUSED)
+  }
   try {
     await setPassword(identity, accountId, newPassword)
   } catch {

@@ -777,3 +777,10 @@ export function createOrgOverSocket(socketPath: string, name: string): Promise<{
 export function setAdminPasswordOverSocket(socketPath: string, input: { email: string; password: string }): Promise<AdminResponse> {
   return call(createClient(socketPath), 'POST', '/v1/identity/admins/password', input)
 }
+
+export function setAdminRoleOverSocket(
+  socketPath: string,
+  input: { email: string; admin: boolean }
+): Promise<{ account: { id: string; name: string; email: string; isAdmin: boolean } }> {
+  return call(createClient(socketPath), 'POST', '/v1/identity/admins/role', input)
+}

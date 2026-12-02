@@ -494,13 +494,6 @@ export function addPerson(
   return request("/v1/people", jsonBody({ name, email }));
 }
 
-export function setPersonAdmin(id: string, admin: boolean): Promise<void> {
-  return request(
-    `/v1/people/${encodeURIComponent(id)}/admin`,
-    jsonBody({ admin }),
-  );
-}
-
 export function setPersonCliAccess(
   id: string,
   enabled: boolean,

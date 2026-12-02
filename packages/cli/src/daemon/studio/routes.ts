@@ -30,7 +30,7 @@ import { callerFor, decide } from './authorize.js'
 import { effectiveClass, matchRoute, setCaller, type RouteClass } from '../route-table.js'
 import { ROUTES } from '../routes.js'
 import { issueToken, readBearerToken, verifyToken } from './tokens.js'
-import { DUMMY_CREDENTIAL_HASH, LoginThrottle, ThrottledError, readOperatorCredential, verifyPassword } from './auth.js'
+import { DUMMY_CREDENTIAL_HASH, LoginThrottle, MIN_PASSWORD_LENGTH, ThrottledError, readOperatorCredential, verifyPassword } from './auth.js'
 import { readSessionCookie, serializeClearCookie, serializeSessionCookie, SessionStore } from './session.js'
 import { resolveStudioDistDir, serveStudioStatic } from './static.js'
 
@@ -395,8 +395,17 @@ async function setPasswordHandler(ctx: DaemonContext, req: IncomingMessage): Pro
     throw new HobbyError('usage', 'token and password are required', 'POST /identity/set-password expects { "token": string, "password": string }')
   }
 
+  // Before anything that depends on what kind of box this is, so the same
+  // request gets the same answer on a box with accounts and a box without.
+  if (password.length < MIN_PASSWORD_LENGTH) {
+    throw new HobbyError('usage', `a password needs at least ${MIN_PASSWORD_LENGTH} characters`, 'a few words in a row is fine, and easier to remember than symbols')
+  }
+
   const done = state.throttle.accountBegin(`link:${token.slice(0, 64)}`, !bySource)
   try {
+    // Counted against the source like a wrong password, and never cleared by
+    // a good link: a person with a valid link must not be able to wipe away
+    // the backoff their guesses at the box password earned.
     if (bySource) {
       state.throttle.reserve(key)
     }
@@ -406,9 +415,6 @@ async function setPasswordHandler(ctx: DaemonContext, req: IncomingMessage): Pro
     await redeemLink(ctx.identity, token, password)
   } finally {
     done()
-  }
-  if (bySource) {
-    state.throttle.succeed(key)
   }
   return { status: 200, body: { ok: true } }
 }
@@ -565,36 +571,13 @@ export function mountStudioRoutes(app: Router, ctx: DaemonContext): void {
   app.add('POST', '/studio/token', (routeCtx, req) => tokenHandler(routeCtx, req))
 }
 
-// Every path an unauthenticated request may reach on the studio-fronted TCP
-// listener, written as the normalized segments pathKey() below produces,
-// never as a raw pathname string. Login must be reachable to log in at all.
-// Health is harmless to leave open (Caddy or an operator polling liveness)
-// and reveals nothing. Session is deliberately open too: it is how the
-// client finds out whether it is currently authenticated, and if calling it
-// required already being authenticated it could never usefully answer "no."
-// Everything else, without exception, needs a session: this list is the
-// entire exception surface, and the gate is default-deny around it.
-// Every path an unauthenticated request may reach on the studio-fronted TCP
-// listener, written as the normalized segments pathKey() below produces,
-// never as a raw pathname string. Login must be reachable to log in at all.
-// Health is harmless to leave open (Caddy or an operator polling liveness)
-// and reveals nothing. Session is deliberately open too: it is how the
-// client finds out whether it is currently authenticated, and if calling it
-// required already being authenticated it could never usefully answer "no."
-// Everything else, without exception, needs a session: this list is the
-// entire exception surface, and the gate is default-deny around it.
-// Paths the control plane serves on the unix socket and this listener must
-// never serve, to anyone: not a stranger, not an admin, not the box owner
-// with the box password. Each one makes somebody who owns the box, so each
-// takes a shell on the box (ADR 0008, ADR 0026).
-//
-// "Needs the box owner" would not be enough: the box password and every
-// legacy token ARE the box owner over the network. So this is decided by
-// which listener the request arrived on, before anyone is asked who they are,
-// and it answers as an unknown route does, so the path does not even confirm
-// that it exists. Written as normalized segments, like the set below.
-const SOCKET_ONLY_PATHS = new Set(['v1/identity/admins'])
-
+// Studio's own paths an unauthenticated request may reach on this listener,
+// written as the normalized segments pathKey() below produces, never as a raw
+// pathname string. Login must be reachable to log in at all. Session is open
+// because it is how the page finds out it is not signed in. The control
+// plane (/v1/...) is not in this list: who may call each of its routes is in
+// the route table (../routes.ts, ROUTES), and the gate in handle() below
+// asks studio/authorize.ts.
 const UNAUTHENTICATED_PATHS = new Set(['studio/login', 'studio/logout', 'studio/session', 'studio/token'])
 
 // One gate for two credentials (ADR 0018). A browser presents the session
@@ -978,6 +961,13 @@ async function handle(
   next: (req: IncomingMessage, res: ServerResponse) => void,
   studioDistDir: string
 ): Promise<void> {
+  // Before anything else: whatever this request turns out to be, it came in
+  // on the network. A request the control plane sees with no caller attached
+  // is taken for the unix socket, which may do everything, so nothing on this
+  // listener is ever handed on without one. The gate below replaces this with
+  // who the caller really is, once it knows.
+  setCaller(req, { kind: 'anonymous' })
+
   if (await refuseUnknownHost(ctx, req, res)) {
     return
   }
@@ -1044,17 +1034,19 @@ async function handle(
   const url = new URL(req.url ?? '/', 'http://localhost')
   const found = matchRoute(ROUTES, req.method ?? 'GET', segments)
   const cls: RouteClass = found === null ? 'admin' : effectiveClass(found.route, url)
+  // The same words, and the same hint, the control plane gives for a route
+  // it does not have, so a socket-only route looks like no route at all.
   const notFound = (): void => {
-    sendJson(res, 404, { error: { code: 'not_found', message: `unknown route: ${req.method ?? 'GET'} /${segments.join('/')}` } })
+    sendJson(res, 404, {
+      error: {
+        code: 'not_found',
+        message: `unknown route: ${req.method ?? 'GET'} /${segments.join('/')}`,
+        hint: 'see docs/api/openapi.yaml for the route list',
+      },
+    })
   }
 
-  // Decided by which listener this is, before anyone is asked who they are.
-  if (cls === 'socket-only') {
-    notFound()
-    return
-  }
   if (cls === 'open') {
-    setCaller(req, { kind: 'anonymous' })
     next(req, res)
     return
   }

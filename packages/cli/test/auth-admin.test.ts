@@ -69,8 +69,10 @@ test('on the network listener the route does not exist, for anyone', async () =>
       .split('; ')
       .filter((pair) => !pair.endsWith('='))
       .join('; ')
+    // Not signed in, it answers 401 like every other path, so it cannot be
+    // told from a route that does not exist. Signed in as anyone, 404.
+    assert.equal((await send(baseUrl, 'POST', '/v1/identity/admins', { body: eve })).status, 401)
     const attempts = [
-      await send(baseUrl, 'POST', '/v1/identity/admins', { body: eve }),
       await send(baseUrl, 'POST', '/v1/identity/admins', { body: eve, cookie: operator }),
       await send(baseUrl, 'POST', '/v1/identity/admins', { body: eve, cookie: account }),
       await send(baseUrl, 'POST', '/v1/identity/admins', { body: eve, headers: { authorization: `Bearer ${token}` } }),

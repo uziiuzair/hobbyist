@@ -51,6 +51,7 @@ import {
   createOrgOverSocket,
   orgStateOverSocket,
   setAdminPasswordOverSocket,
+  setAdminRoleOverSocket,
 } from './client.js'
 import { CLI_VERSION } from '../version.js'
 import { activeRemote, forgetRemote, listRemotes, saveRemote } from './remote.js'
@@ -3235,6 +3236,37 @@ export async function cmdAuthAdminPasswd(io: Io, paths: Paths, flags: Flags): Pr
   }
   io.out('')
   io.out(`Done. ${admin.name} has a new password, and is signed out everywhere.`)
+  return 0
+}
+
+// `hobby auth admin make` and `unmake`: decide who is an admin, on the box.
+// It is not done in Studio or over the network at all (design 17.2): over the
+// network one admin could unmake another, reset their password with a link
+// and make them an admin again, and a leaked token could mint an admin that
+// outlives it. So it takes a shell here.
+export async function cmdAuthAdminRole(io: Io, paths: Paths, flags: Flags, admin: boolean): Promise<number> {
+  const json = flags.json === true
+  let email = typeof flags.email === 'string' ? flags.email : undefined
+  if (email === undefined) {
+    if (io.isTTY !== true) {
+      throw new UsageError('with no terminal to ask at, pass --email')
+    }
+    io.out(admin ? 'Who should become an admin? Their email:' : 'Which admin? Their email:')
+    email = (await io.readLine()).trim()
+  }
+  if (email === '') {
+    throw new UsageError('I need an email')
+  }
+  const { account } = await setAdminRoleOverSocket(paths.socketPath, { email, admin })
+  if (json) {
+    io.out(JSON.stringify({ account }))
+    return 0
+  }
+  io.out(
+    admin
+      ? `Done. ${account.name} is now an admin, and has been signed out so that takes effect.`
+      : `Done. ${account.name} is no longer an admin, and has been signed out so that takes effect.`
+  )
   return 0
 }
 
