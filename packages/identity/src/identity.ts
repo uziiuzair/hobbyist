@@ -15,7 +15,7 @@ import { betterAuth } from 'better-auth'
 import { getMigrations } from 'better-auth/db/migration'
 import { organization } from 'better-auth/plugins'
 import { HobbyError, openRawDatabase, type Paths } from '@hobby.sh/core'
-import { hashPassword, verifyPassword } from './password.js'
+import { hashPassword, MIN_PASSWORD_LENGTH, verifyPassword } from './password.js'
 import { loadOrCreateSecret } from './secret.js'
 
 // Under this path on the network listener, and nowhere else.
@@ -33,7 +33,7 @@ export interface IdentityOptions {
   trustedOrigins?: string[]
 }
 
-function buildAuth(database: unknown, baseUrl: string, secret: string, trustedOrigins: string[], secure: boolean) {
+function buildAuth(database: unknown, baseUrl: string, secret: string, trustedOrigins: string[]) {
   return betterAuth({
     // The runtime's own sqlite object: Better Auth picks its driver from it.
     database: database as never,
@@ -45,6 +45,7 @@ function buildAuth(database: unknown, baseUrl: string, secret: string, trustedOr
     emailAndPassword: {
       enabled: true,
       disableSignUp: true,
+      minPasswordLength: MIN_PASSWORD_LENGTH,
       password: {
         hash: (password) => hashPassword(password),
         verify: ({ hash, password }) => verifyPassword(password, hash),
@@ -60,8 +61,23 @@ function buildAuth(database: unknown, baseUrl: string, secret: string, trustedOr
     session: { cookieCache: { enabled: false }, expiresIn: SESSION_SECONDS },
     advanced: {
       cookiePrefix: 'hobby',
-      useSecureCookies: secure,
+      // Always, including on http://127.0.0.1. The operator session cookie
+      // (packages/cli/src/daemon/studio/session.ts) is __Host- prefixed and
+      // so already Secure everywhere, and the two sessions are held to one
+      // behaviour.
+      useSecureCookies: true,
       defaultCookieAttributes: { sameSite: 'strict', httpOnly: true },
+      // The library compares a request's Origin with one configured origin.
+      // Until the box's address is stored (Phase D of the plan) there is no
+      // one origin to configure: Studio is reached on loopback, through the
+      // front door, or over a tailnet. The daemon's own check
+      // (refuseCrossOrigin in packages/cli/src/daemon/studio/routes.ts)
+      // compares Origin with the host each request was addressed to, runs in
+      // front of every request that gets here, and is the check that already
+      // guards SQL as superuser. Anything that mounts this package without
+      // that check in front of it is open to cross-site requests.
+      disableCSRFCheck: true,
+      disableOriginCheck: true,
     },
     plugins: [organization({ allowUserToCreateOrganization: false })],
   })
@@ -112,7 +128,7 @@ export async function createIdentity(opts: IdentityOptions): Promise<Identity> {
   const database = openRawDatabase(opts.paths.identityDbPath) as { close(): void }
   tightenModes(opts.paths)
 
-  const auth = buildAuth(database, baseUrl, secret, [baseUrl, ...(opts.trustedOrigins ?? [])], url.protocol === 'https:')
+  const auth = buildAuth(database, baseUrl, secret, [baseUrl, ...(opts.trustedOrigins ?? [])])
 
   const migrations = await getMigrations(auth.options)
   await migrations.runMigrations()

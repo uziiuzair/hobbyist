@@ -180,4 +180,45 @@ export class LoginThrottle {
   succeed(key: string): void {
     this.state.delete(key)
   }
+
+  // --- per account ------------------------------------------------------
+  //
+  // The key above is where a request came from. That is the wrong key when
+  // everyone arrives from one address: behind `tailscale serve`, or an ssh
+  // tunnel, there is no front door secret and every person in an org is
+  // 127.0.0.1, so one person's typos would lock out all of them. Account
+  // sign-in is therefore also keyed by the email being tried, and this key
+  // only ever delays. It never refuses, because refusing by email would hand
+  // anyone who knows a colleague's address a way to lock them out.
+  //
+  // The delay depends only on how many times this email has failed, whether
+  // or not an account exists for it, so it says nothing about which emails
+  // are real.
+  private readonly accounts = new Map<string, number>()
+
+  accountDelayMs(email: string): number {
+    const failures = this.accounts.get(email.trim().toLowerCase()) ?? 0
+    if (failures === 0) {
+      return 0
+    }
+    return Math.min(ACCOUNT_BASE_DELAY_MS * 2 ** (failures - 1), ACCOUNT_MAX_DELAY_MS)
+  }
+
+  accountFail(email: string): void {
+    const key = email.trim().toLowerCase()
+    if (!this.accounts.has(key) && this.accounts.size >= MAX_TRACKED_KEYS) {
+      const oldest = this.accounts.keys().next().value
+      if (oldest !== undefined) {
+        this.accounts.delete(oldest)
+      }
+    }
+    this.accounts.set(key, (this.accounts.get(key) ?? 0) + 1)
+  }
+
+  accountSucceed(email: string): void {
+    this.accounts.delete(email.trim().toLowerCase())
+  }
 }
+
+const ACCOUNT_BASE_DELAY_MS = 250
+const ACCOUNT_MAX_DELAY_MS = 5000

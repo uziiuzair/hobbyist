@@ -107,3 +107,33 @@ export async function setPassword(identity: Identity, accountId: string, passwor
   await ctx.internalAdapter.updatePassword(accountId, await hashPassword(password))
   await ctx.internalAdapter.deleteUserSessions(accountId)
 }
+
+export type SignInResult = { ok: true; setCookies: string[] } | { ok: false }
+
+// Email and password in, session cookies out. The caller is the daemon's
+// sign-in route, which owns the throttle and the wording of the answer: this
+// deliberately returns no reason for a failure, because the only honest
+// answer to give the network is that it did not work.
+//
+// It goes through the library's own handler, not around it, so an unknown
+// email still costs a hash comparison (gate result, check 6) and the session
+// is created exactly as the library creates one.
+export async function signInWithPassword(identity: Identity, email: string, password: string): Promise<SignInResult> {
+  let response: Response
+  try {
+    response = await identity.auth.handler(
+      new Request(`${identity.baseUrl}/identity/sign-in/email`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email: email.trim().toLowerCase(), password }),
+      })
+    )
+  } catch {
+    return { ok: false }
+  }
+  if (response.status !== 200) {
+    return { ok: false }
+  }
+  const setCookies = response.headers.getSetCookie()
+  return setCookies.length === 0 ? { ok: false } : { ok: true, setCookies }
+}

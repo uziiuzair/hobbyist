@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { HobbyError, openDatabaseReadOnly } from '@hobby.sh/core'
-import { countAdmins, createAdmin, createIdentity, setPassword, whoIs, type Identity } from '../src/index.js'
+import { countAdmins, createAdmin, createIdentity, setPassword, signInWithPassword, whoIs, type Identity } from '../src/index.js'
 import { call, freshPaths, GOOD_PASSWORD, TEST_BASE_URL } from './helpers.js'
 
 async function fresh(): Promise<{ identity: Identity; dbPath: string }> {
@@ -99,5 +99,21 @@ test('a signed-in person cannot make themselves an admin', async () => {
   const row = openDatabaseReadOnly(dbPath).prepare('SELECT isAdmin FROM user').get() as { isAdmin: number }
   assert.equal(Boolean(row.isAdmin), false)
   assert.equal((await whoIs(identity, new Headers({ cookie: session.cookie })))?.isAdmin, false)
+  identity.close()
+})
+
+test('signInWithPassword returns cookies for the right password and nothing for a wrong one or an unknown account', async () => {
+  const { identity } = await fresh()
+  const ada = await createAdmin(identity, ADA)
+  const good = await signInWithPassword(identity, ADA.email, ADA.password)
+  assert.equal(good.ok, true)
+  if (good.ok) {
+    assert.equal(good.setCookies.some((cookie) => /session_token=/.test(cookie) && /Secure/i.test(cookie) && /HttpOnly/i.test(cookie)), true)
+    const cookie = good.setCookies.map((value) => value.split(';')[0]).join('; ')
+    assert.equal((await whoIs(identity, new Headers({ cookie })))?.id, ada.id)
+  }
+  assert.deepEqual(await signInWithPassword(identity, ADA.email, 'wrong wrong wrong'), { ok: false })
+  assert.deepEqual(await signInWithPassword(identity, 'nobody@acme.test', ADA.password), { ok: false })
+  assert.deepEqual(await signInWithPassword(identity, 'ADA@ACME.TEST', ADA.password).then((r) => r.ok), true)
   identity.close()
 })

@@ -24,6 +24,7 @@ import { HobbyError } from '@hobby.sh/core'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { DaemonContext } from '../context.js'
 import { timingSafeEqual } from 'node:crypto'
+import { signInWithPassword } from '@hobby.sh/identity'
 import { issueToken, readBearerToken, verifyToken } from './tokens.js'
 import { DUMMY_CREDENTIAL_HASH, LoginThrottle, ThrottledError, readOperatorCredential, verifyPassword } from './auth.js'
 import { readSessionCookie, serializeClearCookie, serializeSessionCookie, SessionStore } from './session.js'
@@ -273,6 +274,86 @@ async function loginHandler(ctx: DaemonContext, req: IncomingMessage, res: Serve
   const token = state.sessions.issue(stored)
   res.setHeader('set-cookie', serializeSessionCookie(token))
   return { status: 200, body: { ok: true } }
+}
+
+// POST /identity/sign-in/email: an account signing in with email and
+// password (ADR 0026). It is the same door as loginHandler above, for a
+// different kind of credential, and is held to the same behaviour: the same
+// failure, word for word, whether the password was wrong, the account does not
+// exist, or this box has no accounts at all, and a real argon2 comparison on
+// every attempt so none of those is faster than another.
+//
+// Two keys limit it. The source address, exactly as loginHandler uses it, but
+// only when the request came through the front door: without the front door
+// secret every person on the box shares one address (see
+// LoginThrottle.accountDelayMs), and locking that address out locks out the
+// org. And the email being tried, always, which delays and never refuses.
+async function accountSignInHandler(ctx: DaemonContext, req: IncomingMessage, res: ServerResponse): Promise<RouteResult> {
+  const state = stateFor(ctx)
+  const bySource = cameThroughFrontDoor(req, state.frontDoorSecret)
+  const key = remoteKey(req, state)
+  if (bySource) {
+    state.throttle.check(key)
+  }
+
+  const body = await readJsonBody(req)
+  const email = isRecord(body) ? body['email'] : undefined
+  const password = isRecord(body) ? body['password'] : undefined
+  if (typeof email !== 'string' || email.trim().length === 0 || typeof password !== 'string' || password.length === 0) {
+    throw new HobbyError('usage', 'email and password are required', 'POST /identity/sign-in/email expects { "email": string, "password": string }')
+  }
+
+  // Counted before the verify, for the reason loginHandler gives.
+  if (bySource) {
+    state.throttle.reserve(key)
+  }
+  const delayMs = state.throttle.accountDelayMs(email)
+  state.throttle.accountFail(email)
+  if (delayMs > 0) {
+    await new Promise((resolve) => setTimeout(resolve, delayMs))
+  }
+
+  let setCookies: string[] | null = null
+  if (ctx.identity === undefined) {
+    // No accounts on this box. Pay for a comparison anyway, and say the same.
+    await verifyPassword(password, DUMMY_CREDENTIAL_HASH)
+  } else {
+    const result = await signInWithPassword(ctx.identity, email, password)
+    setCookies = result.ok ? result.setCookies : null
+  }
+  if (setCookies === null) {
+    throw new HobbyError('unauthorized', 'invalid credentials')
+  }
+
+  if (bySource) {
+    state.throttle.succeed(key)
+  }
+  state.throttle.accountSucceed(email)
+  res.setHeader('set-cookie', setCookies)
+  return { status: 200, body: { ok: true } }
+}
+
+// Everything under /identity on this listener. In Phase B that is one route.
+// The library behind it has more than fifty (packages/identity/src/
+// endpoints.ts), and none of them is reachable from here: the caller answers
+// 404 for anything this does not handle, the same with or without accounts on
+// the box, so the path says nothing about which kind of box this is.
+//
+// `rest` is the normalized path after "identity" (see pathSegments), never
+// the raw URL.
+async function handleIdentity(ctx: DaemonContext, req: IncomingMessage, res: ServerResponse, rest: string[]): Promise<void> {
+  const method = req.method ?? 'GET'
+  if (method === 'POST' && rest.length === 2 && rest[0] === 'sign-in' && rest[1] === 'email') {
+    try {
+      const result = await accountSignInHandler(ctx, req, res)
+      sendJson(res, result.status, result.body)
+    } catch (err) {
+      const hobbyErr = toHobbyError(err)
+      sendJson(res, hobbyErr.httpStatus, hobbyErr.toWire(), retryAfterHeader(hobbyErr))
+    }
+    return
+  }
+  sendJson(res, 404, { error: { code: 'not_found', message: `unknown route: ${method} /identity/${rest.join('/')}` } })
 }
 
 // A session is bound to the credential it logged in with, and dies when the
@@ -698,12 +779,20 @@ async function handle(
     return
   }
 
+  const segments = pathSegments(req)
+
+  // Before the router and before the static bundle, and decided on the
+  // normalized segments: a path that normalizes to /identity/... is identity's
+  // and nothing else's, however it was written.
+  if (segments !== null && segments[0] === 'identity') {
+    await handleIdentity(ctx, req, res, segments.slice(1))
+    return
+  }
+
   const handled = await router.dispatch(ctx, req, res)
   if (handled) {
     return
   }
-
-  const segments = pathSegments(req)
 
   if (!isControlPlanePath(segments)) {
     // segments is never null here (isControlPlanePath already returned
