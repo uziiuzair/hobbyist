@@ -15,6 +15,14 @@
 // differently from the thing that routes it is how the bypass fixed in
 // packages/cli/src/daemon/studio/routes.ts (pathSegments) happened.
 
+// As of Phase B the daemon does not mount handler.ts at all: it serves one
+// identity route, sign-in, through its own handler
+// (packages/cli/src/daemon/studio/routes.ts, accountSignInHandler), which
+// owns the throttle. So ALLOWED_ENDPOINTS is not yet a list of what the
+// network can reach. It is what handler.ts would pass through if mounted,
+// which Phase D does for the OpenID Connect endpoints. Anything added to it
+// before then must be mounted behind the daemon's throttle, never bare.
+
 import type { Identity } from './identity.js'
 
 export const ALLOWED_ENDPOINTS: readonly string[] = [

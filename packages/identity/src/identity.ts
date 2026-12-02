@@ -18,6 +18,10 @@ import { HobbyError, openRawDatabase, type Paths } from '@hobby.sh/core'
 import { hashPassword, MIN_PASSWORD_LENGTH, verifyPassword } from './password.js'
 import { loadOrCreateSecret } from './secret.js'
 
+// The name of the cookie an account session rides in. See `advanced` below
+// for why it is spelled out.
+export const ACCOUNT_SESSION_COOKIE = '__Host-hobby_account_session'
+
 // Under this path on the network listener, and nowhere else.
 export const IDENTITY_BASE_PATH = '/identity'
 
@@ -61,12 +65,26 @@ function buildAuth(database: unknown, baseUrl: string, secret: string, trustedOr
     session: { cookieCache: { enabled: false }, expiresIn: SESSION_SECONDS },
     advanced: {
       cookiePrefix: 'hobby',
-      // Always, including on http://127.0.0.1. The operator session cookie
-      // (packages/cli/src/daemon/studio/session.ts) is __Host- prefixed and
-      // so already Secure everywhere, and the two sessions are held to one
-      // behaviour.
-      useSecureCookies: true,
-      defaultCookieAttributes: { sameSite: 'strict', httpOnly: true },
+      // The session cookie is named by hand, below, so that it can start
+      // __Host-. A browser only accepts that prefix on a cookie that is
+      // Secure, has Path=/ and has no Domain, which means no other hostname
+      // can set it: not a sibling subdomain, and not an app this same box
+      // serves. The operator cookie is __Host- for that reason
+      // (packages/cli/src/daemon/studio/session.ts), and design 17.2 asks
+      // for the same here.
+      //
+      // useSecureCookies has to be false to get it: when true, the library
+      // puts __Secure- in front of every name, this one included, and
+      // __Secure- allows a Domain. Secure is set on every cookie by the
+      // default attributes instead, including on http://127.0.0.1.
+      useSecureCookies: false,
+      defaultCookieAttributes: { sameSite: 'strict', httpOnly: true, secure: true },
+      cookies: {
+        session_token: {
+          name: ACCOUNT_SESSION_COOKIE,
+          attributes: { path: '/', sameSite: 'strict', httpOnly: true, secure: true },
+        },
+      },
       // The library compares a request's Origin with one configured origin.
       // Until the box's address is stored (Phase D of the plan) there is no
       // one origin to configure: Studio is reached on loopback, through the

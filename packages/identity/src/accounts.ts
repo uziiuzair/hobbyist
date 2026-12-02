@@ -7,7 +7,8 @@
 
 import { HobbyError } from '@hobby.sh/core'
 import type { Identity } from './identity.js'
-import { hashPassword, MIN_PASSWORD_LENGTH } from './password.js'
+import { ACCOUNT_SESSION_COOKIE } from './identity.js'
+import { DUMMY_CREDENTIAL_HASH, hashPassword, MIN_PASSWORD_LENGTH, verifyPassword } from './password.js'
 
 export interface Account {
   id: string
@@ -127,7 +128,7 @@ export type SignInResult = { ok: true; setCookies: string[] } | { ok: false }
 // email still costs a hash comparison (gate result, check 6) and the session
 // is created exactly as the library creates one.
 export async function signInWithPassword(identity: Identity, email: string, password: string): Promise<SignInResult> {
-  let response: Response
+  let response: Response | null = null
   try {
     response = await identity.auth.handler(
       new Request(`${identity.baseUrl}/identity/sign-in/email`, {
@@ -137,32 +138,57 @@ export async function signInWithPassword(identity: Identity, email: string, pass
       })
     )
   } catch {
-    return { ok: false }
+    response = null
   }
-  if (response.status !== 200) {
-    return { ok: false }
+  if (response !== null && response.status === 200) {
+    const setCookies = response.headers.getSetCookie()
+    return setCookies.length === 0 ? { ok: false } : { ok: true, setCookies }
   }
-  const setCookies = response.headers.getSetCookie()
-  return setCookies.length === 0 ? { ok: false } : { ok: true, setCookies }
+  // 401 is the library's answer after it has compared a hash (a real one, or
+  // its own dummy for an unknown email). Anything else means it refused
+  // before hashing: an email it would not parse, a password past its length
+  // limit, or it threw. Those came back in under a millisecond against twenty
+  // for every other failure, which told a stranger this box has accounts
+  // (a box without them always pays for a comparison). So pay for one here.
+  if (response === null || response.status !== 401) {
+    await verifyPassword(password, DUMMY_CREDENTIAL_HASH)
+  }
+  return { ok: false }
 }
-
-// The name of the cookie an account session rides in. Fixed by the cookie
-// prefix and the always-secure setting in identity.ts; test/accounts.test.ts
-// fails if the library ever names it differently.
-export const ACCOUNT_SESSION_COOKIE = '__Secure-hobby.session_token'
 
 // A Set-Cookie value that removes the account session cookie from a browser.
 export function clearAccountCookie(): string {
   return `${ACCOUNT_SESSION_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0`
 }
 
-// True when a Cookie header carries an account session cookie at all, valid
-// or not. Used to notice a request that presents two kinds of session.
-export function hasAccountCookie(cookieHeader: string | undefined): boolean {
+// Every value a Cookie header gives for the account session cookie, as
+// single-cookie headers ready to hand to whoIs or signOut, in the order they
+// were sent. Normally there is one. More than one means something else put a
+// second cookie of that name in the jar, and the caller tries each: taking
+// only the first would let whoever planted it decide that nobody is signed
+// in. Capped, so a header stuffed with copies cannot buy a database read
+// apiece.
+export function accountCookieCandidates(cookieHeader: string | undefined): string[] {
   if (cookieHeader === undefined) {
-    return false
+    return []
   }
-  return cookieHeader.split(';').some((pair) => pair.trim().startsWith(`${ACCOUNT_SESSION_COOKIE}=`))
+  const found: string[] = []
+  for (const pair of cookieHeader.split(';')) {
+    const trimmed = pair.trim()
+    if (trimmed.startsWith(`${ACCOUNT_SESSION_COOKIE}=`) && trimmed.length > ACCOUNT_SESSION_COOKIE.length + 1) {
+      found.push(trimmed)
+      if (found.length === MAX_COOKIE_CANDIDATES) break
+    }
+  }
+  return found
+}
+
+const MAX_COOKIE_CANDIDATES = 4
+
+// True when a Cookie header carries an account session cookie at all, valid
+// or not.
+export function hasAccountCookie(cookieHeader: string | undefined): boolean {
+  return accountCookieCandidates(cookieHeader).length > 0
 }
 
 // Ends the session a Cookie header belongs to, in the database, so the

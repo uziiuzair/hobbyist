@@ -149,7 +149,7 @@ test('an allowed endpoint reaches the library, and a good sign-in sets a session
     const right = await post(origin, '/identity/sign-in/email', { email: 'ada@acme.test', password: GOOD_PASSWORD })
     assert.equal(right.status, 200)
     const cookie = right.headers.getSetCookie().join('\n')
-    assert.match(cookie, /__Secure-hobby\.session_token=/)
+    assert.match(cookie, /__Host-hobby_account_session=/)
     assert.match(cookie, /Secure/)
     assert.match(cookie, /HttpOnly/i)
     assert.match(cookie, /SameSite=Strict/i)

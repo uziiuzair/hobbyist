@@ -15,7 +15,7 @@ test('a good email and password signs in, with a private cookie', async () => {
     assert.equal(res.status, 200)
     assert.deepEqual(res.body, { ok: true })
     const cookie = res.setCookies.join('\n')
-    assert.match(cookie, /session_token=/)
+    assert.match(cookie, /__Host-hobby_account_session=/)
     assert.match(cookie, /HttpOnly/i)
     assert.match(cookie, /Secure/i)
     assert.match(cookie, /SameSite=Strict/i)

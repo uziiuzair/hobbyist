@@ -21,7 +21,7 @@ test('to a stranger the answer is the same on a box with accounts and a box with
       const res = await send(baseUrl, 'GET', '/studio/session')
       assert.equal(res.status, 200)
       assert.deepEqual(res.body, { authenticated: false })
-      const stale = await send(baseUrl, 'GET', '/studio/session', { cookie: '__Secure-hobby.session_token=made.up' })
+      const stale = await send(baseUrl, 'GET', '/studio/session', { cookie: '__Host-hobby_account_session=made.up' })
       assert.deepEqual(stale.body, { authenticated: false })
     })
   }

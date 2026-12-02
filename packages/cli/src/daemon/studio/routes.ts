@@ -24,7 +24,7 @@ import { HobbyError } from '@hobby.sh/core'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { DaemonContext } from '../context.js'
 import { timingSafeEqual } from 'node:crypto'
-import { clearAccountCookie, hasAccountCookie, signInWithPassword, signOut, whoIs } from '@hobby.sh/identity'
+import { accountCookieCandidates, clearAccountCookie, signInWithPassword, signOut, whoIs, type Account } from '@hobby.sh/identity'
 import { mayReachControlPlane, type Principal } from './principal.js'
 import { issueToken, readBearerToken, verifyToken } from './tokens.js'
 import { DUMMY_CREDENTIAL_HASH, LoginThrottle, ThrottledError, readOperatorCredential, verifyPassword } from './auth.js'
@@ -273,14 +273,12 @@ async function loginHandler(ctx: DaemonContext, req: IncomingMessage, res: Serve
 
   state.throttle.succeed(key)
   const token = state.sessions.issue(stored)
-  // On a box with accounts, also drop any account session this browser holds:
-  // a request carrying both kinds of session is refused (resolvePrincipal),
-  // so signing in one way has to end the other. A box with no accounts sets
-  // exactly the one cookie it always has.
-  res.setHeader(
-    'set-cookie',
-    ctx.identity === undefined ? serializeSessionCookie(token) : [serializeSessionCookie(token), clearAccountCookie()]
-  )
+  // If this browser was signed in with an account, that ends here: in the
+  // database, and in the browser. One browser holds one kind of session
+  // (resolvePrincipal refuses a request with two valid ones). A request that
+  // presented no account cookie gets exactly the one cookie it always has.
+  const ended = await endAccountSessions(ctx, req)
+  res.setHeader('set-cookie', ended ? [serializeSessionCookie(token), clearAccountCookie()] : serializeSessionCookie(token))
   return { status: 200, body: { ok: true } }
 }
 
@@ -311,23 +309,31 @@ async function accountSignInHandler(ctx: DaemonContext, req: IncomingMessage, re
     throw new HobbyError('usage', 'email and password are required', 'POST /identity/sign-in/email expects { "email": string, "password": string }')
   }
 
-  // Counted before the verify, for the reason loginHandler gives.
-  if (bySource) {
-    state.throttle.reserve(key)
-  }
-  const delayMs = state.throttle.accountDelayMs(email)
-  state.throttle.accountFail(email)
-  if (delayMs > 0) {
-    await new Promise((resolve) => setTimeout(resolve, delayMs))
-  }
-
+  // One attempt per email at a time, and for attempts with no source of
+  // their own a cap and a budget (LoginThrottle.accountBegin). Refused ones
+  // are answered 429 before anything is hashed.
+  const done = state.throttle.accountBegin(email, !bySource)
   let setCookies: string[] | null = null
-  if (ctx.identity === undefined) {
-    // No accounts on this box. Pay for a comparison anyway, and say the same.
-    await verifyPassword(password, DUMMY_CREDENTIAL_HASH)
-  } else {
-    const result = await signInWithPassword(ctx.identity, email, password)
-    setCookies = result.ok ? result.setCookies : null
+  try {
+    // Counted before the verify, for the reason loginHandler gives.
+    if (bySource) {
+      state.throttle.reserve(key)
+    }
+    const delayMs = state.throttle.accountDelayMs(email)
+    state.throttle.accountFail(email)
+    if (delayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, delayMs))
+    }
+
+    if (ctx.identity === undefined) {
+      // No accounts on this box. Pay for a comparison anyway, and say the same.
+      await verifyPassword(password, DUMMY_CREDENTIAL_HASH)
+    } else {
+      const result = await signInWithPassword(ctx.identity, email, password)
+      setCookies = result.ok ? result.setCookies : null
+    }
+  } finally {
+    done()
   }
   if (setCookies === null) {
     throw new HobbyError('unauthorized', 'invalid credentials')
@@ -337,9 +343,28 @@ async function accountSignInHandler(ctx: DaemonContext, req: IncomingMessage, re
     state.throttle.succeed(key)
   }
   state.throttle.accountSucceed(email)
-  // And the other way round: see loginHandler.
+  // And the other way round from loginHandler: a box password session this
+  // browser held ends here, on the server and in the browser.
+  const operatorToken = readSessionCookie(req)
+  if (operatorToken !== null) {
+    state.sessions.revoke(operatorToken)
+  }
   res.setHeader('set-cookie', [...setCookies, serializeClearCookie()])
   return { status: 200, body: { ok: true } }
+}
+
+// Ends, in the database, every account session the request's cookies name.
+// Returns whether the request presented an account cookie at all, which is
+// what decides whether the answer clears one: a request that sent none gets
+// the same bytes on a box with accounts as on a box without.
+async function endAccountSessions(ctx: DaemonContext, req: IncomingMessage): Promise<boolean> {
+  const candidates = accountCookieCandidates(typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined)
+  if (ctx.identity !== undefined) {
+    for (const candidate of candidates) {
+      await signOut(ctx.identity, candidate)
+    }
+  }
+  return candidates.length > 0
 }
 
 // Everything under /identity on this listener. In Phase B that is one route.
@@ -382,16 +407,11 @@ async function logoutHandler(ctx: DaemonContext, req: IncomingMessage, res: Serv
     state.sessions.revoke(token)
   }
   // An account session is ended in the database too, not only in the
-  // browser. With no accounts on the box the response is what it always was.
-  if (ctx.identity === undefined) {
-    res.setHeader('set-cookie', serializeClearCookie())
-    return { status: 200, body: { ok: true } }
-  }
-  const cookieHeader = req.headers.cookie
-  if (typeof cookieHeader === 'string' && hasAccountCookie(cookieHeader)) {
-    await signOut(ctx.identity, cookieHeader)
-  }
-  res.setHeader('set-cookie', [serializeClearCookie(), clearAccountCookie()])
+  // browser. This route is open to anyone, so its answer must not depend on
+  // which kind of box this is: the account cookie is cleared exactly when
+  // the request sent one.
+  const ended = await endAccountSessions(ctx, req)
+  res.setHeader('set-cookie', ended ? [serializeClearCookie(), clearAccountCookie()] : serializeClearCookie())
   return { status: 200, body: { ok: true } }
 }
 
@@ -405,7 +425,7 @@ async function logoutHandler(ctx: DaemonContext, req: IncomingMessage, res: Serv
 // Cookies only. A bearer token is never checked here: this route is open,
 // and checking one would let anyone spend the daemon's argon2 time for free.
 async function sessionHandler(ctx: DaemonContext, req: IncomingMessage): Promise<RouteResult> {
-  const principal = await resolveCookiePrincipal(ctx, req)
+  const { principal } = await resolveCookiePrincipal(ctx, req)
   if (!mayReachControlPlane(principal)) {
     return { status: 200, body: { authenticated: false } }
   }
@@ -540,9 +560,9 @@ export async function isAuthenticated(ctx: DaemonContext, req: IncomingMessage):
 // Throws ThrottledError exactly where the bearer check always has.
 export async function resolvePrincipal(ctx: DaemonContext, req: IncomingMessage): Promise<Principal | null> {
   const state = stateFor(ctx)
-  const fromCookie = await resolveCookiePrincipal(ctx, req)
-  if (fromCookie !== null || presentsBothSessions(ctx, req)) {
-    return fromCookie
+  const fromCookies = await resolveCookiePrincipal(ctx, req)
+  if (fromCookies.principal !== null || fromCookies.conflict) {
+    return fromCookies.principal
   }
 
   const bearer = readBearerToken(req.headers.authorization)
@@ -560,35 +580,45 @@ export async function resolvePrincipal(ctx: DaemonContext, req: IncomingMessage)
   return { kind: 'box-owner', via: 'legacy-token' }
 }
 
-// Both kinds of session cookie, on a box that has accounts. On a box with
-// none, an account cookie is noise and the box password session stands,
-// exactly as before accounts existed.
-function presentsBothSessions(ctx: DaemonContext, req: IncomingMessage): boolean {
-  const cookieHeader = typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined
-  return ctx.identity !== undefined && readSessionCookie(req) !== null && hasAccountCookie(cookieHeader)
-}
-
 // The first two of the three: who the request's cookies say it is. No token,
 // no throttle, nothing that costs a hash, so the open session route can use
 // it too.
-async function resolveCookiePrincipal(ctx: DaemonContext, req: IncomingMessage): Promise<Principal | null> {
-  if (presentsBothSessions(ctx, req)) {
-    return null
-  }
-
+//
+// `conflict` is the both-sessions case: a valid box password session and a
+// valid account session on one request. Valid, not merely present. A cookie
+// that is present and worthless is ignored, because refusing on presence
+// alone would let anything able to drop a junk cookie into the jar lock a
+// person out until they cleared their cookies by hand.
+async function resolveCookiePrincipal(
+  ctx: DaemonContext,
+  req: IncomingMessage
+): Promise<{ principal: Principal | null; conflict: boolean }> {
   const operatorCookie = readSessionCookie(req)
-  if (operatorCookie !== null && stateFor(ctx).sessions.verify(operatorCookie, currentCredential(ctx))) {
-    return { kind: 'box-owner', via: 'operator-session' }
-  }
+  const operatorValid = operatorCookie !== null && stateFor(ctx).sessions.verify(operatorCookie, currentCredential(ctx))
 
-  const cookieHeader = typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined
-  if (ctx.identity !== undefined && cookieHeader !== undefined && hasAccountCookie(cookieHeader)) {
-    const account = await whoIs(ctx.identity, new Headers({ cookie: cookieHeader }))
-    if (account !== null) {
-      return { kind: 'account', account }
+  let account: Account | null = null
+  if (ctx.identity !== undefined) {
+    const cookieHeader = typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined
+    // Each value sent under the account cookie's name, in turn: see
+    // accountCookieCandidates for why not only the first.
+    for (const candidate of accountCookieCandidates(cookieHeader)) {
+      account = await whoIs(ctx.identity, new Headers({ cookie: candidate }))
+      if (account !== null) {
+        break
+      }
     }
   }
-  return null
+
+  if (operatorValid && account !== null) {
+    return { principal: null, conflict: true }
+  }
+  if (operatorValid) {
+    return { principal: { kind: 'box-owner', via: 'operator-session' }, conflict: false }
+  }
+  if (account !== null) {
+    return { principal: { kind: 'account', account }, conflict: false }
+  }
+  return { principal: null, conflict: false }
 }
 
 // Reduces a request to exactly the identity ../routes.ts's `dispatch` routes

@@ -184,41 +184,116 @@ export class LoginThrottle {
   // --- per account ------------------------------------------------------
   //
   // The key above is where a request came from. That is the wrong key when
-  // everyone arrives from one address: behind `tailscale serve`, or an ssh
-  // tunnel, there is no front door secret and every person in an org is
-  // 127.0.0.1, so one person's typos would lock out all of them. Account
-  // sign-in is therefore also keyed by the email being tried, and this key
-  // only ever delays. It never refuses, because refusing by email would hand
-  // anyone who knows a colleague's address a way to lock them out.
+  // everyone arrives from one address: behind `tailscale serve`, an ssh
+  // tunnel, or a reverse proxy that is not ours, there is no front door
+  // secret and every person in an org is 127.0.0.1, so one person's typos
+  // would lock out all of them. Account sign-in is therefore also limited by
+  // the email being tried, in three ways, none of which lets one person lock
+  // out another by knowing their address for long:
   //
-  // The delay depends only on how many times this email has failed, whether
-  // or not an account exists for it, so it says nothing about which emails
-  // are real.
-  private readonly accounts = new Map<string, number>()
+  // 1. One attempt per email at a time (accountBegin). A second one arriving
+  //    while the first is still being checked is refused with 429. Without
+  //    this, a delay is only a sleep: sixty parallel guesses all sleep and
+  //    then all get checked.
+  // 2. A delay before each attempt that grows with that email's failures, up
+  //    to five seconds, served while holding the slot from 1. So one account
+  //    gets at most one guess per five seconds once it is being attacked.
+  // 3. For attempts with no source of their own (`shared`), a cap on how
+  //    many are being checked at once and a small refilling budget. That is
+  //    what stops a flood of different emails from spending the daemon's
+  //    argon2 time without limit, on a box with accounts or without.
+  //
+  // The delay depends only on how many times an email has failed, whether or
+  // not an account exists for it, so it says nothing about which are real.
+  private readonly accounts = new Map<string, { failures: number; lastFailureAt: number }>()
+  private readonly accountsInFlight = new Set<string>()
+  private sharedInFlight = 0
+  private sharedBudget = SHARED_BURST
+  private sharedRefilledAt: number | null = null
 
-  accountDelayMs(email: string): number {
-    const failures = this.accounts.get(email.trim().toLowerCase()) ?? 0
-    if (failures === 0) {
+  accountDelayMs(email: string, now: number = Date.now()): number {
+    const entry = this.accounts.get(accountKey(email))
+    if (entry === undefined || now - entry.lastFailureAt > ACCOUNT_FORGET_MS) {
       return 0
     }
-    return Math.min(ACCOUNT_BASE_DELAY_MS * 2 ** (failures - 1), ACCOUNT_MAX_DELAY_MS)
+    return Math.min(ACCOUNT_BASE_DELAY_MS * 2 ** (entry.failures - 1), ACCOUNT_MAX_DELAY_MS)
   }
 
-  accountFail(email: string): void {
-    const key = email.trim().toLowerCase()
-    if (!this.accounts.has(key) && this.accounts.size >= MAX_TRACKED_KEYS) {
-      const oldest = this.accounts.keys().next().value
-      if (oldest !== undefined) {
-        this.accounts.delete(oldest)
+  accountFail(email: string, now: number = Date.now()): void {
+    const key = accountKey(email)
+    const entry = this.accounts.get(key)
+    if (entry !== undefined && now - entry.lastFailureAt <= ACCOUNT_FORGET_MS) {
+      entry.failures += 1
+      entry.lastFailureAt = now
+      return
+    }
+    if (entry === undefined && this.accounts.size >= MAX_TRACKED_KEYS) {
+      // Full. Drop what has gone quiet, and if nothing has, do not track the
+      // newcomer. Evicting the oldest instead would let anyone reset a
+      // target's delay by spraying ten thousand other addresses; an
+      // untracked newcomer is still bound by the shared budget.
+      for (const [other, state] of this.accounts) {
+        if (now - state.lastFailureAt > ACCOUNT_FORGET_MS) {
+          this.accounts.delete(other)
+        }
+      }
+      if (this.accounts.size >= MAX_TRACKED_KEYS) {
+        return
       }
     }
-    this.accounts.set(key, (this.accounts.get(key) ?? 0) + 1)
+    this.accounts.set(key, { failures: 1, lastFailureAt: now })
   }
 
   accountSucceed(email: string): void {
-    this.accounts.delete(email.trim().toLowerCase())
+    this.accounts.delete(accountKey(email))
   }
+
+  // Claims the one slot an email has, and for a shared-source attempt a
+  // place under the caps. Throws ThrottledError when it cannot. Returns the
+  // function that gives the slot back, which the caller must run when the
+  // attempt is over, however it ended.
+  accountBegin(email: string, shared: boolean, now: number = Date.now()): () => void {
+    const key = accountKey(email)
+    if (this.accountsInFlight.has(key)) {
+      throw new ThrottledError(1)
+    }
+    if (shared) {
+      if (this.sharedRefilledAt !== null) {
+        const earned = ((now - this.sharedRefilledAt) / 1000) * SHARED_REFILL_PER_SECOND
+        this.sharedBudget = Math.min(SHARED_BURST, this.sharedBudget + Math.max(0, earned))
+      }
+      this.sharedRefilledAt = now
+      if (this.sharedInFlight >= SHARED_MAX_IN_FLIGHT || this.sharedBudget < 1) {
+        throw new ThrottledError(1)
+      }
+      this.sharedBudget -= 1
+      this.sharedInFlight += 1
+    }
+    this.accountsInFlight.add(key)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      this.accountsInFlight.delete(key)
+      if (shared) {
+        this.sharedInFlight -= 1
+      }
+    }
+  }
+}
+
+function accountKey(email: string): string {
+  return email.trim().toLowerCase()
 }
 
 const ACCOUNT_BASE_DELAY_MS = 250
 const ACCOUNT_MAX_DELAY_MS = 5000
+// A quarter of an hour with no failure and an email starts clean again.
+const ACCOUNT_FORGET_MS = 15 * 60_000
+// Shared-source attempts: two being checked at once leaves half of argon2's
+// four threads for everything else (bearer tokens share that pool), and a
+// budget of ten refilling at five a second is far more than an org signing
+// in on a Monday morning and far less than a flood.
+const SHARED_MAX_IN_FLIGHT = 2
+const SHARED_BURST = 10
+const SHARED_REFILL_PER_SECOND = 5

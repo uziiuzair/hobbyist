@@ -119,7 +119,7 @@ test('signInWithPassword returns cookies for the right password and nothing for 
   const good = await signInWithPassword(identity, ADA.email, ADA.password)
   assert.equal(good.ok, true)
   if (good.ok) {
-    assert.equal(good.setCookies.some((cookie) => /session_token=/.test(cookie) && /Secure/i.test(cookie) && /HttpOnly/i.test(cookie)), true)
+    assert.equal(good.setCookies.some((cookie) => /__Host-hobby_account_session=/.test(cookie) && /Secure/i.test(cookie) && /HttpOnly/i.test(cookie)), true)
     const cookie = good.setCookies.map((value) => value.split(';')[0]).join('; ')
     assert.equal((await whoIs(identity, new Headers({ cookie })))?.id, ada.id)
   }
@@ -149,5 +149,29 @@ test('signOut ends the session in the database', async () => {
   assert.notEqual(await whoIs(identity, new Headers({ cookie })), null)
   await signOut(identity, cookie)
   assert.equal(await whoIs(identity, new Headers({ cookie })), null)
+  identity.close()
+})
+
+// Review of Phase B, finding 2. The library refuses a malformed email, or an
+// over-long password, before it hashes anything. Answered as it comes, that
+// is under a millisecond against twenty for every other failure, and it
+// tells a stranger the box has accounts.
+test('a sign-in the library refuses outright still costs a hash comparison', async () => {
+  const { identity } = await fresh()
+  await createAdmin(identity, ADA)
+  const time = async (email: string, password: string): Promise<number> => {
+    const started = performance.now()
+    assert.deepEqual(await signInWithPassword(identity, email, password), { ok: false })
+    return performance.now() - started
+  }
+  const ordinary = await time(ADA.email, 'wrong wrong wrong')
+  for (const [email, password] of [
+    ['notanemail', 'wrong wrong wrong'],
+    ['a@b', 'wrong wrong wrong'],
+    [ADA.email, 'x'.repeat(300)],
+  ] as const) {
+    const took = await time(email, password)
+    assert.ok(took > ordinary / 3, `${email.slice(0, 12)}: ${took.toFixed(1)}ms against ${ordinary.toFixed(1)}ms for an ordinary failure`)
+  }
   identity.close()
 })

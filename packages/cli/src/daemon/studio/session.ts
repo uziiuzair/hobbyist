@@ -65,7 +65,14 @@ export function readSessionCookie(req: IncomingMessage): string | null {
     if (eq === -1) continue
     const name = part.slice(0, eq).trim()
     if (name === SESSION_COOKIE_NAME) {
-      return decodeURIComponent(part.slice(eq + 1).trim())
+      // A value that cannot be decoded is not a session. decodeURIComponent
+      // throws on one, and this is read on routes anyone can call, so
+      // letting it throw was a 500 and a logged stack per request.
+      try {
+        return decodeURIComponent(part.slice(eq + 1).trim())
+      } catch {
+        return null
+      }
     }
   }
   return null

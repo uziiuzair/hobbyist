@@ -143,3 +143,92 @@ test('account failures never touch the source key, and the other way round', () 
   throttle.fail('203.0.113.5')
   assert.equal(throttle.accountDelayMs('203.0.113.5'), 0)
 })
+
+// --- bounded, not merely slowed (review of Phase B, finding 1) --------------
+
+function tally(statuses: number[]): Record<number, number> {
+  const counts: Record<number, number> = {}
+  for (const status of statuses) counts[status] = (counts[status] ?? 0) + 1
+  return counts
+}
+
+test('sixty parallel guesses at one account get one hash comparison between them', async () => {
+  const { ctx } = await buildContextWithAdmin()
+  await withNetworkListener(ctx, async (baseUrl) => {
+    const guesses = Array.from({ length: 60 }, (_, i) =>
+      send(baseUrl, 'POST', '/identity/sign-in/email', { body: { email: ADA.email, password: `wrong wrong wrong ${i}` } })
+    )
+    const counts = tally((await Promise.all(guesses)).map((res) => res.status))
+    assert.equal(counts[401], 1, JSON.stringify(counts))
+    assert.equal(counts[429], 59, JSON.stringify(counts))
+  })
+})
+
+test('a flood of different emails with no front door is refused past a small burst, on a box with accounts or without', async () => {
+  for (const make of [async () => buildContext(), async () => (await buildContextWithAdmin()).ctx]) {
+    const ctx = await make()
+    await withNetworkListener(ctx, async (baseUrl) => {
+      const flood = Array.from({ length: 80 }, (_, i) =>
+        send(baseUrl, 'POST', '/identity/sign-in/email', { body: { email: `spray${i}@acme.test`, password: 'wrong wrong wrong' } })
+      )
+      const counts = tally((await Promise.all(flood)).map((res) => res.status))
+      assert.ok((counts[401] ?? 0) <= 10, JSON.stringify(counts))
+      assert.ok((counts[429] ?? 0) >= 70, JSON.stringify(counts))
+    })
+  }
+})
+
+test('a refused attempt is answered in the same words as a throttled box login', async () => {
+  const { ctx } = await buildContextWithAdmin()
+  await withNetworkListener(ctx, async (baseUrl) => {
+    const [first, second] = await Promise.all([
+      send(baseUrl, 'POST', '/identity/sign-in/email', { body: { email: ADA.email, password: 'wrong wrong wrong' } }),
+      send(baseUrl, 'POST', '/identity/sign-in/email', { body: { email: ADA.email, password: 'wrong wrong wrong' } }),
+    ])
+    const refused = first.status === 429 ? first : second
+    assert.equal(refused.status, 429)
+    assert.equal((refused.body as { error: { code: string } }).error.code, 'too_many_attempts')
+  })
+})
+
+test('spraying thousands of other emails does not reset one account\'s delay', () => {
+  const throttle = new LoginThrottle()
+  for (let i = 0; i < 6; i++) throttle.accountFail('target@acme.test')
+  const before = throttle.accountDelayMs('target@acme.test')
+  for (let i = 0; i < 12_000; i++) throttle.accountFail(`spray${i}@acme.test`)
+  assert.equal(throttle.accountDelayMs('target@acme.test'), before)
+})
+
+test('an account\'s failures are forgotten after a quiet quarter of an hour', () => {
+  const throttle = new LoginThrottle()
+  throttle.accountFail('a@acme.test', 0)
+  throttle.accountFail('a@acme.test', 1000)
+  assert.equal(throttle.accountDelayMs('a@acme.test', 2000), 500)
+  assert.equal(throttle.accountDelayMs('a@acme.test', 1000 + 15 * 60_000 + 1), 0)
+})
+
+test('one attempt per account at a time: the second is refused until the first is done', () => {
+  const throttle = new LoginThrottle()
+  const done = throttle.accountBegin('a@acme.test', false)
+  assert.throws(() => throttle.accountBegin('A@acme.test ', false), /too many attempts/)
+  done()
+  throttle.accountBegin('a@acme.test', false)()
+})
+
+test('shared-source attempts are capped in flight and by a refilling budget', () => {
+  const throttle = new LoginThrottle()
+  let now = 0
+  const open: Array<() => void> = []
+  open.push(throttle.accountBegin('a@acme.test', true, now))
+  open.push(throttle.accountBegin('b@acme.test', true, now))
+  assert.throws(() => throttle.accountBegin('c@acme.test', true, now), /too many attempts/)
+  for (const done of open) done()
+  // The budget: ten to start with, two already spent, so eight more now.
+  for (let i = 0; i < 8; i++) throttle.accountBegin(`d${i}@acme.test`, true, now)()
+  assert.throws(() => throttle.accountBegin('e@acme.test', true, now), /too many attempts/)
+  now += 1000
+  throttle.accountBegin('e@acme.test', true, now)()
+  // Attempts that came through the front door have their own source key and
+  // do not draw on the shared budget.
+  for (let i = 0; i < 20; i++) throttle.accountBegin(`f${i}@acme.test`, false, now)()
+})
