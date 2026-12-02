@@ -1,10 +1,10 @@
 # 0025. Hobbyist is the infrastructure a business runs on
 
-Status: PROPOSED
+Status: ACCEPTED
 Date:   2026-12-01
 
-On acceptance this supersedes ADR 0007. Until then 0007 stands, and nothing
-here is built. The numbers 0023 and 0024 are held by PR #225 and PR #230.
+Accepted by Uzair on 2026-12-02. This supersedes ADR 0007. Nothing here is
+built beyond the CLI shape of Phase A. The numbers 0023 and 0024 are held by PR #225 and PR #230.
 
 ## Context
 

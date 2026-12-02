@@ -1,9 +1,9 @@
 # 0026. Accounts and one org, with Better Auth inside the daemon
 
-Status: PROPOSED
+Status: ACCEPTED
 Date:   2026-12-01
 
-On acceptance this supersedes ADR 0008's single operator credential and ADR
+Accepted by Uzair on 2026-12-02. This supersedes ADR 0008's single operator credential and ADR
 0018's token model, phase by phase as each is built. Until a phase ships, 0008
 and 0018 describe the code. Nothing here is built. It depends on ADR 0025.
 

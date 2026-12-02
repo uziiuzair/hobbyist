@@ -54,7 +54,7 @@ that matters, because it is the difference between a decision and a dogma.
 | [0004](0004-no-metering.md) | No metering, no billing, no usage accounting |
 | [0005](0005-branching-via-pg18-clone.md) | Branching via PostgreSQL 18 file clone |
 | [0006](0006-typescript-everywhere.md) | TypeScript everywhere, Bun as the runtime |
-| [0007](0007-hobbyist-is-a-platform.md) | Hobbyist is a platform, not a Postgres tool |
+| [0007](0007-hobbyist-is-a-platform.md) | Hobbyist is a platform, not a Postgres tool. Superseded by 0025 |
 | [0008](0008-studio-is-network-exposed.md) | Studio is network exposed, with an operator credential |
 | [0009](0009-caddy-as-http-front-door.md) | Caddy as the HTTP front door, run as a managed container |
 | [0010](0010-phase-2-begins-without-the-30-day-gate.md) | Phase 2 begins without the 30-day gate |
@@ -65,8 +65,8 @@ that matters, because it is the difference between a decision and a dogma.
 | [0020](0020-no-autoprewarm-and-no-declared-roles-or-databases.md) | No autoprewarm after a wake, and no declared roles or databases |
 | [0021](0021-the-proxy-sees-passwords-for-serverless-driver-traffic.md) | The proxy handles passwords for serverless driver traffic only, and requires TLS for it from other machines |
 | [0022](0022-no-pg-cron-and-no-preload-outside-an-allowlist.md) | No pg_cron, and no preload library outside an allowlist (`pg_stat_statements`, `auto_explain`) |
-| [0025](0025-hobbyist-is-the-infrastructure-a-business-runs-on.md) | PROPOSED. Hobbyist is the infrastructure a business runs on: two layers, one org per box, capabilities not software. Supersedes 0007 on acceptance |
-| [0026](0026-accounts-and-one-org-with-better-auth-in-the-daemon.md) | PROPOSED. Accounts and one org, with Better Auth inside the daemon. Supersedes 0008's single credential and 0018's tokens, by phase, on acceptance |
+| [0025](0025-hobbyist-is-the-infrastructure-a-business-runs-on.md) | Hobbyist is the infrastructure a business runs on: two layers, one org per box, capabilities not software. Supersedes 0007 |
+| [0026](0026-accounts-and-one-org-with-better-auth-in-the-daemon.md) | Accounts and one org, with Better Auth inside the daemon. Supersedes 0008's single credential and 0018's tokens, phase by phase as each is built |
 
 0007 supersedes the scope section of the original root `CLAUDE.md` and is the one
 to read first if you are wondering why this is bigger than a database tool. 0001
@@ -82,5 +82,6 @@ roles and databases (they would change the routing contract or make the daemon
 a user store). 0019 already records the third, proxy login throttling.
 
 0023 and 0024 are held by PR #225 and PR #230 and are not on this branch. 0025
-and 0026 are proposed, not accepted: until they are, 0007, 0008 and 0018 are
-what is in force.
+and 0026 were accepted on 2026-12-02. 0025 supersedes 0007 for scope. 0026
+replaces 0008's single credential and 0018's tokens only as each phase ships:
+until then 0008 and 0018 still describe the code.

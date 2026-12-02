@@ -1,7 +1,7 @@
 # `docs/identity/` accounts, the org, and Hobbyist as the login
 
-**Status:** PROPOSED. Nothing is built. Opened by ADR 0026, which depends on
-ADR 0025. The design is
+**Status:** RATIFIED, not built. Opened by ADR 0026, which depends on ADR
+0025. Both were accepted on 2026-12-02. The design is
 `docs/superpowers/specs/2026-11-30-orgs-identity-and-cli-phasing-design.md`.
 
 ## What this capability is
