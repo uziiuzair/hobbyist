@@ -20,12 +20,39 @@ command.
 
 **One-liner:** Your stack. Your box. Their convenience.
 
+### Two layers (ADR 0025, accepted 2026-12-02)
+
+Since ADR 0025 that is the first of two layers, not the whole product.
+**Hobbyist is the infrastructure a business runs on: easy to install, easy to
+use, on hardware the business owns.**
+
+| Layer | For | Wedge | Built? |
+|---|---|---|---|
+| Developer primitives: databases, workers, containers, queues | Developers | Everything that can sleep does, and wakes on demand | Yes |
+| Business capabilities: identity, mail, drive, chat, meet | People who never open a terminal | Nothing is installed alone. Shared login is the floor, working together is the product | **No.** Only the CLI shape exists, as stubs that say so |
+
+A box is **solo**, which is Hobbyist as described above, or it has **exactly
+one org**. An org brings accounts, a portal, and a Studio where an admin adds
+people and decides who can open what. Products need the org. A solo box has
+none and loses nothing.
+
+The business layer is **capabilities, not software**: `hobby add mail`, never
+`hobby add roundcube`. Hobbyist offers a short catalogue, chooses the software
+behind each entry, and writes an extension inside that software so the
+products work together instead of sitting side by side. Identity is not a
+product you add: the org is identity, and Hobbyist is the login for every
+product over OpenID Connect (ADR 0026).
+
+Do not describe any of the business layer as existing. The design and its
+phases are in
+`docs/superpowers/specs/2026-11-30-orgs-identity-and-cli-phasing-design.md`.
+
 ## The wedge
 
 **Everything sleeps, and everything wakes on demand.**
 
-This is the single reason for the project to exist, and every design decision
-serves it. It is also the one thing no self-hostable alternative does:
+This is the wedge of the developer layer, and every design decision in that
+layer serves it. It is also the one thing no self-hostable alternative does:
 
 - **Self-hosted Supabase never sleeps.** It is a large multi-container stack that
   runs at full cost whether or not anything is using it.
@@ -38,7 +65,14 @@ serves it. It is also the one thing no self-hostable alternative does:
 Sleep is what makes ten projects fit on one small box. Wake is what makes sleep
 invisible. Neither is useful without the other, and the pair is the product.
 
-When a feature conflicts with the wedge, the wedge wins.
+When a feature of the developer layer conflicts with the wedge, the wedge
+wins.
+
+**Sleep is a property of a resource kind, not the identity of the project**
+(ADR 0025). Some kinds are long lived, and a business capability is not
+refused for being unable to sleep. In the business layer the tie-break is
+working together: a product that cannot be made to work with the others does
+not enter the catalogue.
 
 ## What this is not
 
@@ -52,11 +86,21 @@ the licence and it is not a throwaway. It is why we do not ship anything whose
 failure mode is someone else getting owned or losing data quietly.
 
 That not-a-business fact is load-bearing, not a disclaimer. It removes
-multi-tenancy, isolation hardening, usage accounting, and quota enforcement from
+multi-tenancy across owners, usage accounting, and quota enforcement from
 scope, and those removals are what make the project buildable by one person.
+ADR 0025 does not change it: an org adds people to one owner's box, it does
+not add a second owner, and nothing in it adds a hosted tier, billing or
+metering.
+
+What ADR 0025 does change is the audience. People who never see a terminal
+will use what Hobbyist installs, so copy, error messages and the portal are
+product surface, and an org's accounts are a security boundary we own.
 
 **Success metric:** the author is still using it daily in six months. That is the
-only one. Stars, forks and issue count are noise.
+only one. Stars, forks and issue count are noise. For the business layer the
+same test has a deadline: if, six months after the first real capability
+ships, the author is not using an org on his own box daily, the catalogue is
+deleted and the project stops at identity and the developer layer.
 
 ## Assets
 
@@ -91,9 +135,14 @@ Concretely, three promises, in priority order when they conflict:
 
 1. **You can always leave.** The data directory is a plain Postgres data
    directory. `pg_dump` always works. `hobby eject` hands you a
-   `docker-compose.yml` and the data, and gets out of the way.
+   `docker-compose.yml` and the data, and gets out of the way. One stated
+   exception: **identity does not eject.** Accounts and the org live in
+   Hobbyist's own `identity.db` (ADR 0026), and there is no compose file that
+   reproduces a login provider.
 2. **It runs on one box.** A five dollar VPS, a Mac Mini, an old ThinkPad under a
-   desk. If a feature requires a cluster, it is out of scope.
+   desk. If a feature requires a cluster, it is out of scope. A solo box keeps
+   the five dollar promise. An org with several long lived products will not
+   fit in one gigabyte, and the documentation has to say so per capability.
 3. **It feels good.** The reason people pay for managed platforms is ergonomics.
    Matching the primitives is not enough; matching the feel is the entire job.
 
@@ -115,6 +164,20 @@ Phase 2 compute is deliberately **stateless**. It gets its persistence from
 Postgres. Volumes arrive in Phase 3, which keeps volume lifecycle out of the
 hardest phase.
 
+After Phase 3, by ADR 0025 and 0026, the org and identity arrive in their own
+phases. None of B to E is built:
+
+| Phase | Ships |
+|---|---|
+| **0** | The record: ADR 0025 and 0026, the design, a gate proving Better Auth runs in the daemon. Done |
+| **A** | The new CLI shape: `hobby setup`, `create project`, `auth`, `add`, mostly as stubs. Done |
+| **B** | Accounts: box-created admins only |
+| **C** | The org, roles, CLI policy, default deny |
+| **D** | The login provider, the portal, app access, the address adapters |
+| **E** | The CLI signs in as a person |
+
+No real capability (mail, drive) is started until identity is in daily use.
+
 Backups, restore and `hobby eject` are not phased. Eject is a Phase 1 obligation
 because it is the promise that makes everything else honest.
 
@@ -122,13 +185,25 @@ because it is the promise that makes everything else honest.
 
 Not to be added without an ADR that argues the case:
 
-- **Kubernetes, clustering, multi-node anything.** One box.
-- **Multi-tenancy across different owners.** Every tenant here is the same person.
+- **Kubernetes and clustering.** One box. Running on more than one node is a
+  separate question owned by Fahed, in ADR 0024 (PR #230), and is not decided
+  in this file.
+- **Multi-tenancy across different owners.** One org per box, or none, which
+  makes this structural rather than a discipline.
 - **A hosted cloud, a paid tier, billing, metering, usage accounting.**
-- **End-user auth as a service.** Studio has an operator credential. We do not
-  ship a GoTrue equivalent for other people's applications.
-- **Realtime subscriptions, global edge execution, DNS management, secrets
-  management, AI compute, Terraform providers, Helm charts.**
+- **An auth service for other people's applications.** Accounts for an org's
+  own people are in scope (ADR 0026). A GoTrue equivalent that other people's
+  applications sign their users in with is not.
+- **Supporting every product.** The catalogue is short on purpose. Each entry
+  is standing maintenance, so its size is the real budget.
+- **Realtime subscriptions, global edge execution, AI compute, Terraform
+  providers, Helm charts.**
+- **DNS management and secrets management as general services.** Hobbyist
+  telling a person which DNS record to create, and handing a product its own
+  login settings, are not those services.
+- **Requiring Tailscale.** A tailnet is preferred when one is present and is
+  never a condition. A custom domain and local names with a local certificate
+  must both work without it.
 
 This list is shorter than it once was, because the project deliberately got
 wider. It is not weaker. **The failure mode for this project is not competition
@@ -208,6 +283,8 @@ Read these before building anything.
 ## Hard constraints
 
 - **TypeScript everywhere**, shipped as a compiled single binary. See ADR 0006.
+  Extensions written inside a catalogue product are the carve-out: they use
+  whatever language that product's plugin system demands (ADR 0025).
 - **Postgres stays unmodified.** No fork, no patched binaries, no required
   extensions for core function. If a feature needs a patched Postgres, the
   feature is wrong.
@@ -222,7 +299,9 @@ Read these before building anything.
   previously a floor. It is a claim that needs benchmarking before it is relied
   on: see `docs/branching/research/`.
 - **Studio is exposed to the network**, so its auth is a security boundary rather
-  than a formality. See ADR 0008.
+  than a formality. See ADR 0008. ADR 0026 replaces its single operator
+  credential with accounts, phase by phase: until a phase ships, 0008
+  describes the code.
 
 ## Working agreements
 
@@ -236,6 +315,13 @@ Read these before building anything.
   main risk.
 - **Prefer deleting a feature to deferring it.** A deferred feature still occupies
   attention. A deleted one does not.
+- **New CLI output speaks as a friendly neighbour.** Warm, plain sentences,
+  Hobby is "I", no emoji, no running joke. Errors say what happened, why, and
+  what to do. `--json` and output that is not going to a terminal stay plain.
+  Existing commands keep their wording, because real users script against
+  them.
+- **Old CLI contracts hold.** Hobbyist has real users. A command, flag or exit
+  code that exists today keeps working while new shapes are added beside it.
 
 ## Where things live
 
@@ -248,4 +334,4 @@ Read these before building anything.
 
 ---
 
-Last Updated: 2026-08-07
+Last Updated: 2026-12-02
