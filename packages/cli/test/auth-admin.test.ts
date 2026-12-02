@@ -126,20 +126,41 @@ test('at a terminal the command asks, reads the password without showing it, and
   })
 })
 
-test('passwords that do not match create nothing and exit 2', async () => {
+test('a password that is too short is asked for again, and the admin is created on the second try', async () => {
   await withSocketDaemon(async (env, ctx) => {
-    const res = await hobby(['auth', 'admin', 'create'], env, [ADA.name, ADA.email, ADA.password, 'a different password'])
+    const res = await hobby(['auth', 'admin', 'create'], env, [ADA.name, ADA.email, 'short', ADA.password, ADA.password])
+    assert.equal(res.code, 0, res.err.join('\n'))
+    assert.match(res.out.join('\n'), /That one is too short\. It needs 12 characters or more\. Let's try again\./)
+    assert.equal(res.silentReads, 3, 'the short one was not asked for twice')
+    assert.equal(await countAdmins(ctx.identity!), 1)
+  })
+})
+
+test('two passwords that do not match are asked for again from the start', async () => {
+  await withSocketDaemon(async (env, ctx) => {
+    const res = await hobby(['auth', 'admin', 'create'], env, [ADA.name, ADA.email, ADA.password, 'a different password', ADA.password, ADA.password])
+    assert.equal(res.code, 0, res.err.join('\n'))
+    assert.match(res.out.join('\n'), /Those two did not match\. Let's try again\./)
+    assert.equal(await countAdmins(ctx.identity!), 1)
+  })
+})
+
+test('three passwords I cannot use and it stops, having created nothing', async () => {
+  await withSocketDaemon(async (env, ctx) => {
+    const res = await hobby(['auth', 'admin', 'create'], env, [ADA.name, ADA.email, 'short', '', 'tiny'])
     assert.equal(res.code, 2)
+    assert.match(res.err.join('\n'), /Nothing was changed/)
     assert.equal(ctx.identity, undefined)
   })
 })
 
-test('a password that is too short is refused before it is asked for twice', async () => {
+test('an empty name or email is asked for again', async () => {
   await withSocketDaemon(async (env, ctx) => {
-    const res = await hobby(['auth', 'admin', 'create'], env, [ADA.name, ADA.email, 'short'])
-    assert.equal(res.code, 2)
-    assert.equal(res.silentReads, 1)
-    assert.equal(ctx.identity, undefined)
+    const res = await hobby(['auth', 'admin', 'create'], env, ['', ADA.name, '', ADA.email, ADA.password, ADA.password])
+    assert.equal(res.code, 0, res.err.join('\n'))
+    assert.equal(await countAdmins(ctx.identity!), 1)
+    const gaveUp = await hobby(['auth', 'admin', 'create'], env, ['', '', ''])
+    assert.equal(gaveUp.code, 2)
   })
 })
 

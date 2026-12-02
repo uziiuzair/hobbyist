@@ -3130,19 +3130,45 @@ export function cmdAuthWhoami(io: Io, paths: Paths, flags: Flags): number {
   return 0
 }
 
-// Reads a new password at a terminal: once without showing it, refused
-// before the second prompt when it is too short, then once more to be sure.
+// How many times a question at a terminal is asked before giving up. A typo
+// should cost one more try, not the whole command.
+const MAX_ASKS = 3
+
+// Reads a new password at a terminal, without showing it: once, then once
+// more to be sure. One that is too short is said so before the second
+// prompt, so nobody types it twice. Either mistake means starting again, up
+// to MAX_ASKS times.
 async function askNewPassword(io: Io): Promise<string> {
-  io.out(`Password (${MIN_PASSWORD_LENGTH} characters or more, I will not show it):`)
-  const password = await io.readLine({ silent: true })
-  if (password.length < MIN_PASSWORD_LENGTH) {
-    throw new UsageError(`a password needs at least ${MIN_PASSWORD_LENGTH} characters. Nothing was changed`)
+  for (let attempt = 1; attempt <= MAX_ASKS; attempt++) {
+    const last = attempt === MAX_ASKS
+    io.out(`Password (${MIN_PASSWORD_LENGTH} characters or more, I will not show it):`)
+    const password = await io.readLine({ silent: true })
+    if (password.length < MIN_PASSWORD_LENGTH) {
+      if (!last) io.out(`That one is too short. It needs ${MIN_PASSWORD_LENGTH} characters or more. Let's try again.`)
+      continue
+    }
+    io.out('Once more, to be sure:')
+    if ((await io.readLine({ silent: true })) === password) {
+      return password
+    }
+    if (!last) io.out("Those two did not match. Let's try again.")
   }
-  io.out('Once more, to be sure:')
-  if ((await io.readLine({ silent: true })) !== password) {
-    throw new UsageError('those two passwords did not match. Nothing was changed')
+  throw new UsageError(
+    `I could not get a password I can use: it needs ${MIN_PASSWORD_LENGTH} characters or more, typed the same way twice. Nothing was changed`
+  )
+}
+
+// Asks for one line that must not be empty, up to MAX_ASKS times.
+async function askNonEmpty(io: Io, question: string, what: string): Promise<string> {
+  for (let attempt = 1; attempt <= MAX_ASKS; attempt++) {
+    io.out(question)
+    const answer = (await io.readLine()).trim()
+    if (answer !== '') {
+      return answer
+    }
+    if (attempt < MAX_ASKS) io.out(`I need ${what} to continue.`)
   }
-  return password
+  throw new UsageError(`I need ${what}. Nothing was changed`)
 }
 
 // The password as one line from stdin, for a script.
@@ -3175,14 +3201,12 @@ async function gatherAdminDetails(
     )
   }
   if (name === undefined) {
-    io.out('Name:')
-    name = (await io.readLine()).trim()
+    name = await askNonEmpty(io, 'Name:', 'a name')
   }
   if (email === undefined) {
-    io.out('Email:')
-    email = (await io.readLine()).trim()
+    email = await askNonEmpty(io, 'Email:', 'an email')
   }
-  if (name === '' || email === '') {
+  if (name.trim() === '' || email.trim() === '') {
     throw new UsageError('I need both a name and an email to create an admin')
   }
   const password = passwordFromStdin ? await readPasswordFromStdin(io) : await askNewPassword(io)
@@ -3222,8 +3246,7 @@ export async function cmdAuthAdminPasswd(io: Io, paths: Paths, flags: Flags): Pr
     throw new UsageError('with no terminal to ask at, pass --email and --password-stdin')
   }
   if (email === undefined) {
-    io.out("Which admin? Their email:")
-    email = (await io.readLine()).trim()
+    email = await askNonEmpty(io, 'Which admin? Their email:', 'their email')
   }
   if (email === '') {
     throw new UsageError('I need the admin\'s email')
@@ -3251,8 +3274,7 @@ export async function cmdAuthAdminRole(io: Io, paths: Paths, flags: Flags, admin
     if (io.isTTY !== true) {
       throw new UsageError('with no terminal to ask at, pass --email')
     }
-    io.out(admin ? 'Who should become an admin? Their email:' : 'Which admin? Their email:')
-    email = (await io.readLine()).trim()
+    email = await askNonEmpty(io, admin ? 'Who should become an admin? Their email:' : 'Which admin? Their email:', 'their email')
   }
   if (email === '') {
     throw new UsageError('I need an email')
