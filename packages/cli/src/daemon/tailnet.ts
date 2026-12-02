@@ -54,9 +54,31 @@ export function parseTailscaleIp(stdout: string): string | null {
   return null
 }
 
-const TAILSCALE_CANDIDATES = ['tailscale', '/usr/local/bin/tailscale', '/opt/homebrew/bin/tailscale', '/usr/bin/tailscale']
+// Last is the macOS app's own executable, which is the CLI when run with
+// arguments. The app does not put `tailscale` on the PATH unless asked to,
+// so on most Macs this is the only candidate that answers.
+const TAILSCALE_CANDIDATES = [
+  'tailscale',
+  '/usr/local/bin/tailscale',
+  '/opt/homebrew/bin/tailscale',
+  '/usr/bin/tailscale',
+  '/Applications/Tailscale.app/Contents/MacOS/Tailscale',
+]
 
-function runTailscaleStatus(): Promise<string> {
+// The way a candidate is run, injectable so the search order can be tested
+// without a real binary. Production passes nothing and gets execFile.
+export type TailscaleExec = (
+  file: string,
+  args: string[],
+  opts: { timeout: number },
+  done: (err: Error | null, stdout: string) => void
+) => void
+
+const realExec: TailscaleExec = (file, args, opts, done) => {
+  execFile(file, args, opts, (err, stdout) => done(err, stdout))
+}
+
+export function runTailscaleStatus(exec: TailscaleExec = realExec): Promise<string> {
   let attempt = 0
   const tryNext = (resolve: (v: string) => void, reject: (e: Error) => void): void => {
     const candidate = TAILSCALE_CANDIDATES[attempt]
@@ -65,7 +87,7 @@ function runTailscaleStatus(): Promise<string> {
       return
     }
     attempt++
-    execFile(candidate, ['status', '--json'], { timeout: 2000 }, (err, stdout) => {
+    exec(candidate, ['status', '--json'], { timeout: 2000 }, (err, stdout) => {
       if (err === null) resolve(stdout)
       else tryNext(resolve, reject)
     })
@@ -76,7 +98,7 @@ function runTailscaleStatus(): Promise<string> {
 // Cached because the caller is a daemon route: a Studio page or an MCP
 // agent asking for a handful of connection strings should cost one exec,
 // not one per string. Null is cached too, deliberately: a box with no
-// tailscale should not pay a four-candidate spawn cascade on every
+// tailscale should not pay a five-candidate spawn cascade on every
 // request. 30 seconds means a freshly started tailscaled shows up within
 // half a minute, which matches how often anyone joins a tailnet.
 const DEFAULT_TTL_MS = 30_000
@@ -86,7 +108,7 @@ export function createTailnetDetector(opts?: {
   ttlMs?: number
   now?: () => number
 }): () => Promise<string | null> {
-  const run = opts?.run ?? runTailscaleStatus
+  const run = opts?.run ?? (() => runTailscaleStatus())
   const ttlMs = opts?.ttlMs ?? DEFAULT_TTL_MS
   const now = opts?.now ?? Date.now
   let cached: { value: string | null; at: number } | null = null
