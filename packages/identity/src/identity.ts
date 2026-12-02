@@ -35,6 +35,9 @@ export interface IdentityOptions {
   // Stored configuration, never taken from a request.
   baseUrl: string
   trustedOrigins?: string[]
+  // The clock one-time links expire by. Production leaves it out. A test
+  // passes its own so it can let a day go by.
+  now?: () => Date
 }
 
 function buildAuth(database: unknown, baseUrl: string, secret: string, trustedOrigins: string[]) {
@@ -59,6 +62,10 @@ function buildAuth(database: unknown, baseUrl: string, secret: string, trustedOr
       additionalFields: {
         // input: false means no request body can set it. Only accounts.ts does.
         isAdmin: { type: 'boolean', required: false, defaultValue: false, input: false },
+        // Whether this person may use the CLI and Studio, as a small JSON
+        // record (policy.ts). A record and not a boolean so it can later
+        // narrow by project or by kind of action without a new column.
+        cliPolicy: { type: 'string', required: false, input: false },
       },
     },
     rateLimit: { enabled: false },
@@ -106,6 +113,7 @@ export type Auth = ReturnType<typeof buildAuth>
 export interface Identity {
   readonly auth: Auth
   readonly baseUrl: string
+  now(): Date
   close(): void
 }
 
@@ -156,6 +164,7 @@ export async function createIdentity(opts: IdentityOptions): Promise<Identity> {
   return {
     auth,
     baseUrl,
+    now: opts.now ?? (() => new Date()),
     close: () => database.close(),
   }
 }

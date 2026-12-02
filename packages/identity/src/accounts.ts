@@ -17,18 +17,18 @@ export interface Account {
   isAdmin: boolean
 }
 
-interface UserRow {
+export interface UserRow {
   id: string
   name: string
   email: string
   isAdmin?: boolean | number | null
 }
 
-function toAccount(row: UserRow): Account {
+export function toAccount(row: UserRow): Account {
   return { id: row.id, name: row.name, email: row.email, isAdmin: Boolean(row.isAdmin) }
 }
 
-function checkPassword(password: string): void {
+export function checkPassword(password: string): void {
   if (password.length < MIN_PASSWORD_LENGTH) {
     throw new HobbyError(
       'usage',
@@ -38,22 +38,28 @@ function checkPassword(password: string): void {
   }
 }
 
-// What an admin's details must look like, checked with no database in hand,
-// so a caller can refuse bad input before creating anything. Returns the
-// tidied name and email.
-export function assertAdminInput(input: { name: string; email: string; password: string }): { name: string; email: string } {
+// What a person's name and email must look like. Returns them tidied.
+export function assertPersonInput(input: { name: string; email: string }): { name: string; email: string } {
   const name = input.name.trim()
   const email = input.email.trim().toLowerCase()
   if (name === '') {
-    throw new HobbyError('usage', 'an admin needs a name')
+    throw new HobbyError('usage', 'a person needs a name')
   }
   // Not a full address check: no mail is ever sent, so the address only has
   // to be something a person can type again at sign-in.
   if (!/^[^\s@]+@[^\s@]+$/.test(email)) {
     throw new HobbyError('usage', `that does not look like an email address: ${input.email}`)
   }
-  checkPassword(input.password)
   return { name, email }
+}
+
+// What an admin's details must look like, checked with no database in hand,
+// so a caller can refuse bad input before creating anything. Returns the
+// tidied name and email.
+export function assertAdminInput(input: { name: string; email: string; password: string }): { name: string; email: string } {
+  const tidy = assertPersonInput(input)
+  checkPassword(input.password)
+  return tidy
 }
 
 export async function createAdmin(
@@ -106,15 +112,39 @@ export async function whoIs(identity: Identity, headers: Headers): Promise<Accou
 }
 
 // Sets a new password and ends every session that account had open, so a
-// reset is also the recovery from a stolen session.
+// reset is also the recovery from a stolen session. Works for a person who
+// has never had a password (added by an admin, link not yet used) as well as
+// one who has.
 export async function setPassword(identity: Identity, accountId: string, password: string): Promise<void> {
   checkPassword(password)
   const ctx = await identity.auth.$context
   if ((await ctx.internalAdapter.findUserById(accountId)) === null) {
     throw new HobbyError('usage', 'there is no such account')
   }
-  await ctx.internalAdapter.updatePassword(accountId, await hashPassword(password))
+  const hash = await hashPassword(password)
+  if (await hasPassword(identity, accountId)) {
+    await ctx.internalAdapter.updatePassword(accountId, hash)
+  } else {
+    await ctx.internalAdapter.linkAccount({ userId: accountId, providerId: 'credential', accountId, password: hash })
+  }
   await ctx.internalAdapter.deleteUserSessions(accountId)
+}
+
+export async function hasPassword(identity: Identity, accountId: string): Promise<boolean> {
+  const ctx = await identity.auth.$context
+  const accounts = await ctx.internalAdapter.findAccounts(accountId)
+  return accounts.some((account) => account.providerId === 'credential' && typeof account.password === 'string' && account.password !== '')
+}
+
+// Takes a person's password away, so the old one cannot be used while a
+// reset link is waiting to be redeemed.
+export async function clearPassword(identity: Identity, accountId: string): Promise<void> {
+  const ctx = await identity.auth.$context
+  for (const account of await ctx.internalAdapter.findAccounts(accountId)) {
+    if (account.providerId === 'credential') {
+      await ctx.internalAdapter.deleteAccount(account.id)
+    }
+  }
 }
 
 export type SignInResult = { ok: true; setCookies: string[] } | { ok: false }
