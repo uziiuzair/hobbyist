@@ -23,6 +23,9 @@
       "path": "packages/proxy"
     },
     {
+      "path": "packages/identity"
+    },
+    {
       "path": "packages/cli"
     },
     {

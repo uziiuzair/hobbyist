@@ -1,0 +1,7 @@
+// @hobby.sh/identity: accounts, sessions and the org, on Better Auth, in its
+// own database (ADR 0026). Usable with no daemon, which is how it is tested.
+
+export * from './identity.js'
+export * from './password.js'
+export * from './secret.js'
+export * from './accounts.js'

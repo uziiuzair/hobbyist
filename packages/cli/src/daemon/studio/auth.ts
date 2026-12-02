@@ -16,47 +16,15 @@
 // triggered.
 
 import { HobbyError, type Paths } from '@hobby.sh/core'
-import argon2, { type HashOptions } from 'argon2'
+import { hashPassword, MIN_PASSWORD_LENGTH } from '@hobby.sh/identity'
 import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-// Argon2id specifically, never argon2i or argon2d: argon2i alone (the
-// package's own default) trades some resistance to GPU/ASIC cracking for
-// resistance to a side-channel that does not apply to a server-side
-// password hash with no attacker code running on the same machine.
-// Argon2id is the hybrid OWASP recommends for exactly this case. Cost
-// parameters are the package's own defaults (64 MiB memory, time cost 3,
-// parallelism 4), which already exceed OWASP's stated minimum (19 MiB,
-// t=2, p=1): this credential is checked at most a few times a day by one
-// person, so the extra cost is free in practice and expensive to brute
-// force.
-const ARGON2_OPTIONS: HashOptions = { type: argon2.argon2id }
-
-export async function hashPassword(plain: string): Promise<string> {
-  return argon2.hash(plain, ARGON2_OPTIONS)
-}
-
-export async function verifyPassword(plain: string, stored: string): Promise<boolean> {
-  try {
-    return await argon2.verify(stored, plain)
-  } catch {
-    // argon2.verify throws on a malformed hash string rather than returning
-    // false (e.g. stored is not a real argon2 hash at all, which should
-    // never happen from writeOperatorCredential's own output but is not
-    // something a login attempt should ever be able to turn into a 500).
-    return false
-  }
-}
-
-// A real argon2id hash of a fixed, unguessable dummy password, computed
-// once with the exact same ARGON2_OPTIONS as hashPassword. Used only so a
-// login attempt against a fresh install (no credential set yet) pays the
-// same argon2 cost as a login attempt against a real one, and so the two
-// cases are indistinguishable by response time as well as by message (see
-// routes.ts's login handler): ADR 0008 requires that a login failure never
-// reveal whether a credential exists, and timing is a channel too.
-export const DUMMY_CREDENTIAL_HASH =
-  '$argon2id$v=19$m=65536,p=4,t=3$/uh4FnbUEywIgWyHIMscew$WCiZZbOlwIAODlCuN2glT+Qkfa9MxgxoZFGDpDjNvBU'
+// The hashing itself lives in @hobby.sh/identity (password.ts), so the
+// operator credential, API tokens and account passwords share one argon2id
+// configuration. Re-exported here because every existing caller imports these
+// names from this file.
+export { DUMMY_CREDENTIAL_HASH, hashPassword, verifyPassword } from '@hobby.sh/identity'
 
 function credentialPath(paths: Paths): string {
   return join(paths.home, 'studio-credential')
@@ -89,14 +57,9 @@ function writeOperatorCredential(paths: Paths, hash: string): void {
   chmodSync(path, 0o600)
 }
 
-// The floor on the operator password's length, in characters (issue #127).
-// One constant, read by setOperatorPassword below and by the CLI's
-// `hobby studio passwd` (packages/cli/src/cli/commands.ts, cmdStudioPasswd),
-// so the two can never disagree about what is too short. Twelve is the
-// length at which a lower-case passphrase stops being cheap to brute force
-// against the argon2id hash above, and the whole point of ADR 0008 is that
-// this one credential is the largest security surface in the project.
-export const MIN_PASSWORD_LENGTH = 12
+// The floor on the operator password's length (issue #127), shared with
+// account passwords: one constant, in @hobby.sh/identity.
+export { MIN_PASSWORD_LENGTH }
 
 // The single function that can create or change the operator credential
 // (ADR 0008: "can only be created or changed by running `hobby studio

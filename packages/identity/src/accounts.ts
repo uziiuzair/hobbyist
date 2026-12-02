@@ -1,0 +1,109 @@
+// Accounts. Created by a command on the box, never by a request: there is no
+// signup, and this file is the only thing that writes a user row.
+//
+// It reaches into Better Auth's internal adapter (auth.$context), which is
+// not a public interface. That is why the library version is pinned exactly,
+// and why every use of it is in this file and nowhere else.
+
+import { HobbyError } from '@hobby.sh/core'
+import type { Identity } from './identity.js'
+import { hashPassword, MIN_PASSWORD_LENGTH } from './password.js'
+
+export interface Account {
+  id: string
+  name: string
+  email: string
+  isAdmin: boolean
+}
+
+interface UserRow {
+  id: string
+  name: string
+  email: string
+  isAdmin?: boolean | number | null
+}
+
+function toAccount(row: UserRow): Account {
+  return { id: row.id, name: row.name, email: row.email, isAdmin: Boolean(row.isAdmin) }
+}
+
+function checkPassword(password: string): void {
+  if (password.length < MIN_PASSWORD_LENGTH) {
+    throw new HobbyError(
+      'usage',
+      `a password needs at least ${MIN_PASSWORD_LENGTH} characters`,
+      'a few words in a row is fine, and easier to remember than symbols'
+    )
+  }
+}
+
+export async function createAdmin(
+  identity: Identity,
+  input: { name: string; email: string; password: string }
+): Promise<Account> {
+  const name = input.name.trim()
+  const email = input.email.trim().toLowerCase()
+  if (name === '') {
+    throw new HobbyError('usage', 'an admin needs a name')
+  }
+  // Not a full address check: no mail is ever sent, so the address only has
+  // to be something a person can type again at sign-in.
+  if (!/^[^\s@]+@[^\s@]+$/.test(email)) {
+    throw new HobbyError('usage', `that does not look like an email address: ${input.email}`)
+  }
+  checkPassword(input.password)
+
+  const ctx = await identity.auth.$context
+  if ((await ctx.internalAdapter.findUserByEmail(email)) !== null) {
+    throw new HobbyError('conflict', `there is already an account for ${email}`)
+  }
+
+  const hash = await hashPassword(input.password)
+  // The second argument says how this account came to be. "admin" is the
+  // library's word for an account made by an administrator and not by the
+  // person themselves, which is what a command on the box is.
+  const user = await ctx.internalAdapter.createUser({ name, email, emailVerified: true, isAdmin: true }, { method: 'admin' })
+  await ctx.internalAdapter.linkAccount({
+    userId: user.id,
+    providerId: 'credential',
+    accountId: user.id,
+    password: hash,
+  })
+  return toAccount(user as UserRow)
+}
+
+export async function countAdmins(identity: Identity): Promise<number> {
+  const ctx = await identity.auth.$context
+  return ctx.adapter.count({ model: 'user', where: [{ field: 'isAdmin', value: true }] })
+}
+
+// Who a request belongs to, or null. The session says which account; what
+// that account is (its name, whether it is an admin, whether it still exists)
+// is read from the database on every call, so a change takes effect on the
+// person's next request and nothing rides in a cookie.
+export async function whoIs(identity: Identity, headers: Headers): Promise<Account | null> {
+  let session: { user: { id: string } } | null
+  try {
+    session = await identity.auth.api.getSession({ headers })
+  } catch {
+    return null
+  }
+  if (session === null) {
+    return null
+  }
+  const ctx = await identity.auth.$context
+  const row = await ctx.internalAdapter.findUserById(session.user.id)
+  return row === null ? null : toAccount(row as UserRow)
+}
+
+// Sets a new password and ends every session that account had open, so a
+// reset is also the recovery from a stolen session.
+export async function setPassword(identity: Identity, accountId: string, password: string): Promise<void> {
+  checkPassword(password)
+  const ctx = await identity.auth.$context
+  if ((await ctx.internalAdapter.findUserById(accountId)) === null) {
+    throw new HobbyError('usage', 'there is no such account')
+  }
+  await ctx.internalAdapter.updatePassword(accountId, await hashPassword(password))
+  await ctx.internalAdapter.deleteUserSessions(accountId)
+}
