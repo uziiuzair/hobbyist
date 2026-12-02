@@ -10,7 +10,7 @@ import type { ReactNode } from "react";
 import { useEffect, useRef, useState } from "react";
 import type { Project, Resource, WorkerResource } from "@hobby.sh/core";
 import { navigate } from "../lib/router.js";
-import { describeWho, type Who } from "../api.js";
+import { describeWho, mayManagePeople, type Who } from "../api.js";
 import { Wrapper } from "./reusable/wrapper.js";
 import { Button } from "./reusable/button.js";
 import { Badge } from "./reusable/badge.js";
@@ -380,7 +380,9 @@ export function Shell({
               open={isOpen(`group:${group.id}`)}
               onToggle={toggle(`group:${group.id}`)}
             >
-              {group.items.map((item) => (
+              {group.items
+                .filter((item) => item.adminOnly !== true || mayManagePeople(who))
+                .map((item) => (
                 <a
                   key={item.id}
                   className="rail-link"

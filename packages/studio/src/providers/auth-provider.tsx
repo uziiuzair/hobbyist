@@ -23,6 +23,8 @@ interface AuthContextType {
    * has only the box password.
    */
   who: api.Who | undefined;
+  /** The box's Organization, when the daemon says. Null when it has none. */
+  org: { name: string } | null | undefined;
   handleLoggedIn: () => void;
   handleLogout: () => void;
 }
@@ -36,6 +38,7 @@ const AuthContext = createContext<AuthContextType>({
   session: "checking",
   notice: null,
   who: undefined,
+  org: undefined,
   handleLoggedIn: () => {},
   handleLogout: () => {},
 });
@@ -44,6 +47,9 @@ export const AuthProvider = ({ children }: { children?: React.ReactNode }) => {
   const [session, setSession] = useState<SessionState>("checking");
   const [notice, setNotice] = useState<string | null>(null);
   const [who, setWho] = useState<api.Who | undefined>(undefined);
+  const [org, setOrg] = useState<{ name: string } | null | undefined>(
+    undefined,
+  );
 
   /**
    * Asks the daemon whether anyone is signed in, and who. Run on load and
@@ -55,6 +61,7 @@ export const AuthProvider = ({ children }: { children?: React.ReactNode }) => {
       .session()
       .then((result) => {
         setWho(result.authenticated ? result.who : undefined);
+        setOrg(result.authenticated ? result.org : undefined);
         setSession(result.authenticated ? "authenticated" : "anonymous");
       })
       .catch(() => {
@@ -119,6 +126,7 @@ export const AuthProvider = ({ children }: { children?: React.ReactNode }) => {
         session: session,
         notice: notice,
         who: who,
+        org: org,
         handleLoggedIn: handleLoggedIn,
         handleLogout: handleLogout,
       }}

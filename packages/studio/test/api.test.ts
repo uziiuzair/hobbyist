@@ -232,14 +232,92 @@ test('a wrong account password belongs to the form, and does not end the session
 })
 
 test('session passes through who is signed in, when the daemon says', async () => {
-  installFakeFetch(() => jsonResponse(200, { authenticated: true, who: { kind: 'account', name: 'Ada Admin', email: 'ada@acme.test', isAdmin: true } }))
+  installFakeFetch(() => jsonResponse(200, { authenticated: true, who: { kind: 'account', name: 'Ada Admin', email: 'ada@acme.test', isAdmin: true, role: 'admin' }, org: { name: 'Acme' } }))
   const result = await api.session()
-  assert.deepEqual(result.who, { kind: 'account', name: 'Ada Admin', email: 'ada@acme.test', isAdmin: true })
+  assert.deepEqual(result.who, { kind: 'account', name: 'Ada Admin', email: 'ada@acme.test', isAdmin: true, role: 'admin' })
 })
 
 test('describeWho says who is signed in, in words', () => {
   assert.equal(api.describeWho(undefined), null)
   assert.equal(api.describeWho({ kind: 'box-owner' }), 'Signed in with the box password')
-  assert.equal(api.describeWho({ kind: 'account', name: 'Ada Admin', email: 'ada@acme.test', isAdmin: true }), 'Ada Admin')
-  assert.equal(api.describeWho({ kind: 'account', name: '', email: 'ada@acme.test', isAdmin: true }), 'ada@acme.test')
+  assert.equal(api.describeWho({ kind: 'account', name: 'Ada Admin', email: 'ada@acme.test', isAdmin: true, role: 'admin' }), 'Ada Admin')
+  assert.equal(api.describeWho({ kind: 'account', name: '', email: 'ada@acme.test', isAdmin: true, role: 'admin' }), 'ada@acme.test')
+})
+
+// --- people (ADR 0026, Phase C) ---------------------------------------------
+
+test('the people calls use the routes the daemon documents', async () => {
+  const calls = installFakeFetch(() => jsonResponse(200, { people: [], link: { url: 'x', expiresAt: 'y' }, ok: true }))
+  await api.listPeople()
+  await api.addPerson('Dana Reyes', 'dana@acme.test')
+  await api.setPersonAdmin('p 1', true)
+  await api.setPersonCliAccess('p 1', false)
+  await api.resetPersonPassword('p 1')
+  await api.removePerson('p 1')
+  await api.setPasswordFromLink('tok', 'a long enough password')
+  assert.deepEqual(
+    calls.map((c) => [c.method, c.url, c.body]),
+    [
+      ['GET', '/v1/people', undefined],
+      ['POST', '/v1/people', { name: 'Dana Reyes', email: 'dana@acme.test' }],
+      ['POST', '/v1/people/p%201/admin', { admin: true }],
+      ['POST', '/v1/people/p%201/cli-access', { enabled: false }],
+      ['POST', '/v1/people/p%201/reset-password', {}],
+      ['DELETE', '/v1/people/p%201', undefined],
+      ['POST', '/identity/set-password', { token: 'tok', password: 'a long enough password' }],
+    ]
+  )
+})
+
+test('a refused set-password link belongs to that page, and does not end a session view', async () => {
+  let dropped = 0
+  const off = api.onUnauthorized(() => {
+    dropped += 1
+  })
+  installFakeFetch(() => jsonResponse(401, { error: { code: 'unauthorized', message: 'this link is not valid' } }))
+  await assert.rejects(api.setPasswordFromLink('tok', 'a long enough password'))
+  off()
+  assert.equal(dropped, 0)
+})
+
+test('landingFor sends each kind of person to the right place', () => {
+  assert.equal(api.landingFor(undefined), 'studio', 'a box with no accounts is Studio, as always')
+  assert.equal(api.landingFor({ kind: 'box-owner' }), 'studio')
+  assert.equal(api.landingFor({ kind: 'account', name: 'A', email: 'a@x', isAdmin: true, role: 'admin' }), 'studio')
+  assert.equal(api.landingFor({ kind: 'account', name: 'S', email: 's@x', isAdmin: false, role: 'developer' }), 'studio')
+  assert.equal(api.landingFor({ kind: 'account', name: 'D', email: 'd@x', isAdmin: false, role: 'member' }), 'member')
+  assert.equal(api.landingFor({ kind: 'account', name: 'N', email: 'n@x', isAdmin: false, role: null }), 'member')
+})
+
+test('mayManagePeople is true for the box owner and admins on a box with accounts, and nobody else', () => {
+  assert.equal(api.mayManagePeople(undefined), false, 'a box with no accounts has no People screen')
+  assert.equal(api.mayManagePeople({ kind: 'box-owner' }), true)
+  assert.equal(api.mayManagePeople({ kind: 'account', name: 'A', email: 'a@x', isAdmin: true, role: 'admin' }), true)
+  assert.equal(api.mayManagePeople({ kind: 'account', name: 'S', email: 's@x', isAdmin: false, role: 'developer' }), false)
+})
+
+test('accessLabel says what a person can reach, in the words the People screen uses', () => {
+  assert.equal(api.accessLabel({ role: 'admin' }), 'Everything')
+  assert.equal(api.accessLabel({ role: 'developer' }), 'CLI and Studio')
+  assert.equal(api.accessLabel({ role: 'member' }), 'Nothing yet')
+})
+
+// Found by using it: on a box with no hostname configured the daemon builds
+// links on http://127.0.0.1, which is no use to a person on another machine.
+// The admin's own browser is, by definition, on an address that reaches the
+// box, so the page shows the link on that.
+test('linkOnThisOrigin moves a one-time link onto the address the admin is using', () => {
+  assert.equal(
+    api.linkOnThisOrigin('http://127.0.0.1:7432/#/set-password/tok_en-1', 'https://hobby.acme.test'),
+    'https://hobby.acme.test/#/set-password/tok_en-1'
+  )
+  assert.equal(
+    api.linkOnThisOrigin('https://hobby.acme.test/#/set-password/tok', 'https://hobby.acme.test'),
+    'https://hobby.acme.test/#/set-password/tok'
+  )
+})
+
+test('linkOnThisOrigin leaves alone anything that is not a set-password link', () => {
+  assert.equal(api.linkOnThisOrigin('not a url', 'https://hobby.acme.test'), 'not a url')
+  assert.equal(api.linkOnThisOrigin('https://evil.test/#/elsewhere/tok', 'https://hobby.acme.test'), 'https://evil.test/#/elsewhere/tok')
 })

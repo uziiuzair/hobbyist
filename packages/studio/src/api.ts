@@ -65,6 +65,7 @@ const LOGIN_PATHS = new Set([
   "/studio/login",
   "/studio/token",
   "/identity/sign-in/email",
+  "/identity/set-password",
 ]);
 const unauthorizedHandlers = new Set<() => void>();
 
@@ -168,12 +169,48 @@ export function signIn(email: string, password: string): Promise<void> {
 
 // Who is signed in. Present only on a box that has accounts; a box with none
 // says `{ authenticated }` alone, as it always has.
+//
+// `role` is what the person is right now, read by the daemon from its
+// database when this was asked: an admin, a developer (an admin gave them
+// CLI access), a member, or null for an account that is in no Organization.
+// It decides what the page shows. It never decides what the daemon allows:
+// the daemon asks itself again on every request.
+export type Role = "admin" | "developer" | "member";
+
 export type Who =
   | { kind: "box-owner" }
-  | { kind: "account"; name: string; email: string; isAdmin: boolean };
+  | {
+      kind: "account";
+      name: string;
+      email: string;
+      isAdmin: boolean;
+      role: Role | null;
+    };
 
-export function session(): Promise<{ authenticated: boolean; who?: Who }> {
+export interface SessionInfo {
+  authenticated: boolean;
+  who?: Who;
+  // The box's Organization, or null when it has none.
+  org?: { name: string } | null;
+}
+
+export function session(): Promise<SessionInfo> {
   return request("/studio/session");
+}
+
+// Where a signed-in person lands. Studio is the control plane: the box owner,
+// admins and developers. Everyone else gets the page that says they are
+// signed in and there is nothing for them to open yet (apps are not built).
+export function landingFor(who: Who | undefined): "studio" | "member" {
+  if (who === undefined || who.kind === "box-owner") return "studio";
+  return who.role === "admin" || who.role === "developer" ? "studio" : "member";
+}
+
+// Whether to show the People screen. The daemon refuses the routes behind it
+// to anyone else regardless.
+export function mayManagePeople(who: Who | undefined): boolean {
+  if (who === undefined) return false;
+  return who.kind === "box-owner" || who.role === "admin";
 }
 
 // The few words Studio shows for who is signed in, or null when the daemon
@@ -406,4 +443,100 @@ export function runQuery(
     `/v1/resources/${encodeURIComponent(resourceId)}/query`,
     jsonBody({ sql, params }),
   );
+}
+
+// --- People (ADR 0026). Every route here is an admin's. ---
+
+export interface Person {
+  id: string;
+  name: string;
+  email: string;
+  isAdmin: boolean;
+  role: Role;
+  // False for someone who was added and has not used their link yet.
+  hasPassword: boolean;
+}
+
+// The address a person opens, once, to choose a password. No mail is sent:
+// the admin who made it hands it over.
+export interface OneTimeLink {
+  url: string;
+  expiresAt: string;
+}
+
+// The same link, on the address this browser is using.
+//
+// The daemon builds a link on the box's stored address and never on a
+// request's Host header, so a forged header cannot point one somewhere else.
+// On a box with no hostname configured that stored address is loopback,
+// which only works on the box itself. The admin looking at this page is, by
+// definition, on an address that reaches the box, so the page shows the link
+// there. Only the origin changes: the token after the "#" is untouched.
+export function linkOnThisOrigin(url: string, origin: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return url;
+  }
+  if (!parsed.hash.startsWith("#/set-password/")) return url;
+  return `${origin}/${parsed.hash}`;
+}
+
+export function listPeople(): Promise<{ people: Person[] }> {
+  return request("/v1/people");
+}
+
+export function addPerson(
+  name: string,
+  email: string,
+): Promise<{ person: Person; link: OneTimeLink }> {
+  return request("/v1/people", jsonBody({ name, email }));
+}
+
+export function setPersonAdmin(id: string, admin: boolean): Promise<void> {
+  return request(
+    `/v1/people/${encodeURIComponent(id)}/admin`,
+    jsonBody({ admin }),
+  );
+}
+
+export function setPersonCliAccess(
+  id: string,
+  enabled: boolean,
+): Promise<void> {
+  return request(
+    `/v1/people/${encodeURIComponent(id)}/cli-access`,
+    jsonBody({ enabled }),
+  );
+}
+
+export function resetPersonPassword(
+  id: string,
+): Promise<{ link: OneTimeLink }> {
+  return request(
+    `/v1/people/${encodeURIComponent(id)}/reset-password`,
+    jsonBody({}),
+  );
+}
+
+export function removePerson(id: string): Promise<void> {
+  return request(`/v1/people/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+// Uses a one-time link. Open to anyone, because the person using it has no
+// password yet. It does not sign them in.
+export function setPasswordFromLink(
+  token: string,
+  password: string,
+): Promise<void> {
+  return request("/identity/set-password", jsonBody({ token, password }));
+}
+
+// What a person can reach, in the People screen's words. "Nothing yet" is
+// honest: a member's whole purpose is opening apps, and no app is built.
+export function accessLabel(person: { role: Role }): string {
+  if (person.role === "admin") return "Everything";
+  if (person.role === "developer") return "CLI and Studio";
+  return "Nothing yet";
 }
