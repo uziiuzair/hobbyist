@@ -1,11 +1,12 @@
 // Which of the two sign-in forms the login page opens on.
 //
-// The page cannot ask the daemon which kind of box this is: that answer
-// would tell a stranger whether the box has accounts, and the daemon keeps
-// every unauthenticated answer the same on both kinds of box (ADR 0008's
-// rule, carried into ADR 0026). So the page opens on the box password, which
-// is what every existing install expects to see, and remembers per browser
-// when someone last signed in with an account instead.
+// The page opens on the email form, with the box password one link away as
+// the backup (Uzair, 2026-12-02). It cannot ask the daemon which kind of box
+// this is: that answer would tell a stranger whether the box has accounts,
+// and the daemon keeps every unauthenticated answer the same on both kinds
+// of box (ADR 0008's rule, carried into ADR 0026). So a box that has only
+// the box password shows the email form too, and its owner clicks "Use the
+// box password" once. After that this browser remembers.
 //
 // Storage is passed in so this is testable without a browser, and every
 // access is wrapped: private windows and blocked site data make
@@ -22,9 +23,9 @@ export interface ModeStorage {
 
 export function readLoginMode(storage: ModeStorage | undefined): LoginMode {
   try {
-    return storage?.getItem(KEY) === "account" ? "account" : "box";
+    return storage?.getItem(KEY) === "box" ? "box" : "account";
   } catch {
-    return "box";
+    return "account";
   }
 }
 

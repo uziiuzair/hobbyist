@@ -9,23 +9,23 @@ function memory(): ModeStorage & { data: Map<string, string> } {
   return { data, getItem: (key) => data.get(key) ?? null, setItem: (key, value) => void data.set(key, value) }
 }
 
-test('the page opens on the box password by default, as every existing install expects', () => {
-  assert.equal(readLoginMode(memory()), 'box')
-  assert.equal(readLoginMode(undefined), 'box')
+test('the page opens on the email form by default, with the box password as the backup', () => {
+  assert.equal(readLoginMode(memory()), 'account')
+  assert.equal(readLoginMode(undefined), 'account')
 })
 
-test('it remembers that this browser last signed in with an account', () => {
+test('it remembers that this browser last signed in with the box password', () => {
   const storage = memory()
-  rememberLoginMode(storage, 'account')
-  assert.equal(readLoginMode(storage), 'account')
   rememberLoginMode(storage, 'box')
   assert.equal(readLoginMode(storage), 'box')
+  rememberLoginMode(storage, 'account')
+  assert.equal(readLoginMode(storage), 'account')
 })
 
 test('anything unexpected in storage means the default', () => {
   const storage = memory()
   storage.data.set('hobby.studio.loginMode', 'something else')
-  assert.equal(readLoginMode(storage), 'box')
+  assert.equal(readLoginMode(storage), 'account')
 })
 
 test('storage that throws never breaks the page', () => {
@@ -37,6 +37,6 @@ test('storage that throws never breaks the page', () => {
       throw new Error('blocked')
     },
   }
-  assert.equal(readLoginMode(broken), 'box')
-  rememberLoginMode(broken, 'account')
+  assert.equal(readLoginMode(broken), 'account')
+  rememberLoginMode(broken, 'box')
 })

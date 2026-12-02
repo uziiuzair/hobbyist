@@ -19,12 +19,12 @@ function browserStorage(): Storage | undefined {
 
 // Two ways in, one page (ADR 0026).
 //
-// The box password: one credential, no username (issue #123, ADR 0008). This
-// is the form every existing install has always shown, and it is still what
-// the page opens on.
+// An account, first: an email and a password of a person's own, on a box
+// where an admin has been created with `hobby auth admin create`.
 //
-// An account: an email and a password of a person's own, on a box where an
-// admin has been created with `hobby auth admin create`.
+// The box password, as the backup, one link away: one credential, no
+// username (issue #123, ADR 0008). It is what every install had before
+// accounts, and it keeps working.
 //
 // Both forms are always offered, on every box. The page never asks the
 // daemon which kind of box it is, because that answer would tell a stranger
@@ -155,7 +155,7 @@ export function Login({
                 onClick={() => switchTo(mode === "box" ? "account" : "box")}
               >
                 {mode === "box"
-                  ? "Sign in with an email instead"
+                  ? "Sign in with an email"
                   : "Use the box password"}
               </button>
               <Button
