@@ -3,9 +3,10 @@
 // how the box is addressed (a tailnet, a custom domain, or local names). The
 // answers go in $HOBBY_HOME/config.json (packages/core/src/box-config.ts).
 //
-// What this file does NOT do yet, said here once so nobody reads the copy
+// What this file does NOT do, said here once so nobody reads the copy
 // below as a promise. It does not create an Organization: it records that one
-// is wanted. It does not install Tailscale, issue a certificate, or check the
+// is wanted, and `hobby create org` (commands.ts, cmdCreateOrg) creates it,
+// because that needs a running daemon and setup may run before there is one. It does not install Tailscale, issue a certificate, or check the
 // DNS record it prints. It does not run the box checks `hobby init` runs.
 // Those arrive with the phases that build them; the design is
 // docs/superpowers/specs/2026-11-30-orgs-identity-and-cli-phasing-design.md,
@@ -138,7 +139,7 @@ async function askAddressing(io: Io, deps: SetupDeps): Promise<Addressing> {
 }
 
 function describe(config: BoxConfig): string[] {
-  const org = config.org.intent === 'wanted' ? `${config.org.name} (wanted, Organizations are not built yet)` : 'none'
+  const org = config.org.intent === 'wanted' ? `${config.org.name} (noted here. hobby create org makes it)` : 'none'
   let address = 'not set'
   if (config.addressing?.kind === 'tailnet') address = `Tailscale, ${config.addressing.hostname}`
   if (config.addressing?.kind === 'domain') address = `custom domain, ${config.addressing.hostname}`
@@ -211,7 +212,7 @@ async function configFromQuestions(io: Io, deps: SetupDeps): Promise<BoxConfig> 
     return { version: 1, org: { intent: 'declined' }, addressing: null, setupAt }
   }
   const name = await askOrgName(io)
-  io.out(`Organizations are not built yet, so I will remember that you want one called ${name}.`)
+  io.out(`I will remember that you want one called ${name}. Setup only writes it down: hobby create org makes it.`)
   io.out('')
   const addressing = await askAddressing(io, deps)
   return { version: 1, org: { intent: 'wanted', name }, addressing, setupAt }
@@ -278,5 +279,6 @@ export async function cmdSetup(io: Io, paths: Paths, flags: Flags, deps: SetupDe
     return 0
   }
   io.out('All set. I have saved your answers.')
+  io.out(`When the daemon is running, hobby create org will create ${config.org.name}.`)
   return 0
 }

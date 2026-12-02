@@ -91,7 +91,9 @@ test('an account that is not an admin does not reach the control plane', async (
     const internal = await ctx.identity!.auth.$context
     await internal.internalAdapter.updateUser(admin.id, { isAdmin: false })
     const res = await send(baseUrl, 'GET', '/v1/projects', { cookie })
-    assert.equal(res.status, 401)
+    // Signed in, and allowed nothing: 403, not 401. Signing in again would
+    // not help.
+    assert.equal(res.status, 403)
   })
 })
 

@@ -14,15 +14,3 @@ export type Principal =
   | { kind: 'box-owner'; via: 'operator-session' | 'legacy-token' }
   // A person with an account (ADR 0026).
   | { kind: 'account'; account: Account }
-
-// Phase B has no roles: the only accounts are admins made on the box, and an
-// admin is allowed what the box owner is. Anything else that turns up (an
-// account whose admin flag was taken away) is allowed nothing, so there is
-// never a build in which an ordinary account holds the box owner's power.
-// Phase C replaces this with the route table.
-export function mayReachControlPlane(principal: Principal | null): boolean {
-  if (principal === null) {
-    return false
-  }
-  return principal.kind === 'box-owner' || principal.account.isAdmin
-}

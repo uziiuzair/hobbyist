@@ -28,6 +28,7 @@ export type ErrorCode =
   | "conflict"
   | "usage"
   | "unauthorized"
+  | "forbidden"
   | "internal"
   // Studio-side fallback for a response that did not match the documented
   // envelope at all, for example a proxy error page or a network failure.

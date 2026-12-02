@@ -70,8 +70,9 @@ your own projects. `--org <name>` with `--addressing tailnet`, `domain` or
 `local` records an Organization; `--addressing domain` needs `--hostname`.
 With no terminal and no flags it exits `2` rather than wait for input.
 
-**What it does not do yet.** It records that an Organization is wanted and
-does not create one: Organizations are planned, not built. It does not install
+**What it does not do.** It records that an Organization is wanted and does
+not create one: `hobby create org` does, once the daemon is running, and uses
+the name recorded here when given none. It does not install
 Tailscale, check the DNS record it prints, or issue a certificate. It does not
 run the host checks `hobby init` runs.
 
@@ -254,10 +255,31 @@ same exit codes. `project` has to be the first word after `create`.
 
 Accepts `--json`.
 
-### `hobby create org <name>`
+### `hobby create org [name] [--admin-name <name>] [--admin-email <email>] [--password-stdin]`
 
-**Planned, not built.** Will create an organization on this box, with you as
-its first admin. Today it prints that it is not built and exits `7`.
+Gives this box its Organization. A box has one, or none: with none it is a
+box for your own projects, exactly as it always was, and with one it has
+people, each with a role an admin decides.
+
+Run it in a shell on the box itself. It talks to the daemon over the unix
+socket only, and refuses to run while this machine is logged in to another
+box. A second `hobby create org` is refused, exit `4`. There is no command to
+go back to no Organization.
+
+If the box has no admin yet, it creates one first, asking for a name, an
+email and a password the way `hobby auth admin create` does. With no name it
+offers the one `hobby setup` recorded. With no terminal it needs the name,
+and on a box with no admin `--admin-name`, `--admin-email` and
+`--password-stdin`.
+
+Accepts `--json`, which prints `{ org: { id, name, slug }, admin }`, with
+`admin` null when one already existed, and never a password.
+
+What exists after it: people are added, made admins, given or refused CLI
+access, and removed in Studio, by an admin. A person with CLI access can use
+Studio as a developer. A person without it can sign in and reach nothing in
+the control plane. Apps are not built, so there is nothing for them to open
+yet.
 
 ### `hobby pg create --project <p> <name> [--extension <ext>...] [--setting <name=value>...]`
 
@@ -749,6 +771,13 @@ never the password.
 Nothing existing changes. The box password set by `hobby studio passwd` and
 every token from `hobby login` keep working exactly as before.
 
+### `hobby auth admin passwd [--email <email>] [--password-stdin]`
+
+Sets an admin's password, for the admin who has lost theirs. Run it in a
+shell on the box itself: nobody can reset an admin's password over the
+network, not another admin and not the box password. It asks which admin by
+email, then for the new password twice. That admin is signed out everywhere.
+
 ### `hobby remote ls`
 
 Which boxes this machine is logged in to, with the current one marked.
@@ -987,7 +1016,8 @@ Manages a released project again.
 
 ## Organizations
 
-Planned. None of this is built except the listing.
+`hobby create org` (above) and the People screen in Studio are built. Apps
+are not: everything under `hobby add` is planned.
 
 ### `hobby add`
 
@@ -998,7 +1028,9 @@ built. Exits `0`. Accepts `--json`, which prints `{ planned, built }`.
 ### `hobby add <capability>`
 
 **Planned, not built.** For a planned name it prints that it is not built and
-exits `7`. Any other name is a usage error, exit `2`.
+exits `7`. On a box with no Organization it says that first, and points at
+`hobby create org`, still with exit `7`. Any other name is a usage error,
+exit `2`.
 
 ## Exit codes
 
@@ -1010,7 +1042,7 @@ exit code.
 | Code | Means | Daemon error codes that produce it |
 |---|---|---|
 | `0` | Success | |
-| `1` | The daemon tried and the operation did not succeed | `wake_failed`, `wake_timeout`, `not_ready`, `runtime_unavailable`, `unauthorized`, `too_many_attempts`, `disk_full`, `unknown_kind`, `internal` |
+| `1` | The daemon tried and the operation did not succeed | `wake_failed`, `wake_timeout`, `not_ready`, `runtime_unavailable`, `unauthorized`, `forbidden`, `too_many_attempts`, `disk_full`, `unknown_kind`, `internal` |
 | `2` | Usage: something you typed, or wrote in a Dockerfile or wrangler manifest, has to change | `usage`, `invalid_name`, `ambiguous_target`, `build_failed`, plus an unknown flag or a missing argument caught before any request is made |
 | `3` | Not found | `project_not_found`, `resource_not_found`, `not_found` |
 | `4` | Conflict: the name or state is already taken | `name_taken`, `conflict`, and `hobby init` when a port the daemon needs is taken or `proxyHost` cannot be bound |

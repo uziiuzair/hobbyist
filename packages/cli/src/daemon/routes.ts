@@ -9,8 +9,22 @@
 // a wire-shaped error response, so every route gets identical error
 // handling for free and none of them can accidentally diverge from it.
 
-import { matchRoute, type RouteDef, type RouteResult } from './route-table.js'
-import { assertAdminInput, createAdmin } from '@hobby.sh/identity'
+import { callerOf, matchRoute, type RouteDef, type RouteResult } from './route-table.js'
+import {
+  addPerson,
+  assertAdminInput,
+  countAdmins,
+  createAdmin,
+  createOrg,
+  getOrg,
+  listPeople,
+  removePerson,
+  resetPassword,
+  setAdmin,
+  setAdminPassword,
+  setCliAccess,
+  type Identity,
+} from '@hobby.sh/identity'
 import { ensureIdentity } from './identity.js'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { existsSync } from 'node:fs'
@@ -902,6 +916,7 @@ async function createResourceRoute(
 
   if (kind === 'app') {
     const input = readSourceInput(fields)
+    refuseServerPathForDeveloper(req, input !== null)
     const source = input === null ? null : appSourceFrom(input, null)
     const image = typeof fields['image'] === 'string' && fields['image'].length > 0 ? fields['image'] : null
     const rawPort = fields['port']
@@ -935,6 +950,7 @@ async function createResourceRoute(
     // already returns null when no source was given, so there is nothing
     // left to reject here.
     const source = readSourceInput(fields)
+    refuseServerPathForDeveloper(req, source !== null)
     const databaseResourceId =
       typeof fields['databaseResourceId'] === 'string' ? fields['databaseResourceId'] : null
 
@@ -1184,6 +1200,7 @@ async function deployResourceRoute(ctx: DaemonContext, req: IncomingMessage, id:
   const resource = getResourceOrThrow(ctx, id)
   const body = await readJsonBody(req)
   const source = isRecord(body) ? readSourceInput(body) : null
+  refuseServerPathForDeveloper(req, source !== null)
 
   if (resource.kind === 'app') {
     const fields = isRecord(body) ? body : {}
@@ -2948,6 +2965,38 @@ async function setRetentionRoute(ctx: DaemonContext, req: IncomingMessage, id: s
   return { status: 200, body: { resource: await toWireResource(ctx, getResourceOrThrow(ctx, id)) } }
 }
 
+function requireIdentity(ctx: DaemonContext): Identity {
+  if (ctx.identity === undefined) {
+    throw new HobbyError('conflict', 'this box has no accounts yet', 'run `hobby auth admin create` on the box first')
+  }
+  return ctx.identity
+}
+
+// People belong to an org. Without one there is nobody to list or add.
+function requireOrgIdentity(ctx: DaemonContext): Identity {
+  return requireIdentity(ctx)
+}
+
+// A developer may not have the daemon build from a path on this machine
+// (design 17.1). They can deploy code, which is already code execution here,
+// but naming a server path is the easy way to more: build with HOBBY_HOME as
+// the context and every database password is in the image. The box owner
+// and admins may, as before, and so may the unix socket.
+//
+// Uploading code from another machine is not built yet. Until it is, a
+// developer can deploy an app from an image reference and nothing that has
+// to be built here. That is said in the message.
+function refuseServerPathForDeveloper(req: IncomingMessage, hasSource: boolean): void {
+  const caller = callerOf(req)
+  if (hasSource && caller.kind === 'account' && caller.role !== 'admin') {
+    throw new HobbyError(
+      'forbidden',
+      'a deploy from a folder on the server needs an admin',
+      'uploading code from your own machine is not built yet. For now, deploy an app from an image, or ask an admin to run this one'
+    )
+  }
+}
+
 // Every route the control plane serves, in one list (route-table.ts explains
 // why it is a list). The order is the order the old if-chain tried them in,
 // and it does not matter: route-table.test.ts and
@@ -3013,6 +3062,129 @@ export const ROUTES: readonly RouteDef[] = [
       return { status: 201, body: { admin: { id: admin.id, name: admin.name, email: admin.email } } }
     },
   },
+  {
+    // POST /v1/identity/admins/password: set an admin's password, by email.
+    // For the admin who has lost theirs. Socket-only for the same reason
+    // creating one is.
+    method: 'POST',
+    pattern: 'v1/identity/admins/password',
+    class: 'socket-only',
+    handler: async (ctx, req) => {
+      const body = await readJsonBody(req)
+      const email = isRecord(body) ? body['email'] : undefined
+      const password = isRecord(body) ? body['password'] : undefined
+      if (typeof email !== 'string' || typeof password !== 'string') {
+        throw new HobbyError('usage', 'email and password are required')
+      }
+      const admin = await setAdminPassword(requireIdentity(ctx), email, password)
+      return { status: 200, body: { admin: { id: admin.id, name: admin.name, email: admin.email } } }
+    },
+  },
+
+  // --- the org, and its people ------------------------------------------------
+
+  {
+    // Whether this box has an org, and how many admins. The CLI asks this
+    // before `hobby create org`, over the socket.
+    method: 'GET',
+    pattern: 'v1/org',
+    class: 'admin',
+    handler: async (ctx) => {
+      if (ctx.identity === undefined) {
+        return { status: 200, body: { org: null, admins: 0 } }
+      }
+      return { status: 200, body: { org: await getOrg(ctx.identity), admins: await countAdmins(ctx.identity) } }
+    },
+  },
+  {
+    // POST /v1/org: make this box's one Organization (ADR 0025). Socket-only:
+    // it changes what kind of box this is, once, and there is no way back in
+    // this build.
+    method: 'POST',
+    pattern: 'v1/org',
+    class: 'socket-only',
+    handler: async (ctx, req) => {
+      const body = await readJsonBody(req)
+      const name = isRecord(body) ? body['name'] : undefined
+      if (typeof name !== 'string') {
+        throw new HobbyError('usage', 'name is required', 'POST /v1/org expects { "name": string }')
+      }
+      return { status: 201, body: { org: await createOrg(requireIdentity(ctx), { name }) } }
+    },
+  },
+  {
+    method: 'GET',
+    pattern: 'v1/people',
+    class: 'admin',
+    handler: async (ctx) => ({ status: 200, body: { people: await listPeople(requireOrgIdentity(ctx)) } }),
+  },
+  {
+    // Adds a person and answers with the one-time link that lets them set a
+    // password. The link is in this response and nowhere else, ever.
+    method: 'POST',
+    pattern: 'v1/people',
+    class: 'admin',
+    handler: async (ctx, req) => {
+      const body = await readJsonBody(req)
+      const name = isRecord(body) ? body['name'] : undefined
+      const email = isRecord(body) ? body['email'] : undefined
+      if (typeof name !== 'string' || typeof email !== 'string') {
+        throw new HobbyError('usage', 'name and email are required', 'POST /v1/people expects { "name": string, "email": string }')
+      }
+      const { account, link } = await addPerson(requireOrgIdentity(ctx), { name, email })
+      return { status: 201, body: { person: { ...account, role: 'member', hasPassword: false }, link } }
+    },
+  },
+  {
+    method: 'POST',
+    pattern: 'v1/people/:id/admin',
+    class: 'admin',
+    handler: async (ctx, req, { id }) => {
+      const body = await readJsonBody(req)
+      const admin = isRecord(body) ? body['admin'] : undefined
+      if (typeof admin !== 'boolean') {
+        throw new HobbyError('usage', 'admin is required', 'expects { "admin": true } or { "admin": false }')
+      }
+      await setAdmin(requireOrgIdentity(ctx), id as string, admin)
+      return { status: 200, body: { ok: true } }
+    },
+  },
+  {
+    // CLI access: whether this person may use the CLI and Studio. That is
+    // code execution on this machine, and the screen that calls this says so.
+    method: 'POST',
+    pattern: 'v1/people/:id/cli-access',
+    class: 'admin',
+    handler: async (ctx, req, { id }) => {
+      const body = await readJsonBody(req)
+      const enabled = isRecord(body) ? body['enabled'] : undefined
+      if (typeof enabled !== 'boolean') {
+        throw new HobbyError('usage', 'enabled is required', 'expects { "enabled": true } or { "enabled": false }')
+      }
+      await setCliAccess(requireOrgIdentity(ctx), id as string, enabled)
+      return { status: 200, body: { ok: true } }
+    },
+  },
+  {
+    method: 'POST',
+    pattern: 'v1/people/:id/reset-password',
+    class: 'admin',
+    handler: async (ctx, req, { id }) => {
+      const caller = callerOf(req)
+      const link = await resetPassword(requireOrgIdentity(ctx), caller.kind === 'account' ? caller.account : null, id as string)
+      return { status: 200, body: { link } }
+    },
+  },
+  {
+    method: 'DELETE',
+    pattern: 'v1/people/:id',
+    class: 'admin',
+    handler: async (ctx, _req, { id }) => {
+      await removePerson(requireOrgIdentity(ctx), id as string)
+      return { status: 200, body: { deleted: true } }
+    },
+  },
+
   {
     // POST /v1/import: copy an existing Postgres into a hobby resource
     // (import.ts). The body carries the source connection string, which is a

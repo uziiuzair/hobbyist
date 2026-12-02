@@ -85,10 +85,10 @@ export async function setAdmin(identity: Identity, accountId: string, isAdmin: b
 // Not for admins. An admin's password is reset on the box, by someone with a
 // shell there, so that one admin's stolen session cannot be turned into every
 // admin's account.
-export async function resetPassword(identity: Identity, actor: Account, accountId: string): Promise<OneTimeLink> {
+export async function resetPassword(identity: Identity, actor: Account | null, accountId: string): Promise<OneTimeLink> {
   const row = await findUser(identity, accountId)
   if (Boolean(row.isAdmin)) {
-    const whose = row.id === actor.id ? 'your own password' : `${row.name}'s password, because they are an admin`
+    const whose = row.id === actor?.id ? 'your own password' : `${row.name}'s password, because they are an admin`
     throw new HobbyError('conflict', `I cannot reset ${whose} from here`, 'an admin\'s password is reset on the box itself')
   }
   const ctx = await identity.auth.$context

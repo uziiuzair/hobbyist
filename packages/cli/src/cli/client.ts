@@ -756,3 +756,24 @@ export function createAdminOverSocket(
 ): Promise<AdminResponse> {
   return call(createClient(socketPath), 'POST', '/v1/identity/admins', input)
 }
+
+export interface OrgStateResponse {
+  org: { id: string; name: string; slug: string } | null
+  admins: number
+}
+
+// The three below are socket-only for the reason createAdminOverSocket is:
+// GET /v1/org is asked over the socket because the commands that ask it are
+// local, and the other two are routes the daemon does not serve over the
+// network to anyone.
+export function orgStateOverSocket(socketPath: string): Promise<OrgStateResponse> {
+  return call(createClient(socketPath), 'GET', '/v1/org')
+}
+
+export function createOrgOverSocket(socketPath: string, name: string): Promise<{ org: { id: string; name: string; slug: string } }> {
+  return call(createClient(socketPath), 'POST', '/v1/org', { name })
+}
+
+export function setAdminPasswordOverSocket(socketPath: string, input: { email: string; password: string }): Promise<AdminResponse> {
+  return call(createClient(socketPath), 'POST', '/v1/identity/admins/password', input)
+}

@@ -5,6 +5,7 @@
 // not a public interface. That is why the library version is pinned exactly,
 // and why every use of it is in this file and nowhere else.
 
+import { randomUUID } from 'node:crypto'
 import { HobbyError } from '@hobby.sh/core'
 import type { Identity } from './identity.js'
 import { ACCOUNT_SESSION_COOKIE } from './identity.js'
@@ -84,6 +85,17 @@ export async function createAdmin(
     accountId: user.id,
     password: hash,
   })
+  // On a box that already has its org, a new admin is in it from the start.
+  // (Before the org exists there is nothing to join; createOrg in org.ts
+  // puts every account that exists then into it.)
+  const org = await ctx.adapter.findMany<{ id: string }>({ model: 'organization', limit: 1 })
+  if (org[0] !== undefined) {
+    await ctx.adapter.create({
+      model: 'member',
+      data: { id: randomUUID(), organizationId: org[0].id, userId: user.id, role: 'member', createdAt: new Date() },
+      forceAllowId: true,
+    })
+  }
   return toAccount(user as UserRow)
 }
 
@@ -235,4 +247,19 @@ export async function signOut(identity: Identity, cookieHeader: string): Promise
   } catch {
     // Nothing to end.
   }
+}
+
+// Sets an admin's password, by email. For the admin who has lost theirs: the
+// only way back in is a shell on the box, which is the root of trust. The
+// caller is a socket-only route. Ends that admin's sessions.
+export async function setAdminPassword(identity: Identity, email: string, password: string): Promise<Account> {
+  checkPassword(password)
+  const ctx = await identity.auth.$context
+  const found = await ctx.internalAdapter.findUserByEmail(email.trim().toLowerCase())
+  const row = found === null ? null : (found.user as UserRow)
+  if (row === null || !Boolean(row.isAdmin)) {
+    throw new HobbyError('usage', `there is no admin with the email ${email.trim().toLowerCase()}`)
+  }
+  await setPassword(identity, row.id, password)
+  return toAccount(row)
 }

@@ -10,9 +10,12 @@ asks for, confirmed route by route against the code. The source of truth is
 reading, and `packages/cli/test/route-classification.test.ts` fails when the
 two disagree.
 
-**Not enforced yet.** Until the gate of Phase C lands, every signed-in caller
-on the network listener is allowed every route below except the socket-only
-one, exactly as before. This page says what the gate will enforce.
+**Enforced.** The gate on the network listener
+(`packages/cli/src/daemon/studio/routes.ts`, `handle`) looks each request up
+in this table and asks `decide` in `studio/authorize.ts`. On a box with no
+accounts the only callers there are (the box password, and tokens made with
+it) are the box owner, who is allowed every route that is not socket-only,
+as before.
 
 ## The classes
 
@@ -39,6 +42,15 @@ runs what the caller sent. Nothing reads it yet.
 | `GET /v1/health` | open |  |
 | `GET /v1/version` | admin |  |
 | `POST /v1/identity/admins` | socket-only |  |
+| `POST /v1/identity/admins/password` | socket-only |  |
+| `GET /v1/org` | admin |  |
+| `POST /v1/org` | socket-only |  |
+| `GET /v1/people` | admin |  |
+| `POST /v1/people` | admin |  |
+| `POST /v1/people/:id/admin` | admin |  |
+| `POST /v1/people/:id/cli-access` | admin |  |
+| `POST /v1/people/:id/reset-password` | admin |  |
+| `DELETE /v1/people/:id` | admin |  |
 | `POST /v1/import` | admin |  |
 | `GET /v1/preflight` | admin |  |
 | `GET /v1/projects` | developer |  |
@@ -92,11 +104,16 @@ out of confirming it:
   developer's, as the design listed, including a restore in place.
 - `GET /v1/projects/:name/allowlist` is an admin's along with the two routes
   that change it, so one screen is not half visible.
+- A deploy that names a folder on the server is refused to a developer inside
+  the handler, not by class (`refuseServerPathForDeveloper` in `routes.ts`):
+  creating or redeploying an app from an image is still a developer's.
+  Uploading code from another machine is not built, so until it is a
+  developer cannot deploy anything that has to be built on the box.
 
 ## What is outside this table
 
 Not control-plane routes, and not classified here: the Studio routes
 (`/studio/login`, `/studio/logout`, `/studio/session`, `/studio/token`),
-`/identity/sign-in/email`, the Studio bundle, and everything that is not on
+`/identity/sign-in/email`, `/identity/set-password`, the Studio bundle, and everything that is not on
 this listener at all: the Postgres proxy, the HTTP wake router, the queue
 endpoint, the TLS ask path and MCP.

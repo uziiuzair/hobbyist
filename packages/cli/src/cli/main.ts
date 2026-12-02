@@ -18,6 +18,8 @@ import {
   cmdAdd,
   cmdAdopt,
   cmdAuthAdminCreate,
+  cmdAuthAdminPasswd,
+  cmdCreateOrg,
   cmdAuthWhoami,
   cmdBranch,
   cmdCreate,
@@ -229,7 +231,7 @@ const USAGE: ReadonlyArray<readonly [verb: string, usage: string, what: string]>
   ['deploy', 'hobby deploy [path] --verbose', 'the same, printing the build output when it succeeds too'],
   ['create', 'hobby create <kind> <name> --project <p>', 'a resource with no code yet'],
   ['create', 'hobby create project <name>', 'the same as hobby new <name>, flags included'],
-  ['create', 'hobby create org <name>', 'an organization, with you as its first admin (planned, not built)'],
+  ['create', 'hobby create org [name]', 'an organization for this box, with you as its first admin'],
   ['env', 'hobby env set <target> K=V...', 'set variables on an app or worker, applied on its next wake'],
   ['env', 'hobby env set <target> --env-file <f>', 'the same, from a dotenv file'],
   ['env', 'hobby env ls <target>', 'its variable names (never the values)'],
@@ -281,6 +283,7 @@ const USAGE: ReadonlyArray<readonly [verb: string, usage: string, what: string]>
   ['auth', 'hobby auth signout [url]', 'the same as hobby logout [url]'],
   ['auth', 'hobby auth whoami', 'who this machine is acting as, and on which box'],
   ['auth', 'hobby auth admin create', 'an admin account for this box, made on the box itself'],
+  ['auth', 'hobby auth admin passwd', 'set a lost admin password, on the box itself'],
   ['add', 'hobby add', 'what can be added to an organization'],
   ['add', 'hobby add <capability>', 'mail, drive, chat or meet (planned, not built)'],
   ['remote', 'hobby remote ls', 'which boxes this machine knows'],
@@ -533,21 +536,21 @@ export async function run(argv: string[], io: Io, deps: Partial<RunDeps> = {}): 
       const { positionals, flags } = parseArgs(rest, { bool: ['json', 'password-stdin'], value: ['name', 'email'] })
       const [sub, ...args] = positionals
       if (sub === 'admin') {
-        if (args.length !== 1 || args[0] !== 'create') {
-          throw new UsageError('usage: hobby auth admin create [--name <name>] [--email <email>] [--password-stdin]')
+        if (args.length !== 1 || (args[0] !== 'create' && args[0] !== 'passwd')) {
+          throw new UsageError('usage: hobby auth admin <create|passwd> [--name <name>] [--email <email>] [--password-stdin]')
         }
-        // Local by definition, like `hobby token`: an admin is made with a
-        // shell on the box, never with a token from another machine, and the
-        // daemon refuses the route over the network regardless.
+        // Local by definition, like `hobby token`: an admin is made, or let
+        // back in, with a shell on the box, never with a token from another
+        // machine, and the daemon refuses both routes over the network.
         const elsewhere = activeRemote(paths, io.env)
         if (elsewhere !== null) {
           throw new HobbyError(
             'usage',
-            `an admin is created on the box itself, and this machine is logged in to ${elsewhere.url}`,
-            'run `hobby auth admin create` in a shell on that box'
+            `an admin is managed on the box itself, and this machine is logged in to ${elsewhere.url}`,
+            `run \`hobby auth admin ${args[0]}\` in a shell on that box`
           )
         }
-        return await cmdAuthAdminCreate(io, paths, flags)
+        return args[0] === 'create' ? await cmdAuthAdminCreate(io, paths, flags) : await cmdAuthAdminPasswd(io, paths, flags)
       }
       if (sub === 'signin') {
         return await cmdLogin(io, paths, args, flags)
@@ -558,13 +561,32 @@ export async function run(argv: string[], io: Io, deps: Partial<RunDeps> = {}): 
       if (sub === 'whoami') {
         return cmdAuthWhoami(io, paths, flags)
       }
-      throw new UsageError('usage: hobby auth <signin|signout|whoami|admin create>')
+      throw new UsageError('usage: hobby auth <signin|signout|whoami|admin create|admin passwd>')
     }
     // Lists the planned catalogue, or says a capability is not built. Never
     // reaches a daemon: there is nothing on the other side to ask yet.
     if (cmd === 'add') {
       const { positionals, flags } = parseArgs(rest, { bool: ['json'] })
-      return cmdAdd(io, positionals, flags)
+      return await cmdAdd(io, paths, positionals, flags)
+    }
+    // `hobby create org`, before the Api is built: it is local, like
+    // `hobby auth admin`, and goes to the unix socket whatever else is
+    // configured. Decided on the first word after `create` and nothing else
+    // (see `case 'create'` below for why not "the first positional").
+    if (cmd === 'create' && rest[0] === 'org') {
+      const { positionals, flags } = parseArgs(rest.slice(1), {
+        bool: ['json', 'password-stdin'],
+        value: ['admin-name', 'admin-email'],
+      })
+      const elsewhere = activeRemote(paths, io.env)
+      if (elsewhere !== null) {
+        throw new HobbyError(
+          'usage',
+          `an Organization is created on the box itself, and this machine is logged in to ${elsewhere.url}`,
+          'run `hobby create org` in a shell on that box'
+        )
+      }
+      return await cmdCreateOrg(io, paths, positionals, flags)
     }
     if (cmd === 'login') {
       const { positionals, flags } = parseArgs(rest, { bool: ['json'], value: ['name'] })
@@ -672,15 +694,13 @@ export async function run(argv: string[], io: Io, deps: Partial<RunDeps> = {}): 
         return await cmdLs(ctx, flags)
       }
       case 'create': {
-        // `create org` and `create project` are decided on the first word
-        // after `create` and nothing else, before cmdCreate sees anything.
+        // `create project` (and `create org`, handled above) is decided on
+        // the first word after `create` and nothing else, before cmdCreate
+        // sees anything.
         // Not "the first positional": in `hobby create --project org postgres
         // db` the word org is a project's name, and that command has to keep
         // meaning what it means today. No resource kind may ever be named org
         // or project (new-grammar.test.ts pins that).
-        if (rest[0] === 'org') {
-          throw new NotBuiltError('create org', 'create your organization, with you as its first admin')
-        }
         if (rest[0] === 'project') {
           // hobby new, spelled the new way: same parser spec, same function.
           const { positionals, flags } = parseArgs(rest.slice(1), {

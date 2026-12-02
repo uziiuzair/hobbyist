@@ -163,3 +163,46 @@ export function cookieFrom(res: JsonResponse): string {
   assert.ok(res.setCookies.length > 0, 'expected a Set-Cookie header')
   return res.setCookies.map((value) => value.split(';')[0] ?? '').join('; ')
 }
+
+// --- an org box (Phase C) ----------------------------------------------------
+
+import { addPerson, createOrg, redeemLink, setCliAccess } from '@hobby.sh/identity'
+
+export const SAM = { name: 'Sam Okoro', email: 'sam@acme.test', password: 'sams long password' }
+export const DANA = { name: 'Dana Reyes', email: 'dana@acme.test', password: 'danas long password' }
+
+export interface OrgBox {
+  ctx: DaemonContext
+  admin: Account
+  // CLI access on.
+  developer: Account
+  // No CLI access.
+  member: Account
+}
+
+// A box with an org called Acme and one person of each kind, each with a
+// password set.
+export async function buildOrgBox(): Promise<OrgBox> {
+  const { ctx, admin } = await buildContextWithAdmin()
+  const identity = ctx.identity!
+  await createOrg(identity, { name: 'Acme' })
+  const make = async (who: { name: string; email: string; password: string }): Promise<Account> => {
+    const { account, link } = await addPerson(identity, { name: who.name, email: who.email })
+    await redeemLink(identity, new URL(link.url).hash.slice('#/set-password/'.length), who.password)
+    return account
+  }
+  const developer = await make(SAM)
+  await setCliAccess(identity, developer.id, true)
+  const member = await make(DANA)
+  return { ctx, admin, developer, member }
+}
+
+// Signs in and returns the Cookie header a browser would then send.
+export async function signInAs(baseUrl: string, who: { email: string; password: string }): Promise<string> {
+  const res = await send(baseUrl, 'POST', '/identity/sign-in/email', { body: { email: who.email, password: who.password } })
+  assert.equal(res.status, 200, `sign-in as ${who.email}`)
+  return cookieFrom(res)
+    .split('; ')
+    .filter((pair) => !pair.endsWith('='))
+    .join('; ')
+}

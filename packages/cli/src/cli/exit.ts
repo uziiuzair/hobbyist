@@ -74,6 +74,9 @@ const EXIT_CODE_BY_ERROR: Record<ErrorCode, number> = {
   // "operation failed" is the closest honest bucket until Studio's operator
   // credential (M4) gives this code a real meaning worth a code of its own.
   unauthorized: EXIT_OPERATION_FAILED,
+  // Signed in and not allowed (ADR 0026). The same bucket as `unauthorized`:
+  // the operation did not happen, and nothing typed was wrong.
+  forbidden: EXIT_OPERATION_FAILED,
   // Inside a login backoff window (issue #117). Nothing the user typed is
   // wrong and nothing is missing; the operation did not happen and will
   // once the window passes, so this is exit 1 rather than a seventh code

@@ -49,7 +49,7 @@ test('whatever makes an owner of the box is socket-only', () => {
     ROUTES.filter((r) => r.class === 'socket-only')
       .map((r) => `${r.method} ${r.pattern}`)
       .sort(),
-    ['POST v1/identity/admins']
+    ['POST v1/identity/admins', 'POST v1/identity/admins/password', 'POST v1/org']
   )
 })
 
@@ -63,6 +63,13 @@ test('the routes that belong to an admin and not to a developer', () => {
     ['POST', 'v1/projects/:name/allowlist'],
     ['DELETE', 'v1/projects/:name/allowlist'],
     ['POST', 'v1/projects/:name/sleep-policy'],
+    ['GET', 'v1/org'],
+    ['GET', 'v1/people'],
+    ['POST', 'v1/people'],
+    ['POST', 'v1/people/:id/admin'],
+    ['POST', 'v1/people/:id/cli-access'],
+    ['POST', 'v1/people/:id/reset-password'],
+    ['DELETE', 'v1/people/:id'],
   ] as const) {
     assert.equal(find(method, pattern).class, 'admin', `${method} ${pattern}`)
   }

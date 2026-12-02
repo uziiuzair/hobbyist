@@ -74,13 +74,9 @@ async function withRecordingDaemon<T>(fn: (env: NodeJS.ProcessEnv, seen: Seen[])
 
 // ---- planned commands say so and fail --------------------------------------
 
-test('hobby create org is planned: exit 7, and it says what it will do', async () => {
+test('hobby create org is real now: with no daemon to ask, it says so and creates nothing', async () => {
   const result = await hobby(['create', 'org', 'Acme'], { HOBBY_HOME: tempHome() })
-  assert.equal(result.code, 7)
-  assert.deepEqual(result.err, [
-    'hobby create org is not built yet. It is on the way.',
-    'When it is ready, it will create your organization, with you as its first admin.',
-  ])
+  assert.equal(result.code, 5)
   assert.deepEqual(result.out, [])
 })
 
@@ -259,7 +255,7 @@ test('hobby auth alone, or with an unknown word, is a usage error listing what t
   for (const argv of [['auth'], ['auth', 'bogus']]) {
     const result = await hobby(argv, { HOBBY_HOME: tempHome() })
     assert.equal(result.code, 2)
-    assert.deepEqual(result.err, ['usage: hobby auth <signin|signout|whoami|admin create>'])
+    assert.deepEqual(result.err, ['usage: hobby auth <signin|signout|whoami|admin create|admin passwd>'])
   }
 })
 
@@ -273,7 +269,7 @@ test('hobby --help lists planned commands once, last, under their own heading', 
   assert.equal(result.out.lastIndexOf('planned, not built:'), heading)
   const usageLines = result.out.filter((line) => line.startsWith('  hobby '))
   const planned = usageLines.filter((line) => line.endsWith('(planned, not built)'))
-  assert.ok(planned.length >= 3, 'create org, init project and add <capability> are marked planned')
+  assert.ok(planned.length >= 2, 'init project and add <capability> are marked planned')
   for (const line of usageLines) {
     const isPlanned = line.endsWith('(planned, not built)')
     const afterHeading = result.out.indexOf(line) > heading

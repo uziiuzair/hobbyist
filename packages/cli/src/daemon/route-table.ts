@@ -18,6 +18,7 @@
 
 import type { IncomingMessage } from 'node:http'
 import type { DaemonContext } from './context.js'
+import type { Account, Role } from '@hobby.sh/identity'
 
 // Who may call a route over the network. The unix socket is never asked: it
 // is the box owner, and may call everything.
@@ -137,4 +138,32 @@ export function findOverlaps(routes: readonly RouteDef[]): string[] {
     }
   }
   return overlaps
+}
+
+// --- who is calling ---------------------------------------------------------
+
+// Who a request is, as a route handler may need to know it. The gate on the
+// network listener works this out and attaches it to the request before the
+// control plane sees it. A request with nothing attached came in on the unix
+// socket, which has no gate: reaching it means having a shell on the box.
+//
+//   socket     the unix socket. The box owner, on the box.
+//   anonymous  the network, not signed in. Only an open route gets this far.
+//   box-owner  the network, with the box password or a token made with it.
+//   account    the network, a person. `role` is null for an account that is
+//              in no org and is not an admin, which is allowed nothing.
+export type Caller =
+  | { kind: 'socket' }
+  | { kind: 'anonymous' }
+  | { kind: 'box-owner' }
+  | { kind: 'account'; account: Account; role: Role | null }
+
+const callers = new WeakMap<IncomingMessage, Caller>()
+
+export function setCaller(req: IncomingMessage, caller: Caller): void {
+  callers.set(req, caller)
+}
+
+export function callerOf(req: IncomingMessage): Caller {
+  return callers.get(req) ?? { kind: 'socket' }
 }

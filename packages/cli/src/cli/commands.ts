@@ -23,6 +23,7 @@ import {
   type HobbyConfig,
   type Paths,
   type Project,
+  readBoxConfig,
 } from '@hobby.sh/core'
 import { findWranglerManifest } from '@hobby.sh/worker'
 import { createDaemonContext } from '../daemon/context.js'
@@ -47,10 +48,13 @@ import {
   type ProjectResponse,
   type RawResponse,
   createAdminOverSocket,
+  createOrgOverSocket,
+  orgStateOverSocket,
+  setAdminPasswordOverSocket,
 } from './client.js'
 import { CLI_VERSION } from '../version.js'
 import { activeRemote, forgetRemote, listRemotes, saveRemote } from './remote.js'
-import { EXIT_UPDATE_AVAILABLE, exitCodeForError } from './exit.js'
+import { EXIT_NOT_BUILT, EXIT_UPDATE_AVAILABLE, exitCodeForError } from './exit.js'
 import {
   allowlistTrailer,
   branchCopyNote,
@@ -3125,29 +3129,49 @@ export function cmdAuthWhoami(io: Io, paths: Paths, flags: Flags): number {
   return 0
 }
 
-// `hobby auth admin create`: make an admin account on this box (ADR 0026).
-// The first one is what turns a box with only a box password into a box with
-// accounts. Run on the box itself and nowhere else: main.ts refuses it when a
-// remote is active, and the daemon refuses the route on its network listener.
-//
-// At a terminal it asks for what the flags did not say, and reads the
-// password without showing it, twice. With no terminal it needs --name,
-// --email and --password-stdin, and reads the password as one line.
-export async function cmdAuthAdminCreate(io: Io, paths: Paths, flags: Flags): Promise<number> {
-  const json = flags.json === true
+// Reads a new password at a terminal: once without showing it, refused
+// before the second prompt when it is too short, then once more to be sure.
+async function askNewPassword(io: Io): Promise<string> {
+  io.out(`Password (${MIN_PASSWORD_LENGTH} characters or more, I will not show it):`)
+  const password = await io.readLine({ silent: true })
+  if (password.length < MIN_PASSWORD_LENGTH) {
+    throw new UsageError(`a password needs at least ${MIN_PASSWORD_LENGTH} characters. Nothing was changed`)
+  }
+  io.out('Once more, to be sure:')
+  if ((await io.readLine({ silent: true })) !== password) {
+    throw new UsageError('those two passwords did not match. Nothing was changed')
+  }
+  return password
+}
+
+// The password as one line from stdin, for a script.
+async function readPasswordFromStdin(io: Io): Promise<string> {
+  const password = await io.readLine({ silent: true })
+  if (password.length < MIN_PASSWORD_LENGTH) {
+    throw new UsageError(`a password needs at least ${MIN_PASSWORD_LENGTH} characters. Nothing was changed`)
+  }
+  return password
+}
+
+// A new admin's name, email and password: from the flags given, and at a
+// terminal by asking for the rest. With no terminal every one of them has
+// to be a flag, and `flagNames` says how they are spelled for this command.
+async function gatherAdminDetails(
+  io: Io,
+  flags: Flags,
+  flagNames: { name: string; email: string }
+): Promise<{ name: string; email: string; password: string }> {
   const interactive = io.isTTY === true
-  let name = typeof flags.name === 'string' ? flags.name : undefined
-  let email = typeof flags.email === 'string' ? flags.email : undefined
+  const nameFlag = flags[flagNames.name]
+  const emailFlag = flags[flagNames.email]
+  let name = typeof nameFlag === 'string' ? nameFlag : undefined
+  let email = typeof emailFlag === 'string' ? emailFlag : undefined
   const passwordFromStdin = flags['password-stdin'] === true
 
   if (!interactive && (name === undefined || email === undefined || !passwordFromStdin)) {
     throw new UsageError(
-      'with no terminal to ask at, pass --name, --email and --password-stdin (the password is read as one line from stdin)'
+      `with no terminal to ask at, pass --${flagNames.name}, --${flagNames.email} and --password-stdin (the password is read as one line from stdin)`
     )
-  }
-
-  if (interactive && !json) {
-    io.out("Let's create an admin for this box.")
   }
   if (name === undefined) {
     io.out('Name:')
@@ -3160,27 +3184,21 @@ export async function cmdAuthAdminCreate(io: Io, paths: Paths, flags: Flags): Pr
   if (name === '' || email === '') {
     throw new UsageError('I need both a name and an email to create an admin')
   }
+  const password = passwordFromStdin ? await readPasswordFromStdin(io) : await askNewPassword(io)
+  return { name, email, password }
+}
 
-  let password: string
-  if (passwordFromStdin) {
-    password = await io.readLine({ silent: true })
-  } else {
-    io.out(`Password (${MIN_PASSWORD_LENGTH} characters or more, I will not show it):`)
-    password = await io.readLine({ silent: true })
-    // Before the second prompt, so nobody types a short password twice.
-    if (password.length < MIN_PASSWORD_LENGTH) {
-      throw new UsageError(`a password needs at least ${MIN_PASSWORD_LENGTH} characters. Nothing was created`)
-    }
-    io.out('Once more, to be sure:')
-    if ((await io.readLine({ silent: true })) !== password) {
-      throw new UsageError('those two passwords did not match. Nothing was created')
-    }
+// `hobby auth admin create`: make an admin account on this box (ADR 0026).
+// The first one is what turns a box with only a box password into a box with
+// accounts. Run on the box itself and nowhere else: main.ts refuses it when a
+// remote is active, and the daemon refuses the route on its network listener.
+export async function cmdAuthAdminCreate(io: Io, paths: Paths, flags: Flags): Promise<number> {
+  const json = flags.json === true
+  if (io.isTTY === true && !json) {
+    io.out("Let's create an admin for this box.")
   }
-  if (password.length < MIN_PASSWORD_LENGTH) {
-    throw new UsageError(`a password needs at least ${MIN_PASSWORD_LENGTH} characters. Nothing was created`)
-  }
-
-  const { admin } = await createAdminOverSocket(paths.socketPath, { name, email, password })
+  const details = await gatherAdminDetails(io, flags, { name: 'name', email: 'email' })
+  const { admin } = await createAdminOverSocket(paths.socketPath, details)
   if (json) {
     io.out(JSON.stringify({ admin }))
     return 0
@@ -3188,6 +3206,99 @@ export async function cmdAuthAdminCreate(io: Io, paths: Paths, flags: Flags): Pr
   io.out('')
   io.out(`Done. ${admin.name} can now sign in to Studio with that email and password.`)
   io.out('The box password and your existing tokens still work, as before.')
+  return 0
+}
+
+// `hobby auth admin passwd`: set an admin's password, for the admin who has
+// lost theirs. On the box only: a shell here is the one way back in, because
+// nobody over the network may reset an admin, not even another admin.
+export async function cmdAuthAdminPasswd(io: Io, paths: Paths, flags: Flags): Promise<number> {
+  const json = flags.json === true
+  const interactive = io.isTTY === true
+  let email = typeof flags.email === 'string' ? flags.email : undefined
+  const passwordFromStdin = flags['password-stdin'] === true
+  if (!interactive && (email === undefined || !passwordFromStdin)) {
+    throw new UsageError('with no terminal to ask at, pass --email and --password-stdin')
+  }
+  if (email === undefined) {
+    io.out("Which admin? Their email:")
+    email = (await io.readLine()).trim()
+  }
+  if (email === '') {
+    throw new UsageError('I need the admin\'s email')
+  }
+  const password = passwordFromStdin ? await readPasswordFromStdin(io) : await askNewPassword(io)
+  const { admin } = await setAdminPasswordOverSocket(paths.socketPath, { email, password })
+  if (json) {
+    io.out(JSON.stringify({ admin }))
+    return 0
+  }
+  io.out('')
+  io.out(`Done. ${admin.name} has a new password, and is signed out everywhere.`)
+  return 0
+}
+
+// `hobby create org [name]`: give this box its one Organization (ADR 0025).
+// On a box with no admin yet it makes one first, so the day-one flow is a
+// single command. Run on the box itself, over the unix socket.
+export async function cmdCreateOrg(io: Io, paths: Paths, positionals: string[], flags: Flags): Promise<number> {
+  const json = flags.json === true
+  const interactive = io.isTTY === true
+
+  const state = await orgStateOverSocket(paths.socketPath)
+  if (state.org !== null) {
+    throw new HobbyError('conflict', `this box already has an Organization, ${state.org.name}`, 'a box has one Organization, or none')
+  }
+
+  let name = positionals.join(' ').trim()
+  if (name === '') {
+    const noted = readBoxConfig(paths)
+    const notedName = noted !== null && noted.org.intent === 'wanted' ? noted.org.name : null
+    if (!interactive) {
+      if (notedName === null) {
+        throw new UsageError('usage: hobby create org <name>')
+      }
+      name = notedName
+    } else if (notedName !== null) {
+      io.out(`From setup, I have ${notedName} noted as the name. Press enter to use it, or type another:`)
+      const typed = (await io.readLine()).trim()
+      name = typed === '' ? notedName : typed
+    } else {
+      for (let attempt = 0; attempt < 3 && name === ''; attempt++) {
+        io.out('What would you like to call your Organization?')
+        name = (await io.readLine()).trim()
+      }
+      if (name === '') {
+        throw new UsageError('I need a name to create an Organization. Nothing was created')
+      }
+    }
+  }
+  // The same rule the daemon applies, asked here first so a name that will
+  // be refused does not cost an admin being created for nothing.
+  if (!/[a-z0-9]/i.test(name.normalize('NFKD')) || name.length > 80) {
+    throw new UsageError('an Organization needs a name with at least one letter or digit in it, no longer than 80 characters')
+  }
+
+  let admin: { id: string; name: string; email: string } | null = null
+  if (state.admins === 0) {
+    if (interactive && !json) {
+      io.out("An Organization needs an admin, so let's make you one first.")
+    }
+    const details = await gatherAdminDetails(io, flags, { name: 'admin-name', email: 'admin-email' })
+    admin = (await createAdminOverSocket(paths.socketPath, details)).admin
+  }
+
+  const { org } = await createOrgOverSocket(paths.socketPath, name)
+  if (json) {
+    io.out(JSON.stringify({ org, admin }))
+    return 0
+  }
+  io.out('')
+  io.out(`Done. This box now has an Organization called ${org.name}.`)
+  if (admin !== null) {
+    io.out(`${admin.name} is its first admin, and can sign in to Studio with that email and password.`)
+  }
+  io.out('Sign in to Studio as an admin to add people.')
   return 0
 }
 
@@ -3199,7 +3310,22 @@ export const PLANNED_CAPABILITIES = ['mail', 'drive', 'chat', 'meet'] as const
 // `hobby add` lists the catalogue; `hobby add <capability>` is a planned
 // command for each name in it and a usage error for anything else, so a typo
 // reads as a typo and not as "coming soon".
-export function cmdAdd(io: Io, positionals: string[], flags: Flags): number {
+// Whether this box has no Organization, as far as a quick local look can
+// tell. `hobby add` only uses it to choose between two "not yet" messages,
+// so anything short of a clear answer (no daemon, an old daemon, a remote
+// box) is "cannot tell", and the caller says what it always said.
+async function boxHasNoOrg(paths: Paths, env: NodeJS.ProcessEnv): Promise<boolean> {
+  try {
+    if (activeRemote(paths, env) !== null) {
+      return false
+    }
+    return (await orgStateOverSocket(paths.socketPath)).org === null
+  } catch {
+    return false
+  }
+}
+
+export async function cmdAdd(io: Io, paths: Paths, positionals: string[], flags: Flags): Promise<number> {
   const capability = positionals[0]
   if (capability === undefined) {
     if (flags.json === true) {
@@ -3217,6 +3343,26 @@ export function cmdAdd(io: Io, positionals: string[], flags: Flags): number {
   }
   if (!(PLANNED_CAPABILITIES as readonly string[]).includes(capability)) {
     throw new UsageError(`I do not know "${capability}". What I am planning to offer is mail, drive, chat and meet.`)
+  }
+  // Apps belong to an Organization (ADR 0025: a solo box has none). Say
+  // that first when it is the nearer obstacle. Still exit 7: nothing was
+  // added, and making the Organization would not make this capability exist.
+  if (await boxHasNoOrg(paths, io.env)) {
+    if (flags.json === true) {
+      io.err(
+        JSON.stringify({
+          error: {
+            code: 'not_built',
+            message: 'this box has no Organization yet, and apps need one',
+            hint: 'run hobby create org to make one',
+          },
+        })
+      )
+    } else {
+      io.err('This box has no Organization yet, and apps need one.')
+      io.err('Run hobby create org to make one.')
+    }
+    return EXIT_NOT_BUILT
   }
   throw new NotBuiltError(`add ${capability}`, `add ${capability} to your organization and sign your people in to it`)
 }

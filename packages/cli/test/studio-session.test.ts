@@ -44,11 +44,13 @@ test('on a box with accounts the answer says who: the box owner, or the account'
     assert.deepEqual((await send(baseUrl, 'GET', '/studio/session', { cookie: operator })).body, {
       authenticated: true,
       who: { kind: 'box-owner' },
+      org: null,
     })
     const account = live(await send(baseUrl, 'POST', '/identity/sign-in/email', { body: { email: ADA.email, password: ADA.password } }))
     assert.deepEqual((await send(baseUrl, 'GET', '/studio/session', { cookie: account })).body, {
       authenticated: true,
-      who: { kind: 'account', name: ADA.name, email: ADA.email, isAdmin: true },
+      who: { kind: 'account', name: ADA.name, email: ADA.email, isAdmin: true, role: 'admin' },
+      org: null,
     })
   })
 })

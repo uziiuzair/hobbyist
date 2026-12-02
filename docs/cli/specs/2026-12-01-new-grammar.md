@@ -14,7 +14,7 @@ changes its behaviour, its output or its exit code**, and that is tested
 | Command | State | Where |
 |---|---|---|
 | `hobby create project <name>` | Real. `hobby new` by another name | `case 'create'` in `run`, `packages/cli/src/cli/main.ts`, calling `cmdNew` |
-| `hobby create org <name>` | Planned, not built. Exit 7 | same branch, `NotBuiltError` |
+| `hobby create org [name]` | Real since 2026-12-02 (Phase C). Creates the box's one Organization, and its first admin when there is none | `cmdCreateOrg` in `packages/cli/src/cli/commands.ts`, routed in `main.ts` before the Api is built |
 | `hobby init project <name>` | Planned, not built. Exit 7 | the `init` branch in `run` |
 | `hobby add` | Real. Lists the planned catalogue | `cmdAdd`, `packages/cli/src/cli/commands.ts` |
 | `hobby add <capability>` | Planned, not built, for `mail`, `drive`, `chat`, `meet`. Exit 7. Any other name is a usage error | `cmdAdd`, `PLANNED_CAPABILITIES` |

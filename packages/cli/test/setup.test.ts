@@ -89,8 +89,9 @@ test('an Organization on a box with Tailscale records the tailnet name', async (
     setupAt: NOW.toISOString(),
   })
   assert.match(text(s), /I found Tailscale on this machine, signed in as box\.tail1234\.ts\.net\./)
-  assert.match(text(s), /Organizations are not built yet, so I will remember that you want one called Acme\./)
-  assert.equal(s.out.at(-1), 'All set. I have saved your answers.')
+  assert.match(text(s), /I will remember that you want one called Acme\. Setup only writes it down: hobby create org makes it\./)
+  assert.equal(s.out.at(-2), 'All set. I have saved your answers.')
+  assert.equal(s.out.at(-1), 'When the daemon is running, hobby create org will create Acme.')
 })
 
 test('Tailscale declined, custom domain accepted: the pasted address is cleaned and the DNS record shown', async () => {
