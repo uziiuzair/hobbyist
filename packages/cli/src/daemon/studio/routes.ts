@@ -24,7 +24,8 @@ import { HobbyError } from '@hobby.sh/core'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { DaemonContext } from '../context.js'
 import { timingSafeEqual } from 'node:crypto'
-import { signInWithPassword } from '@hobby.sh/identity'
+import { clearAccountCookie, hasAccountCookie, signInWithPassword, signOut, whoIs } from '@hobby.sh/identity'
+import { mayReachControlPlane, type Principal } from './principal.js'
 import { issueToken, readBearerToken, verifyToken } from './tokens.js'
 import { DUMMY_CREDENTIAL_HASH, LoginThrottle, ThrottledError, readOperatorCredential, verifyPassword } from './auth.js'
 import { readSessionCookie, serializeClearCookie, serializeSessionCookie, SessionStore } from './session.js'
@@ -272,7 +273,14 @@ async function loginHandler(ctx: DaemonContext, req: IncomingMessage, res: Serve
 
   state.throttle.succeed(key)
   const token = state.sessions.issue(stored)
-  res.setHeader('set-cookie', serializeSessionCookie(token))
+  // On a box with accounts, also drop any account session this browser holds:
+  // a request carrying both kinds of session is refused (resolvePrincipal),
+  // so signing in one way has to end the other. A box with no accounts sets
+  // exactly the one cookie it always has.
+  res.setHeader(
+    'set-cookie',
+    ctx.identity === undefined ? serializeSessionCookie(token) : [serializeSessionCookie(token), clearAccountCookie()]
+  )
   return { status: 200, body: { ok: true } }
 }
 
@@ -329,7 +337,8 @@ async function accountSignInHandler(ctx: DaemonContext, req: IncomingMessage, re
     state.throttle.succeed(key)
   }
   state.throttle.accountSucceed(email)
-  res.setHeader('set-cookie', setCookies)
+  // And the other way round: see loginHandler.
+  res.setHeader('set-cookie', [...setCookies, serializeClearCookie()])
   return { status: 200, body: { ok: true } }
 }
 
@@ -366,13 +375,23 @@ function currentCredential(ctx: DaemonContext): string {
   return readOperatorCredential(ctx.paths) ?? ''
 }
 
-function logoutHandler(ctx: DaemonContext, req: IncomingMessage, res: ServerResponse): RouteResult {
+async function logoutHandler(ctx: DaemonContext, req: IncomingMessage, res: ServerResponse): Promise<RouteResult> {
   const state = stateFor(ctx)
   const token = readSessionCookie(req)
   if (token !== null) {
     state.sessions.revoke(token)
   }
-  res.setHeader('set-cookie', serializeClearCookie())
+  // An account session is ended in the database too, not only in the
+  // browser. With no accounts on the box the response is what it always was.
+  if (ctx.identity === undefined) {
+    res.setHeader('set-cookie', serializeClearCookie())
+    return { status: 200, body: { ok: true } }
+  }
+  const cookieHeader = req.headers.cookie
+  if (typeof cookieHeader === 'string' && hasAccountCookie(cookieHeader)) {
+    await signOut(ctx.identity, cookieHeader)
+  }
+  res.setHeader('set-cookie', [serializeClearCookie(), clearAccountCookie()])
   return { status: 200, body: { ok: true } }
 }
 
@@ -433,7 +452,7 @@ export function mountStudioRoutes(app: Router, ctx: DaemonContext): void {
 
   app.add('POST', '/studio/login', (routeCtx, req, res) => loginHandler(routeCtx, req, res))
 
-  app.add('POST', '/studio/logout', (routeCtx, req, res) => Promise.resolve(logoutHandler(routeCtx, req, res)))
+  app.add('POST', '/studio/logout', (routeCtx, req, res) => logoutHandler(routeCtx, req, res))
 
   app.add('GET', '/studio/session', (routeCtx, req) => Promise.resolve(sessionHandler(routeCtx, req)))
 
@@ -467,25 +486,61 @@ const UNAUTHENTICATED_PATHS = new Set(['studio/login', 'studio/logout', 'studio/
 // the gate in handle() below renders exactly as the login route would; a
 // valid token clears the window the way a correct password does.
 export async function isAuthenticated(ctx: DaemonContext, req: IncomingMessage): Promise<boolean> {
-  const cookie = readSessionCookie(req)
-  if (cookie !== null && stateFor(ctx).sessions.verify(cookie, currentCredential(ctx))) {
-    return true
+  return mayReachControlPlane(await resolvePrincipal(ctx, req))
+}
+
+// Who this request is, or null. Three credentials, tried in this order, and
+// the first that matches wins:
+//
+// 1. The Studio session cookie from the box password login: the box owner.
+// 2. An account session cookie: that account, read from the database on
+//    every request, so a removed person is refused on their next one.
+// 3. A bearer token made with the box password (ADR 0018): the box owner.
+//
+// The two cookies have different names, so a request never has to be guessed.
+// A request that carries both is refused outright. Picking one would mean
+// deciding, silently, which of two identities a person meant, and the only
+// safe pick (the weaker) is still a surprise. Each login clears the other's
+// cookie so a browser does not get into that state by itself.
+//
+// Throws ThrottledError exactly where the bearer check always has.
+export async function resolvePrincipal(ctx: DaemonContext, req: IncomingMessage): Promise<Principal | null> {
+  const state = stateFor(ctx)
+  const operatorCookie = readSessionCookie(req)
+  const cookieHeader = typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined
+  const accountCookie = hasAccountCookie(cookieHeader)
+
+  // Both kinds of session, on a box that has accounts. On a box with none,
+  // an account cookie is noise and the box password session stands, exactly
+  // as before accounts existed.
+  if (operatorCookie !== null && accountCookie && ctx.identity !== undefined) {
+    return null
+  }
+
+  if (operatorCookie !== null && state.sessions.verify(operatorCookie, currentCredential(ctx))) {
+    return { kind: 'box-owner', via: 'operator-session' }
+  }
+
+  if (accountCookie && ctx.identity !== undefined && cookieHeader !== undefined) {
+    const account = await whoIs(ctx.identity, new Headers({ cookie: cookieHeader }))
+    if (account !== null) {
+      return { kind: 'account', account }
+    }
   }
 
   const bearer = readBearerToken(req.headers.authorization)
   if (bearer === null) {
-    return false
+    return null
   }
 
-  const state = stateFor(ctx)
   const key = remoteKey(req, state)
   state.throttle.check(key)
   if (!(await verifyToken(ctx.paths, bearer))) {
     state.throttle.fail(key)
-    return false
+    return null
   }
   state.throttle.succeed(key)
-  return true
+  return { kind: 'box-owner', via: 'legacy-token' }
 }
 
 // Reduces a request to exactly the identity ../routes.ts's `dispatch` routes

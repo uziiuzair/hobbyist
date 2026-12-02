@@ -4,7 +4,18 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { HobbyError, openDatabaseReadOnly } from '@hobby.sh/core'
-import { countAdmins, createAdmin, createIdentity, setPassword, signInWithPassword, whoIs, type Identity } from '../src/index.js'
+import {
+  ACCOUNT_SESSION_COOKIE,
+  countAdmins,
+  createAdmin,
+  createIdentity,
+  hasAccountCookie,
+  setPassword,
+  signInWithPassword,
+  signOut,
+  whoIs,
+  type Identity,
+} from '../src/index.js'
 import { call, freshPaths, GOOD_PASSWORD, TEST_BASE_URL } from './helpers.js'
 
 async function fresh(): Promise<{ identity: Identity; dbPath: string }> {
@@ -115,5 +126,28 @@ test('signInWithPassword returns cookies for the right password and nothing for 
   assert.deepEqual(await signInWithPassword(identity, ADA.email, 'wrong wrong wrong'), { ok: false })
   assert.deepEqual(await signInWithPassword(identity, 'nobody@acme.test', ADA.password), { ok: false })
   assert.deepEqual(await signInWithPassword(identity, 'ADA@ACME.TEST', ADA.password).then((r) => r.ok), true)
+  identity.close()
+})
+
+test('the account session cookie has the name the daemon looks for', async () => {
+  const { identity } = await fresh()
+  await createAdmin(identity, ADA)
+  const good = await signInWithPassword(identity, ADA.email, ADA.password)
+  assert.equal(good.ok && good.setCookies.some((cookie) => cookie.startsWith(`${ACCOUNT_SESSION_COOKIE}=`)), true)
+  assert.equal(hasAccountCookie(`a=b; ${ACCOUNT_SESSION_COOKIE}=x.y`), true)
+  assert.equal(hasAccountCookie(`a=b; not${ACCOUNT_SESSION_COOKIE}=x.y`), false)
+  assert.equal(hasAccountCookie(undefined), false)
+  identity.close()
+})
+
+test('signOut ends the session in the database', async () => {
+  const { identity } = await fresh()
+  await createAdmin(identity, ADA)
+  const good = await signInWithPassword(identity, ADA.email, ADA.password)
+  assert.equal(good.ok, true)
+  const cookie = good.ok ? good.setCookies.map((value) => value.split(';')[0]).join('; ') : ''
+  assert.notEqual(await whoIs(identity, new Headers({ cookie })), null)
+  await signOut(identity, cookie)
+  assert.equal(await whoIs(identity, new Headers({ cookie })), null)
   identity.close()
 })

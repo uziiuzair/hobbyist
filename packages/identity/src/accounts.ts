@@ -137,3 +137,38 @@ export async function signInWithPassword(identity: Identity, email: string, pass
   const setCookies = response.headers.getSetCookie()
   return setCookies.length === 0 ? { ok: false } : { ok: true, setCookies }
 }
+
+// The name of the cookie an account session rides in. Fixed by the cookie
+// prefix and the always-secure setting in identity.ts; test/accounts.test.ts
+// fails if the library ever names it differently.
+export const ACCOUNT_SESSION_COOKIE = '__Secure-hobby.session_token'
+
+// A Set-Cookie value that removes the account session cookie from a browser.
+export function clearAccountCookie(): string {
+  return `${ACCOUNT_SESSION_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0`
+}
+
+// True when a Cookie header carries an account session cookie at all, valid
+// or not. Used to notice a request that presents two kinds of session.
+export function hasAccountCookie(cookieHeader: string | undefined): boolean {
+  if (cookieHeader === undefined) {
+    return false
+  }
+  return cookieHeader.split(';').some((pair) => pair.trim().startsWith(`${ACCOUNT_SESSION_COOKIE}=`))
+}
+
+// Ends the session a Cookie header belongs to, in the database, so the
+// cookie is worthless even if a copy of it was kept.
+export async function signOut(identity: Identity, cookieHeader: string): Promise<void> {
+  try {
+    await identity.auth.handler(
+      new Request(`${identity.baseUrl}/identity/sign-out`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie: cookieHeader },
+        body: '{}',
+      })
+    )
+  } catch {
+    // Nothing to end.
+  }
+}
