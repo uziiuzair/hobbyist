@@ -36,6 +36,12 @@ export interface Paths {
   // project file above: that one is found by walking up from a working
   // directory, this one belongs to the machine.
   boxConfigPath: string
+  // Accounts, sessions and the org (ADR 0026). Its own file, never state.db:
+  // identity does not eject and is not in a snapshot.
+  identityDbPath: string
+  // The per-install secret Better Auth signs and encrypts with. Losing it
+  // while identity.db survives is refused at start, never repaired.
+  identitySecretPath: string
   // The resource's own directory, holding whichever parts its kind uses.
   resourceDir(project: string, resource: string): string
   resourcePath(project: string, resource: string, part: ResourcePart): string
@@ -51,6 +57,8 @@ export function resolvePaths(env: NodeJS.ProcessEnv = process.env): Paths {
     projectsDir,
     configPath: join(home, 'hobby.json'),
     boxConfigPath: join(home, 'config.json'),
+    identityDbPath: join(home, 'identity.db'),
+    identitySecretPath: join(home, 'identity.secret'),
     resourceDir(project: string, resource: string): string {
       return join(projectsDir, project, resource)
     },
