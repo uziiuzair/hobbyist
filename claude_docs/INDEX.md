@@ -41,7 +41,7 @@ The routing rule is in `docs/CLAUDE.md`. The project context is in the root
 | `storage/` | S3-compatible buckets, volumes | Phase 3 |
 | `sdk/` | Client libraries, React first | Phase 3 |
 | `decisions/` | Architecture decision records, numbered and immutable | n/a |
-| `identity/` | Accounts, the org, the portal, Hobbyist as the login for products. Decided by ADR 0026, nothing built | n/a |
+| `identity/` | Accounts, the org, the portal, Hobbyist as the login for products. Decided by ADR 0026. Phase B (accounts) built, the rest not | n/a |
 
 ## The decisions that define the project
 

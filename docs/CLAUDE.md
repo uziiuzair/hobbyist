@@ -83,7 +83,7 @@ docs/<capability>/
 | [`queues/`](queues/) | The broker that holds messages outside the runtime, so a backlog survives sleep and a message can wake its consumer. | Phase 2 |
 | [`storage/`](storage/) | S3-compatible buckets and volumes for compute. | Phase 3 |
 | [`sdk/`](sdk/) | Client libraries, React first, if they earn their place. | Phase 3 |
-| [`identity/`](identity/) | Accounts, the one org, roles and CLI policy, the portal, Hobbyist as the login for products, the address adapters. Decided by ADR 0026, nothing built. | After Phase 3, by ADR 0025 |
+| [`identity/`](identity/) | Accounts, the one org, roles and CLI policy, the portal, Hobbyist as the login for products, the address adapters. Decided by ADR 0026. Phase B (accounts) is built, the rest is not. | After Phase 3, by ADR 0025 |
 
 The When column is the intended build sequence, not a priority ranking. The
 proxy is second on purpose: it is the component most likely to prove the whole
