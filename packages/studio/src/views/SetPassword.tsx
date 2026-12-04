@@ -63,21 +63,23 @@ export function SetPassword({
         onSubmit={(event) => void handleSubmit(event)}
       >
         <div className="login-brand">
-          <span className="login-mark" aria-hidden="true">
-            <i />
-          </span>
           <div>
-            <div className="login-title">Choose your password</div>
+            <div className="login-title">
+              <span className="state state-awake" aria-hidden="true">
+                <span className="lamp" />
+              </span>
+              Choose your password
+            </div>
             <div className="login-sub">Then sign in with your email</div>
           </div>
         </div>
-        <div className={cn("card", "p-4.5")}>
+        <div className="login-panel">
           {done ? (
             <div className="stack">
               <div className="notice" role="status">
                 Your password is set. This link will not work again.
               </div>
-              <div className="flex items-center justify-end pt-2">
+              <div className="flex items-center justify-end pt-1">
                 <Button type="button" variant="primary" onClick={onDone}>
                   Go to sign in
                 </Button>
@@ -119,15 +121,16 @@ export function SetPassword({
                 <div className="error-text">Those two do not match yet.</div>
               )}
               {error !== null && <div className="error-text">{error}</div>}
-              <div className="flex items-center justify-end pt-2">
+              <div className="flex items-center justify-end pt-1">
                 <Button type="submit" variant="primary" disabled={!ready}>
-                  {loading ? "Saving..." : "Set password"}
+                  {loading && <span className="spinner" />}
+                  {loading ? "Saving" : "Set password"}
                 </Button>
               </div>
             </div>
           )}
         </div>
-        <p className={cn("dim", "text-xs mt-3.5 leading-normal")}>
+        <p className="login-note">
           This link works once. If it has been used or has expired, ask the
           person who gave it to you for a new one.
         </p>

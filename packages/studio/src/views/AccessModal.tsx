@@ -181,7 +181,7 @@ export function AccessModal({
               />
               <span className="flex flex-col">
                 <span className="text-ink text-sm">{option.label}</span>
-                <span className="text-ink-3 text-xs leading-normal">
+                <span className="text-ink-3 text-xs">
                   {option.says}
                 </span>
               </span>
@@ -225,7 +225,7 @@ export function AccessModal({
               <span className="text-ink">Only these</span>
             </label>
             {limited && (
-              <div className="border-line bg-surface-2 ml-6 flex max-h-40 flex-col gap-1.5 overflow-y-auto rounded-md border p-2.5">
+              <div className="border-line bg-surface-raised ml-6 flex max-h-40 flex-col gap-1.5 overflow-y-auto rounded-control border p-2.5">
                 {projects === null && (
                   <span className="text-ink-3 text-xs">Loading</span>
                 )}
@@ -270,7 +270,7 @@ export function AccessModal({
               />
               <span className="flex flex-col">
                 <span className="text-ink">Secrets</span>
-                <span className="text-ink-3 text-xs leading-normal">
+                <span className="text-ink-3 text-xs">
                   Connection strings, env values, logs.
                 </span>
               </span>
@@ -290,7 +290,7 @@ export function AccessModal({
               />
               <span className="flex flex-col">
                 <span className="text-ink">Running code</span>
-                <span className="text-ink-3 text-xs leading-normal">
+                <span className="text-ink-3 text-xs">
                   SQL as a database superuser, and deploying apps.
                 </span>
               </span>
@@ -310,7 +310,7 @@ export function AccessModal({
               />
               <span className="flex flex-col">
                 <span className="text-ink">Making new projects</span>
-                <span className="text-ink-3 text-xs leading-normal">
+                <span className="text-ink-3 text-xs">
                   A project they make is added to their own list.
                 </span>
               </span>
@@ -324,7 +324,7 @@ export function AccessModal({
         {preview === null ? (
           <p className="text-ink-3 m-0 text-sm">Working it out.</p>
         ) : preview.permissions.length === 0 ? (
-          <p className="text-ink-2 m-0 text-sm leading-relaxed">
+          <p className="text-ink-2 m-0 text-sm">
             Nothing in Studio or the command line. They can sign in.
           </p>
         ) : (
@@ -332,11 +332,11 @@ export function AccessModal({
             {preview.permissions.map((permission) => (
               <li
                 key={permission.name}
-                className="text-ink-2 flex items-start justify-between gap-3 text-sm leading-normal"
+                className="text-ink-2 flex items-start justify-between gap-3 text-sm"
               >
                 <span>{permission.covers}</span>
                 {!permission.contained && (
-                  <Badge tone="preview" className="flex-none">
+                  <Badge tone="caution" className="flex-none">
                     Trusted
                   </Badge>
                 )}
@@ -347,14 +347,14 @@ export function AccessModal({
       </div>
 
       {trusted && (
-        <div className="notice" style={{ marginTop: 14 }} role="note">
+        <div className="notice" style={{ marginTop: 12 }} role="note">
           Anything marked Trusted runs code on this server or hands over a
           password. That is trust in {person.name}, not a limit on what their
           code can reach: a project list does not contain it.
         </div>
       )}
       {scoped && limited && chosen.length === 0 && (
-        <div className="notice" style={{ marginTop: 14 }} role="note">
+        <div className="notice" style={{ marginTop: 12 }} role="note">
           No project is picked, so {person.name} will see none.
         </div>
       )}

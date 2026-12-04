@@ -6,7 +6,7 @@
  * remove. Admins and the box owner only. The daemon refuses the
  * routes behind every action here to anyone else, whatever this page shows.
  *
- * Every action is a modal, per DESIGN.md ("Forms live in modals, always"):
+ * Every action is a modal, per DESIGN.md ("Every form, action and confirmation is a Modal"):
  * the page itself is a list and one button. Each row has an actions menu,
  * each action asks first in a dialog of its own, and removing someone is a
  * danger dialog that wants their email typed, the way deleting a project
@@ -85,7 +85,7 @@ function describeAction(action: PendingAction): {
       return {
         title: `Make ${person.name} an admin`,
         body: (
-          <p className="text-ink-2 text-sm leading-relaxed">
+          <p className="text-ink-2 text-sm">
             An admin can do everything on this box that you can, including
             adding and removing people and admins. They are signed out so it
             takes effect, and sign in again as an admin.
@@ -99,7 +99,7 @@ function describeAction(action: PendingAction): {
       return {
         title: `Take admin away from ${person.name}`,
         body: (
-          <p className="text-ink-2 text-sm leading-relaxed">
+          <p className="text-ink-2 text-sm">
             They are signed out now and become a member, with no CLI access.
             Their password cannot be reset by link for a day after this. The
             last admin cannot be unmade.
@@ -114,7 +114,7 @@ function describeAction(action: PendingAction): {
         ? {
             title: `Reset ${person.name}'s password`,
             body: (
-              <p className="text-ink-2 text-sm leading-relaxed">
+              <p className="text-ink-2 text-sm">
                 Their current password stops working and they are signed out
                 now. You get a link for them to choose a new one. I do not
                 send mail, so the link is yours to pass on.
@@ -127,7 +127,7 @@ function describeAction(action: PendingAction): {
         : {
             title: `Make a new link for ${person.name}`,
             body: (
-              <p className="text-ink-2 text-sm leading-relaxed">
+              <p className="text-ink-2 text-sm">
                 The link you made before stops working. You get a new one to
                 pass on.
               </p>
@@ -140,7 +140,7 @@ function describeAction(action: PendingAction): {
       return {
         title: `Remove ${person.name}`,
         body: (
-          <p className="text-ink-2 text-sm leading-relaxed">
+          <p className="text-ink-2 text-sm">
             They are signed out now and cannot sign in again. This does not
             change anything {person.name} has already seen, such as database
             passwords. Rotate those if you need to. It cannot be undone:
@@ -229,7 +229,7 @@ function ActionModal({
     >
       {text.body}
       {needsTyping && (
-        <div className="field" style={{ marginTop: 14 }}>
+        <div className="field" style={{ marginTop: 12 }}>
           <label htmlFor="confirm-remove">
             Type <span className="mono">{action.person.email}</span> to confirm
           </label>
@@ -383,12 +383,12 @@ function LinkModal({
       }
     >
       <div
-        className="mono bg-surface-2 text-ink-2 border-line rounded-md border px-3 py-2 text-xs leading-relaxed break-all select-all"
+        className="mono bg-surface-raised text-ink-2 border-line rounded-control border px-3 py-2 text-xs break-all select-all"
         data-testid="one-time-link"
       >
         {url}
       </div>
-      <p className="text-ink-2 mt-3 text-sm leading-relaxed">
+      <p className="text-ink-2 mt-3 text-sm">
         I do not send mail, so it is yours to pass on, however you like. This
         is the only time I will show it. If it is lost, make a new one from
         that person's actions.
@@ -454,10 +454,9 @@ function ActionsMenu({
         className={cn(
           // A bare <button> keeps the browser's own grey face and system
           // font unless told otherwise, so both are set here.
-          "inline-flex items-center rounded-sm border border-transparent px-2 py-1",
-          "bg-transparent font-sans text-ink-2 cursor-pointer text-xs",
-          "hover:bg-surface-2 hover:text-ink data-open:bg-surface-2 data-open:text-ink",
-          "focus:outline-none data-focus:border-line-strong",
+          "inline-flex h-6 items-center rounded-control border border-transparent px-2",
+          "bg-transparent font-sans text-ink-2 cursor-pointer text-xs font-medium",
+          "hover:text-ink data-open:bg-surface-hover data-open:text-ink",
         )}
       >
         Actions
@@ -468,11 +467,9 @@ function ActionsMenu({
         className={cn(
           // The same floating treatment the Select menu uses, so every
           // popover in the interface is one thing.
-          "z-40 min-w-48 rounded-card border border-line-strong bg-surface-2/90 p-1",
-          "backdrop-blur-[20px] shadow-[var(--shadow-pop)]",
-          "[--anchor-gap:6px] focus:outline-none",
-          "origin-top transition duration-100 ease-out",
-          "data-closed:scale-95 data-closed:opacity-0",
+          "z-30 flex min-w-52 flex-col rounded-panel border border-line-strong bg-surface-raised p-1",
+          "shadow-pop [--anchor-gap:4px] focus:outline-none",
+          "transition duration-[180ms] ease-out data-closed:opacity-0",
         )}
       >
         {entries.map((entry) => (
@@ -481,18 +478,17 @@ function ActionsMenu({
               type="button"
               onClick={() => onPick(entry.kind)}
               className={cn(
-                "flex w-full flex-col items-start rounded-sm px-2.5 py-1.5 text-left",
+                "flex min-h-7 w-full flex-col items-start justify-center rounded-mark px-2 py-1 text-left",
                 "border-0 bg-transparent font-sans",
                 "cursor-pointer text-sm select-none focus:outline-none",
-                entry.danger === true ? "text-danger" : "text-ink-2",
-                "data-focus:bg-surface-3",
-                entry.danger === true ? "" : "data-focus:text-ink",
-                "data-disabled:cursor-not-allowed data-disabled:opacity-50",
+                entry.danger === true ? "text-danger" : "text-ink",
+                "data-focus:bg-surface-hover",
+                "data-disabled:cursor-not-allowed data-disabled:text-ink-3",
               )}
             >
               <span>{entry.label}</span>
               {entry.disabled !== undefined && (
-                <span className="text-ink-3 text-xs">{entry.disabled}</span>
+                <span className="text-ink-2 text-xs">{entry.disabled}</span>
               )}
             </button>
           </MenuItem>
@@ -541,11 +537,11 @@ export function People({
         title="People"
         description="The people in this box's Organization."
       >
-        <div className="border-line bg-surface rounded-card border p-5">
-          <p className="text-ink text-sm font-medium">
+        <div className="border-line bg-surface rounded-panel border p-5">
+          <p className="text-ink text-sm font-semibold">
             This box has no Organization yet.
           </p>
-          <p className="text-ink-2 mt-2 text-sm leading-relaxed">
+          <p className="text-ink-2 mt-2 text-sm">
             Until it does there is nobody to add: it is a box for your own
             projects. To give it one, run <CopyCode>hobby create org</CopyCode>{" "}
             in a shell on the box.
@@ -562,6 +558,9 @@ export function People({
     {
       key: "name",
       header: "Name",
+      // A person's name is the strong sans, never mono: a person is not a
+      // reading.
+      className: "font-semibold",
       cell: (person) => (
         <span className="text-ink">
           {person.name}
@@ -591,7 +590,7 @@ export function People({
         <span className="flex items-center gap-2">
           {person.access}
           {api.isTrustedWithTheBox(person) && (
-            <Badge tone="preview">Trusted</Badge>
+            <Badge tone="caution">Trusted</Badge>
           )}
         </span>
       ),
@@ -642,7 +641,7 @@ export function People({
         }
       />
 
-      <p className="text-ink-3 text-xs leading-normal">
+      <p className="text-ink-3 text-xs">
         Trusted means they can run code on this server or read its passwords,
         which a project list does not contain. An admin's own password is
         never reset from here. That is done on the

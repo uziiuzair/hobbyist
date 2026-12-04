@@ -56,7 +56,7 @@ export function AccessChanges({ onClose }: { onClose: () => void }) {
               <span className="text-ink text-sm">
                 {api.describeChange(change)}
               </span>
-              <span className="text-ink-2 text-xs leading-normal">
+              <span className="text-ink-2 text-xs">
                 {change.before} <span aria-hidden="true">→</span>
                 <span className="sr-only"> to </span> {change.after}
               </span>

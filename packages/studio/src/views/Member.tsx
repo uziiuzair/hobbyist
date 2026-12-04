@@ -28,24 +28,26 @@ export function Member({
     <div className="login-wrap">
       <div className="login-card">
         <div className="login-brand">
-          <span className="login-mark" aria-hidden="true">
-            <i />
-          </span>
           <div>
-            <div className="login-title">Hello, {name}</div>
+            <div className="login-title">
+              <span className="state state-awake" aria-hidden="true">
+                <span className="lamp" />
+              </span>
+              Hello, {name}
+            </div>
             <div className="login-sub">You are signed in to {place}</div>
           </div>
         </div>
-        <div className={cn("card", "p-4.5")}>
+        <div className="login-panel">
           <div className="stack">
-            <p className="text-ink text-sm font-medium">
+            <p className="text-ink text-sm font-semibold">
               You do not have access to Studio.
             </p>
-            <p className="text-ink-2 text-sm leading-relaxed">
+            <p className="text-ink-2 text-sm">
               To use Studio or the command line, ask an admin of {place} to
               give you access.
             </p>
-            <div className="flex items-center justify-end pt-2">
+            <div className="flex items-center justify-end pt-1">
               <Button type="button" variant="ghost" onClick={onLogout}>
                 Sign out
               </Button>

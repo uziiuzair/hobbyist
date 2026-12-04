@@ -6,7 +6,6 @@ import { useWakeAwareRun } from "../lib/useWaking.js";
 import { describeError } from "../lib/errors.js";
 import { WakingBanner } from "../components/WakingBanner.js";
 import { Workbench } from "../components/Workbench.js";
-import { SpotRows } from "../components/Spot.js";
 import { quoteIdentifier } from "../lib/identifiers.js";
 import { cellText, isBinaryType } from "../lib/cells.js";
 import { loadSchema, type TableInfo } from "../lib/schema.js";
@@ -285,7 +284,7 @@ export function Tables({
                 <div className="side-list-empty">No table matches</div>
               )}
             {visibleTables.map((t) => (
-              <Button
+              <button
                 type="button"
                 key={t.name}
                 className={`wb-table${t.name === active ? " active" : ""}`}
@@ -318,7 +317,7 @@ export function Tables({
                 {t.primaryKey.length === 0 && (
                   <span className="wb-table-note">no pk</span>
                 )}
-              </Button>
+              </button>
             ))}
           </div>
         </>
@@ -330,7 +329,6 @@ export function Tables({
       )}
       {active === undefined ? (
         <div className="empty">
-          <SpotRows />
           <h3>Pick a table</h3>
           <p>Choose a table on the left to browse its rows.</p>
         </div>
@@ -543,7 +541,7 @@ function CellPopout({
         <Button type="button" size="small" variant="ghost" onClick={onNull}>
           Set NULL
         </Button>
-        <div className="row" style={{ marginLeft: "auto", gap: 6 }}>
+        <div className="row" style={{ marginLeft: "auto", gap: 8 }}>
           <Button type="button" size="small" variant="ghost" onClick={onCancel}>
             Cancel <kbd>Esc</kbd>
           </Button>

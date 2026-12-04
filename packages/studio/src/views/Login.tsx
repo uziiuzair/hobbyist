@@ -93,16 +93,17 @@ export function Login({
         onSubmit={(event) => void handleSubmit(event)}
       >
         <div className="login-brand">
-          <span className="login-mark" aria-hidden="true">
-            <i />
-          </span>
-
           <div>
-            <div className="login-title">Hobbyist Studio</div>
+            <div className="login-title">
+              <span className="state state-awake" aria-hidden="true">
+                <span className="lamp" />
+              </span>
+              Hobbyist Studio
+            </div>
             <div className="login-sub">The panel on your machine</div>
           </div>
         </div>
-        <div className={cn("card", "p-4.5")}>
+        <div className="login-panel">
           <div className="stack">
             {notice !== null && (
               <div className="notice" role="status">
@@ -147,36 +148,38 @@ export function Login({
             </div>
             {error !== null && <div className="error-text">{error}</div>}
 
-            <div className="flex items-center gap-2 justify-between pt-2">
-              <button
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <Button
                 type="button"
-                className={cn("dim", "text-xs underline")}
-                style={{ background: "none", border: 0, cursor: "pointer" }}
+                variant="ghost"
+                size="small"
+                className="-ml-2"
                 onClick={() => switchTo(mode === "box" ? "account" : "box")}
               >
                 {mode === "box"
                   ? "Sign in with an email"
                   : "Use the box password"}
-              </button>
+              </Button>
               <Button
                 type="submit"
                 variant="primary"
                 className="w-fit"
                 disabled={loading || !ready}
               >
-                {loading ? "Signing in..." : "Sign in"}
+                {loading && <span className="spinner" />}
+                {loading ? "Signing in" : "Sign in"}
               </Button>
             </div>
           </div>
         </div>
 
         {mode === "box" ? (
-          <p className={cn("dim", "text-xs mt-3.5 leading-normal")}>
+          <p className="login-note">
             Set on the box with <CopyCode>hobby studio passwd</CopyCode>. There
             is no username, no reset link and no recovery, on purpose.
           </p>
         ) : (
-          <p className={cn("dim", "text-xs mt-3.5 leading-normal")}>
+          <p className="login-note">
             Accounts are made on the box with{" "}
             <CopyCode>hobby auth admin create</CopyCode>. No mail is ever sent,
             so there is no reset link here either.

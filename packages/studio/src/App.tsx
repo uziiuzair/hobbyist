@@ -119,6 +119,11 @@ export function App() {
       ? findAccountItem(accountSection ?? "")
       : findProjectItem(section);
 
+  const onSection =
+    resourceName === undefined &&
+    sectionItem !== undefined &&
+    sectionItem.id !== "";
+
   return (
     <Shell
       projects={rows ?? []}
@@ -128,20 +133,20 @@ export function App() {
       wide={resourceName !== undefined}
       crumbs={
         <>
-          <Crumb href="#/" here={projectName === undefined}>
+          {/* Only the last crumb is where you are. Each one before it is a
+              link with a separator after it. */}
+          <Crumb href="#/" here={projectName === undefined && !onSection}>
             Projects
           </Crumb>
           {projectName !== undefined && (
             <Crumb
               href={`#/projects/${encodeURIComponent(projectName)}`}
-              here={resourceName === undefined}
+              here={resourceName === undefined && !onSection}
             >
               {projectName}
             </Crumb>
           )}
-          {resourceName === undefined &&
-            sectionItem !== undefined &&
-            sectionItem.id !== "" && <Crumb here>{sectionItem.label}</Crumb>}
+          {onSection && <Crumb here>{sectionItem.label}</Crumb>}
           {resourceName !== undefined && <Crumb here>{resourceName}</Crumb>}
         </>
       }

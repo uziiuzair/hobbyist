@@ -12,7 +12,6 @@ import type { Project, Resource, WorkerResource } from "@hobby.sh/core";
 import { navigate } from "../lib/router.js";
 import { describeWho, mayManagePeople, type Who } from "../api.js";
 import { Wrapper } from "./reusable/wrapper.js";
-import { Button } from "./reusable/button.js";
 import { Badge } from "./reusable/badge.js";
 import { ACCOUNT_NAV, PROJECT_NAV } from "../nav.js";
 import type { NavItem } from "../nav.js";
@@ -132,7 +131,7 @@ function ProjectSwitcher({
 
   return (
     <div className="switcher" ref={ref}>
-      <Button
+      <button
         type="button"
         className="switcher-btn"
         aria-haspopup="menu"
@@ -156,11 +155,11 @@ function ProjectSwitcher({
             strokeLinejoin="round"
           />
         </svg>
-      </Button>
+      </button>
 
       {open && (
         <div className="switcher-menu" role="menu">
-          <Button
+          <button
             type="button"
             className="switcher-item"
             role="menuitem"
@@ -172,11 +171,11 @@ function ProjectSwitcher({
           >
             <GridIcon />
             All projects
-          </Button>
+          </button>
           {projects.map((row) => {
             const awake = row.resources.some((r) => r.state === "running");
             return (
-              <Button
+              <button
                 key={row.project.id}
                 type="button"
                 className="switcher-item"
@@ -190,10 +189,10 @@ function ProjectSwitcher({
                 <span
                   className={`state ${awake ? "state-awake" : "state-sleeping"}`}
                 >
-                  <span className="dot" />
+                  <span className="lamp" />
                 </span>
                 {row.project.name}
-              </Button>
+              </button>
             );
           })}
         </div>
@@ -300,16 +299,15 @@ function RailGroup({
 }) {
   return (
     <div className="rail-group">
-      <Button
+      <button
         type="button"
-        variant="ghost"
         className={`rail-group-head${open ? " is-open" : ""}`}
         aria-expanded={open}
         onClick={onToggle}
       >
         <span>{label}</span>
         <Caret />
-      </Button>
+      </button>
       <div className={`rail-items${open ? "" : " is-closed"}`}>{children}</div>
     </div>
   );
@@ -358,11 +356,13 @@ export function Shell({
     <div className="shell">
       <nav className="rail" aria-label="main">
         <a className="rail-brand" href="#/">
+          {/* There is no logo. The lamp reports the box: lit when anything
+              on it is awake. */}
           <span
-            className={`rail-mark${anyAwake ? " is-awake" : ""}`}
+            className={`state ${anyAwake ? "state-awake" : "state-sleeping"}`}
             aria-hidden="true"
           >
-            <i />
+            <span className="lamp" />
           </span>
           Hobbyist
         </a>
@@ -450,27 +450,13 @@ export function Shell({
 
         <div className="rail-foot">
           {signedInAs !== null && (
-            <div
-              className="dim text-xs leading-normal"
-              style={{ padding: "0 10px 8px" }}
-            >
-              <div>{signedInAs}</div>
+            <div className="rail-who" title={signedInAs}>
+              {signedInAs}
             </div>
           )}
-          <Button
-            type="button"
-            className="rail-link"
-            onClick={onLogout}
-            style={{
-              width: "100%",
-              cursor: "pointer",
-              background: "none",
-              font: "inherit",
-              textAlign: "left",
-            }}
-          >
+          <button type="button" className="rail-link" onClick={onLogout}>
             Sign out
-          </Button>
+          </button>
         </div>
       </nav>
 

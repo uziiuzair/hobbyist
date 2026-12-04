@@ -43,13 +43,13 @@ export function DurableObjects({ projectName }: { projectName: string }) {
     );
 
   const columns: Column<NamespaceRow>[] = [
-    { key: "class", header: "Namespace", cell: (row) => row.className },
+    { key: "class", header: "Namespace", className: "font-mono text-data font-medium", cell: (row) => row.className },
     {
       key: "binding",
       header: "Binding",
-      cell: (row) => <span className="mono text-xs">{row.binding}</span>,
+      cell: (row) => <span className="mono">{row.binding}</span>,
     },
-    { key: "worker", header: "Worker", cell: (row) => row.worker.name },
+    { key: "worker", header: "Worker", className: "font-mono text-data", cell: (row) => row.worker.name },
     {
       key: "state",
       // An object cannot be running while the worker holding it is asleep, so
