@@ -50,16 +50,6 @@ export function ResourcePage({
       }
       description={item.blurb}
       actions={actions}
-      banner={
-        // The gap is stated on the page that has it, not only in a tooltip.
-        // A list that shows four columns where the managed dashboard shows
-        // nine looks finished unless it says otherwise.
-        item.status === "preview" ? (
-          <div className="border-line bg-surface-2 text-ink-2 rounded-card border px-4 py-3 text-sm leading-relaxed">
-            {item.today}
-          </div>
-        ) : undefined
-      }
     >
       {error !== null ? (
         <div className="notice notice-danger">{error}</div>

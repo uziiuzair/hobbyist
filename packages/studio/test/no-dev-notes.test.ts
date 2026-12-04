@@ -29,16 +29,17 @@ const BANNED: Array<[RegExp, string]> = [
   [/\bfor now\b/i, 'says "for now"'],
   [/at the moment/i, 'says "at the moment"'],
   [/on the way/i, 'says it is on the way'],
-  [/coming soon/i, 'says "coming soon"'],
   [/\bTODO\b|\bFIXME\b/, 'is a note to a developer'],
   [/will be (here|available|added)/i, 'promises something for later'],
 ]
 
-// Files that carried such text before this rule existed: the rail's map of
-// unbuilt destinations and the page behind each one. They are Uzair's to
-// keep or remove. Nothing may be added to this list, and a file leaves it
-// the day its text is cleaned up.
-const EXISTED_BEFORE = new Set(['nav.ts', 'views/Soon.tsx', 'views/Project.tsx'])
+// "Coming soon" is allowed, and is the one thing a page for something that
+// is not ready may say about it (Uzair, 2026-12-04). The page for it is
+// views/Soon.tsx: the shape of the feature, blurred, under that notice.
+//
+// No file is excused. The rail's map (nav.ts) used to carry a paragraph per
+// destination on what existed underneath, and a phase. Those are gone.
+const EXISTED_BEFORE = new Set<string>()
 
 function sourceFiles(dir: string): string[] {
   const found: string[] = []
@@ -81,12 +82,14 @@ test('nothing a person reads in Studio talks about how far along the build is', 
   assert.deepEqual(offences, [], 'development notes in the product. Say what the product does, or leave the thing out')
 })
 
-test('the list of files excused from this is not growing, and each one still exists', () => {
-  assert.ok(EXISTED_BEFORE.size <= 3)
-  const present = new Set(sourceFiles(SRC).map((file) => relative(SRC, file)))
-  for (const name of EXISTED_BEFORE) {
-    assert.ok(present.has(name), `${name} is gone: take it off the list`)
-  }
+test('no file is excused from this', () => {
+  assert.equal(EXISTED_BEFORE.size, 0)
+})
+
+test('the map of destinations carries a sentence about each feature, and nothing about our build', () => {
+  const nav = withoutComments(readFileSync(join(SRC, 'nav.ts'), 'utf8'))
+  assert.equal(/\btoday:/.test(nav), false, 'no account of what exists underneath')
+  assert.equal(/\bphase:/.test(nav), false, 'no phase')
 })
 
 test('the comment stripper leaves text and removes comments', () => {
