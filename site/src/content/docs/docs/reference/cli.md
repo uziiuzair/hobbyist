@@ -275,10 +275,11 @@ and on a box with no admin `--admin-name`, `--admin-email` and
 Accepts `--json`, which prints `{ org: { id, name, slug }, admin }`, with
 `admin` null when one already existed, and never a password.
 
-What exists after it: people are added, made and unmade admins, given or
-refused CLI access, and removed in Studio, by an admin. A person with CLI access can use
-Studio as a developer. A person without it can sign in and reach nothing in
-the control plane. Apps are not built, so there is nothing for them to open
+What exists after it: people are added, made and unmade admins, given
+access and removed in Studio, by an admin. Access is a role (developer,
+viewer or member), which projects it covers, and for a developer whether
+secrets and running code are included. A developer or a viewer uses Studio. A member can sign in and reach nothing
+in the control plane. Apps are not built, so there is nothing for them to open
 yet.
 
 ### `hobby pg create --project <p> <name> [--extension <ext>...] [--setting <name=value>...]`

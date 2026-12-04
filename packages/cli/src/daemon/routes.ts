@@ -27,6 +27,7 @@ import {
   can,
   canSeeProject,
   describeAccess,
+  describeAccessInFull,
   permissionInfo,
   permissionsOf,
   setAssignment,
@@ -3067,7 +3068,13 @@ function requireAdminAccount(req: IncomingMessage, what: string): void {
 // name. Null when there is no such person.
 async function snapshotOf(identity: Identity, accountId: string): Promise<{ name: string; access: string } | null> {
   const person = (await listPeople(identity)).find((p) => p.id === accountId)
-  return person === undefined ? null : { name: person.name, access: person.access }
+  if (person === undefined) {
+    return null
+  }
+  // The full form, so a row shows everything that changed, and two states
+  // that differ at all read differently.
+  const held: Access = person.assignment === null ? { kind: 'everything' } : { kind: 'assigned', assignment: person.assignment }
+  return { name: person.name, access: describeAccessInFull(held) }
 }
 
 // Writes one row to the record (packages/identity/src/changes.ts). Called

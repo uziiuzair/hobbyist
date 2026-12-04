@@ -209,6 +209,21 @@ export function describeAccess(access: Access): string {
   return parts.join(', ')
 }
 
+// The same, for the record of changes, where a row has to show everything
+// that changed. Two things the short form leaves out are said here when they
+// differ from what the project choice implies: someone limited to a list who
+// may still make projects, and someone with every project who may not.
+export function describeAccessInFull(access: Access): string {
+  const short = describeAccess(access)
+  if (access.kind !== 'assigned' || access.assignment.role !== 'developer') {
+    return short
+  }
+  const { projects, createProjects } = access.assignment
+  if (projects !== 'all' && createProjects) return `${short}, may make projects`
+  if (projects === 'all' && !createProjects) return `${short}, may not make projects`
+  return short
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }

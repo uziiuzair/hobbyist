@@ -248,3 +248,25 @@ test('a preview says what an assignment would give, and changes nobody', async (
     assert.deepEqual(((await send(baseUrl, 'GET', '/v1/people/changes', { cookie: admin })).body as { changes: unknown[] }).changes, [])
   })
 })
+
+// Found by walking it: a change the short description does not show (may
+// make projects) left no row.
+test('a change the short description does not show is still recorded, in words that show it', async () => {
+  const { ctx, developer: sam } = await buildOrgBox()
+  const { id } = oneProject(ctx)
+  await withNetworkListener(ctx, async (baseUrl) => {
+    const admin = await signInAs(baseUrl, ADA)
+    await send(baseUrl, 'POST', `/v1/people/${sam.id}/access`, { cookie: admin, body: { role: 'developer', projects: [id] } })
+    await send(baseUrl, 'POST', `/v1/people/${sam.id}/access`, { cookie: admin, body: { role: 'developer', projects: [id], createProjects: true } })
+    await send(baseUrl, 'POST', `/v1/people/${sam.id}/access`, { cookie: admin, body: { role: 'developer', projects: [id], createProjects: true } })
+    const changes = ((await send(baseUrl, 'GET', '/v1/people/changes', { cookie: admin })).body as { changes: Change[] }).changes
+    assert.deepEqual(
+      changes.map((c) => [c.before, c.after]),
+      [
+        ['Developer, 1 project', 'Developer, 1 project, may make projects'],
+        ['Developer, all projects', 'Developer, 1 project'],
+      ],
+      'two real changes, and the third request, which changed nothing, left no row'
+    )
+  })
+})

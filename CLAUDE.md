@@ -173,6 +173,7 @@ phases. D and E are not built:
 | **A** | The new CLI shape: `hobby setup`, `create project`, `auth`, `add`, mostly as stubs. Done |
 | **B** | Accounts: box-created admins only. Done |
 | **C** | The org, roles, CLI policy, default deny. Done |
+| **C+** | Permissions under the role templates (admin, developer, viewer, member), access limited to a list of projects, and a record of every change. Done |
 | **D** | The login provider, the portal, app access, the address adapters |
 | **E** | The CLI signs in as a person |
 
