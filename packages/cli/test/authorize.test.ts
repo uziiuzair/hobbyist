@@ -4,9 +4,10 @@
 
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { removePerson, setAdmin, setCliAccess } from '@hobby.sh/identity'
+import { HobbyError } from '@hobby.sh/core'
+import { DEVELOPER_DEFAULTS, MEMBER, removePerson, setAdmin, setCliAccess } from '@hobby.sh/identity'
 import { decide, type Caller } from '../src/daemon/studio/authorize.js'
-import type { RouteClass } from '../src/daemon/route-table.js'
+import type { RouteAccess } from '../src/daemon/route-table.js'
 import { issueToken } from '../src/daemon/studio/tokens.js'
 import { setOperatorPassword } from '../src/index.js'
 import { ADA, buildContextWithAdmin, buildOrgBox, DANA, OPERATOR_PASSWORD, SAM, send, signInAs, withNetworkListener } from './identity-helpers.js'
@@ -17,30 +18,41 @@ const account = { id: 'a', name: 'A', email: 'a@acme.test', isAdmin: false }
 const callers: Record<string, Caller> = {
   anonymous: { kind: 'anonymous' },
   boxOwner: { kind: 'box-owner' },
-  admin: { kind: 'account', account: { ...account, isAdmin: true }, role: 'admin' },
-  developer: { kind: 'account', account, role: 'developer' },
-  member: { kind: 'account', account, role: 'member' },
-  outsider: { kind: 'account', account, role: null },
+  admin: { kind: 'account', account: { ...account, isAdmin: true }, role: 'admin', access: { kind: 'everything' } },
+  developer: { kind: 'account', account, role: 'developer', access: { kind: 'assigned', assignment: DEVELOPER_DEFAULTS } },
+  member: { kind: 'account', account, role: 'member', access: { kind: 'assigned', assignment: MEMBER } },
+  outsider: { kind: 'account', account, role: null, access: { kind: 'none' } },
 }
 
-const expected: Record<RouteClass, Record<string, 'allow' | 401 | 403 | 404>> = {
+// One route of each kind: open, socket-only, about oneself, an admin's, and a
+// developer's.
+const routes: Record<string, RouteAccess> = {
+  open: { class: 'open' },
+  'socket-only': { class: 'socket-only' },
+  'signed-in': { class: 'signed-in' },
+  'people.manage': { class: 'guarded', permission: 'people.manage' },
+  'project.read': { class: 'guarded', permission: 'project.read', project: () => ({ id: 'p', missing: new HobbyError('project_not_found', 'x') }) },
+}
+
+const expected: Record<string, Record<string, 'allow' | 401 | 403 | 404>> = {
   open: { anonymous: 'allow', boxOwner: 'allow', admin: 'allow', developer: 'allow', member: 'allow', outsider: 'allow' },
   'socket-only': { anonymous: 401, boxOwner: 404, admin: 404, developer: 404, member: 404, outsider: 404 },
-  admin: { anonymous: 401, boxOwner: 'allow', admin: 'allow', developer: 403, member: 403, outsider: 403 },
-  developer: { anonymous: 401, boxOwner: 'allow', admin: 'allow', developer: 'allow', member: 403, outsider: 403 },
+  'signed-in': { anonymous: 401, boxOwner: 'allow', admin: 'allow', developer: 'allow', member: 'allow', outsider: 'allow' },
+  'people.manage': { anonymous: 401, boxOwner: 'allow', admin: 'allow', developer: 403, member: 403, outsider: 403 },
+  'project.read': { anonymous: 401, boxOwner: 'allow', admin: 'allow', developer: 'allow', member: 403, outsider: 403 },
 }
 
-for (const [cls, row] of Object.entries(expected)) {
+for (const [name, row] of Object.entries(expected)) {
   for (const [who, outcome] of Object.entries(row)) {
-    test(`decide: ${who} calling a ${cls} route is ${outcome}`, () => {
-      assert.equal(decide(cls as RouteClass, callers[who] as Caller), outcome)
+    test(`decide: ${who} calling a ${name} route is ${outcome}`, () => {
+      assert.equal(decide(routes[name] as RouteAccess, callers[who] as Caller, 'p'), outcome)
     })
   }
 }
 
 test('decide never allows the socket caller through the network gate', () => {
-  for (const cls of ['open', 'socket-only', 'admin', 'developer'] as const) {
-    assert.notEqual(decide(cls, { kind: 'socket' }), 'allow', cls)
+  for (const access of Object.values(routes)) {
+    assert.notEqual(decide(access, { kind: 'socket' }, 'p'), 'allow', access.class)
   }
 })
 

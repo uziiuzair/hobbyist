@@ -10,12 +10,12 @@ const never = async (): Promise<never> => {
   throw new Error('a route-table test never calls a handler')
 }
 
-function route(method: RouteDef['method'], pattern: string, cls: RouteDef['class'] = 'admin'): RouteDef {
-  return { method, pattern, class: cls, handler: never }
+function route(method: RouteDef['method'], pattern: string, open = false): RouteDef {
+  return { method, pattern, access: open ? { class: 'open' } : { class: 'guarded', permission: 'box.manage' }, handler: never }
 }
 
 const TABLE: RouteDef[] = [
-  route('GET', 'v1/health', 'open'),
+  route('GET', 'v1/health', true),
   route('GET', 'v1/projects'),
   route('POST', 'v1/projects'),
   route('GET', 'v1/projects/:name'),

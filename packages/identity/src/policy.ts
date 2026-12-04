@@ -12,6 +12,7 @@
 
 import { HobbyError } from '@hobby.sh/core'
 import type { Identity } from './identity.js'
+import { parseAssignment, type Assignment } from './access.js'
 import { cliEnabled } from './org.js'
 
 export interface CliPolicy {
@@ -41,4 +42,16 @@ export async function setCliAccess(identity: Identity, accountId: string, enable
   }
   const stored = JSON.stringify({ enabled, scope: { projects: 'all', actions: 'all' } })
   await ctx.internalAdapter.updateUser(accountId, { cliPolicy: stored })
+}
+
+// What a person holds: their role template and what narrows it (access.ts).
+// Stored in the same column CLI access always was, so a person set up before
+// permissions existed reads as today's developer, or as a member.
+export async function getAssignment(identity: Identity, accountId: string): Promise<Assignment> {
+  const ctx = await identity.auth.$context
+  const user = await ctx.adapter.findOne<{ id: string; cliPolicy?: string | null }>({
+    model: 'user',
+    where: [{ field: 'id', value: accountId }],
+  })
+  return parseAssignment(user?.cliPolicy)
 }

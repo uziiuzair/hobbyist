@@ -7,7 +7,7 @@
 // is an entry here with a class, and the gate on the network listener
 // (studio/authorize.ts) decides from the entry.
 //
-// `class` is a required field. That is the default-deny rule, made
+// `access` is a required field. That is the default-deny rule, made
 // structural: a route cannot be written without saying who may call it, so
 // there is no "forgot to classify" for a test to catch. A path that matches
 // no entry is treated by the gate as admin-only and then answers 404.
@@ -18,7 +18,8 @@
 
 import type { IncomingMessage } from 'node:http'
 import type { DaemonContext } from './context.js'
-import type { Account, Role } from '@hobby.sh/identity'
+import type { HobbyError } from '@hobby.sh/core'
+import type { Access, Account, Permission, Role } from '@hobby.sh/identity'
 
 // Who may call a route over the network. The unix socket is never asked: it
 // is the box owner, and may call everything.
@@ -26,17 +27,39 @@ import type { Account, Role } from '@hobby.sh/identity'
 //   open         anyone, signed in or not. Health, and nothing else.
 //   socket-only  nobody over the network, the box owner included. Whoever
 //                can call these owns the box, so they take a shell on it.
-//   admin        the box owner and admins.
-//   developer    those, and people an admin gave CLI access to.
-export type RouteClass = 'open' | 'socket-only' | 'admin' | 'developer'
-
-// What a route's answer or effect is, for the routes where that matters most.
-// Nothing reads these yet. They are here so that when CLI access narrows
-// (read-only, no secrets), the gate has something to key on.
+//   signed-in    anyone signed in, about themselves.
+//   guarded      whoever holds the named permission, on the project the
+//                request is about when the permission is about a project.
 //
-//   secrets    hands back credentials: connection strings, env values.
-//   runs-code  runs what the caller sent: SQL as superuser, a deploy.
-export type RouteSensitivity = 'secrets' | 'runs-code'
+// The permissions and what holds them are in @hobby.sh/identity (access.ts).
+// A route cannot be written without an `access`, which is the default-deny
+// rule made structural. A path that matches no route is treated by the gate
+// as needing a permission only an admin holds, and then answers 404.
+export type RouteAccess =
+  | { class: 'open' }
+  | { class: 'socket-only' }
+  | { class: 'signed-in' }
+  | {
+      class: 'guarded'
+      permission: Permission
+      // How to find the project this request is about. Required when the
+      // permission is about a project, unless acrossProjects is set.
+      project?: ProjectFinder
+      // For a route that spans projects (the project list). The gate lets
+      // through anyone who holds the permission on any project, and the
+      // handler shows them only what is theirs.
+      acrossProjects?: true
+    }
+
+// Finds the project a request is about. `id` is null when it cannot be
+// found. `missing` is the error the route's own handler raises when the
+// thing does not exist: the gate answers with it for a project that is not
+// the caller's, so "not yours" and "no such thing" are the same answer and a
+// name cannot be probed.
+export type ProjectFinder = (
+  ctx: DaemonContext,
+  params: Record<string, string>
+) => Promise<{ id: string | null; missing: HobbyError }> | { id: string | null; missing: HobbyError }
 
 export interface RouteResult {
   status: number
@@ -48,12 +71,11 @@ export interface RouteDef {
   // Normalized segments joined by '/', with ':name' for a parameter:
   // 'v1/projects/:name/resources'. No leading slash.
   pattern: string
-  class: RouteClass
-  // For the one kind of route whose class depends on how it is called
-  // (eject is a developer's, eject with release=true is an admin's). When
-  // this returns true the route is treated as admin for that request.
-  adminWhen?: (url: URL) => boolean
-  sensitive?: RouteSensitivity
+  access: RouteAccess
+  // For the one kind of route whose access depends on how it is called
+  // (eject needs secrets.read, eject with release=true needs box.manage).
+  // Returns the access for this request, or null to use `access`.
+  accessFor?: (url: URL) => RouteAccess | null
   // params are the ':name' segments, already URI-decoded.
   handler: (ctx: DaemonContext, req: IncomingMessage, params: Record<string, string>, url: URL) => Promise<RouteResult> | RouteResult
 }
@@ -101,9 +123,9 @@ export function matchRoute(routes: readonly RouteDef[], method: string, segments
   return null
 }
 
-// The class the gate should use for this request.
-export function effectiveClass(route: RouteDef, url: URL): RouteClass {
-  return route.adminWhen?.(url) === true ? 'admin' : route.class
+// The access the gate should use for this request.
+export function accessOf(route: RouteDef, url: URL): RouteAccess {
+  return route.accessFor?.(url) ?? route.access
 }
 
 // A concrete path for a pattern, for tests that walk the table.
@@ -152,11 +174,13 @@ export function findOverlaps(routes: readonly RouteDef[]): string[] {
 //   box-owner  the network, with the box password or a token made with it.
 //   account    the network, a person. `role` is null for an account that is
 //              in no org and is not an admin, which is allowed nothing.
+//              `access` is what they hold, read from the database for this
+//              request.
 export type Caller =
   | { kind: 'socket' }
   | { kind: 'anonymous' }
   | { kind: 'box-owner' }
-  | { kind: 'account'; account: Account; role: Role | null }
+  | { kind: 'account'; account: Account; role: Role | null; access: Access }
 
 const callers = new WeakMap<IncomingMessage, Caller>()
 

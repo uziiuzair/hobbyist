@@ -1,0 +1,108 @@
+# What each control-plane route needs
+
+Status: RATIFIED
+Date:   2026-12-04
+
+Supersedes `2026-12-02-route-classification.md`. The design is
+`docs/superpowers/specs/2026-12-04-permissions-roles-and-scope-design.md`.
+
+The source of truth is `ROUTES` in `packages/cli/src/daemon/routes.ts`. This
+page is a copy for reading, and `packages/cli/test/route-permissions.test.ts`
+fails when the two disagree. The same test holds a frozen copy of what each
+route's class was before permissions, and proves every route still decides
+the same way for every kind of caller there was then.
+
+## How to read it
+
+Over the network. The unix socket is never asked: it is the box owner.
+
+| Needs | Who may call it |
+|---|---|
+| open | Anyone, signed in or not |
+| socket-only | Nobody over the network. Signed in, the answer is 404, as for a route that does not exist. Not signed in, 401 |
+| a permission | The box owner and admins. Anyone else who holds that permission, and for a permission about a project, on a project in their list |
+
+A project that is not in a person's list answers 404, in the words the route
+uses for a project that does not exist. A path that matches no route is
+treated as needing `box.manage`, and then answers 404.
+
+The permissions, what each covers, and which cannot be contained are in
+`packages/identity/src/access.ts` (`PERMISSIONS`).
+
+## The routes
+
+| Route | Needs |
+|---|---|
+| `GET /v1/health` | open |
+| `GET /v1/version` | `box.read` |
+| `POST /v1/identity/admins` | socket-only |
+| `POST /v1/identity/admins/password` | socket-only |
+| `POST /v1/identity/admins/role` | socket-only |
+| `GET /v1/org` | `people.read` |
+| `POST /v1/org` | socket-only |
+| `GET /v1/people` | `people.read` |
+| `POST /v1/people` | `people.manage` |
+| `POST /v1/people/:id/admin` | `admins.manage` |
+| `POST /v1/people/:id/cli-access` | `people.manage` |
+| `POST /v1/people/:id/reset-password` | `people.manage` |
+| `DELETE /v1/people/:id` | `people.manage` |
+| `POST /v1/import` | `box.manage` |
+| `GET /v1/preflight` | `box.read` |
+| `GET /v1/projects` | `project.read` |
+| `POST /v1/projects` | `project.create` |
+| `GET /v1/projects/:name` | `project.read` |
+| `DELETE /v1/projects/:name` | `project.delete` |
+| `POST /v1/projects/:name/resources` | `resource.manage` |
+| `GET /v1/projects/:name/crons` | `project.read` |
+| `GET /v1/projects/:name/allowlist` | `box.manage` |
+| `POST /v1/projects/:name/allowlist` | `box.manage` |
+| `DELETE /v1/projects/:name/allowlist` | `box.manage` |
+| `POST /v1/projects/:name/sleep-policy` | `box.manage` |
+| `POST /v1/projects/:name/branch` | `data.branch` |
+| `POST /v1/projects/:name/reset` | `data.branch` |
+| `POST /v1/projects/:name/expiry` | `data.branch` |
+| `POST /v1/projects/:name/diff` | `data.branch` |
+| `POST /v1/projects/:name/eject` | `secrets.read`, `box.manage` with release=true |
+| `POST /v1/projects/:name/adopt` | `box.manage` |
+| `GET /v1/projects/:name/queues` | `project.read` |
+| `POST /v1/projects/:name/snapshots` | `data.branch` |
+| `GET /v1/projects/:name/snapshots` | `project.read` |
+| `DELETE /v1/snapshots/:id` | `data.branch` |
+| `POST /v1/snapshots/:id/restore` | `data.branch` |
+| `GET /v1/resources/:id` | `project.read` |
+| `DELETE /v1/resources/:id` | `resource.manage` |
+| `POST /v1/resources/:id/start` | `resource.manage` |
+| `POST /v1/resources/:id/stop` | `resource.manage` |
+| `GET /v1/resources/:id/connection` | `secrets.read` |
+| `GET /v1/resources/:id/logs` | `secrets.read` |
+| `POST /v1/resources/:id/query` | `database.query` |
+| `GET /v1/resources/:id/extensions` | `project.read` |
+| `POST /v1/resources/:id/extensions` | `resource.manage` |
+| `GET /v1/resources/:id/settings` | `project.read` |
+| `POST /v1/resources/:id/settings` | `resource.manage` |
+| `POST /v1/resources/:id/deploy` | `app.deploy` |
+| `POST /v1/resources/:id/env` | `secrets.read` |
+| `GET /v1/resources/:id/queue/messages` | `project.read` |
+| `POST /v1/resources/:id/queue/messages` | `queue.write` |
+| `DELETE /v1/resources/:id/queue/messages` | `queue.write` |
+| `POST /v1/resources/:id/queue/retention` | `resource.manage` |
+
+## Checks that live inside a handler
+
+Three things a permission on a route cannot say, in
+`packages/cli/src/daemon/routes.ts`:
+
+- `refuseServerPathForDeveloper`: only an admin may have the daemon build
+  from a folder on the server.
+- `refuseSleepPolicyForDeveloper`: only an admin may choose how long a
+  project stays awake while creating it.
+- `requireAdminAccount`: making, unmaking and removing an admin needs an
+  admin signed in with their own account, not the box password or a token.
+
+## What is outside this table
+
+The Studio routes (`/studio/login`, `/studio/logout`, `/studio/session`,
+`/studio/token`), `/identity/sign-in/email`, `/identity/set-password`, the
+Studio bundle, and everything that is not on this listener at all: the
+Postgres proxy, the HTTP wake router, the queue endpoint, the TLS ask path
+and MCP.

@@ -1,6 +1,6 @@
 # Who may call each control-plane route
 
-Status: RATIFIED
+Status: SUPERSEDED BY 2026-12-04-route-permissions.md
 Date:   2026-12-02
 
 The classification section 10.4 of

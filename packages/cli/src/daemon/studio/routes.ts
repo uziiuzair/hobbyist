@@ -27,7 +27,7 @@ import { timingSafeEqual } from 'node:crypto'
 import { accountCookieCandidates, clearAccountCookie, getOrg, redeemLink, signInWithPassword, signOut, whoIs, type Account } from '@hobby.sh/identity'
 import type { Principal } from './principal.js'
 import { callerFor, decide } from './authorize.js'
-import { effectiveClass, matchRoute, setCaller, type RouteClass } from '../route-table.js'
+import { accessOf, matchRoute, setCaller, type RouteAccess } from '../route-table.js'
 import { ROUTES } from '../routes.js'
 import { issueToken, readBearerToken, verifyToken } from './tokens.js'
 import { DUMMY_CREDENTIAL_HASH, LoginThrottle, MIN_PASSWORD_LENGTH, ThrottledError, readOperatorCredential, verifyPassword } from './auth.js'
@@ -578,6 +578,10 @@ export function mountStudioRoutes(app: Router, ctx: DaemonContext): void {
 // plane (/v1/...) is not in this list: who may call each of its routes is in
 // the route table (../routes.ts, ROUTES), and the gate in handle() below
 // asks studio/authorize.ts.
+// What a path that matches no route is asked about: a permission nobody but
+// an admin and the box owner holds.
+const UNKNOWN_ROUTE: RouteAccess = { class: 'guarded', permission: 'box.manage' }
+
 const UNAUTHENTICATED_PATHS = new Set(['studio/login', 'studio/logout', 'studio/session', 'studio/token'])
 
 // One gate for two credentials (ADR 0018). A browser presents the session
@@ -1029,11 +1033,12 @@ async function handle(
 
   // The control plane. Which route is this, by the same normalized segments
   // the dispatcher will match on, and so the same answer. A path that matches
-  // nothing is treated as an admin route: it will be a 404 for whoever is
-  // allowed that far, and says nothing to anyone else.
+  // nothing is treated as needing a permission only an admin holds: it will
+  // be a 404 for whoever is allowed that far, and says nothing to anyone
+  // else.
   const url = new URL(req.url ?? '/', 'http://localhost')
   const found = matchRoute(ROUTES, req.method ?? 'GET', segments)
-  const cls: RouteClass = found === null ? 'admin' : effectiveClass(found.route, url)
+  const access: RouteAccess = found === null ? UNKNOWN_ROUTE : accessOf(found.route, url)
   // The same words, and the same hint, the control plane gives for a route
   // it does not have, so a socket-only route looks like no route at all.
   const notFound = (): void => {
@@ -1046,7 +1051,7 @@ async function handle(
     })
   }
 
-  if (cls === 'open') {
+  if (access.class === 'open') {
     next(req, res)
     return
   }
@@ -1064,7 +1069,28 @@ async function handle(
     return
   }
   const caller = await callerFor(ctx, principal)
-  const decision = decide(cls, caller)
+
+  // The project this request is about, when its permission is about one.
+  // Looked up only for a signed-in caller, so a stranger cannot make the
+  // daemon read anything.
+  let projectId: string | null = null
+  let missing: HobbyError | null = null
+  if (found !== null && access.class === 'guarded' && access.project !== undefined && caller.kind !== 'anonymous') {
+    try {
+      const params: Record<string, string> = {}
+      for (const [key, value] of Object.entries(found.params)) {
+        params[key] = decodeURIComponent(value)
+      }
+      const looked = await access.project(ctx, params)
+      projectId = looked.id
+      missing = looked.missing
+    } catch {
+      // A parameter that cannot be decoded names nothing.
+      projectId = null
+    }
+  }
+
+  const decision = decide(access, caller, projectId)
   if (decision === 401) {
     sendJson(res, 401, { error: { code: 'unauthorized', message: 'authentication required' } })
     return
@@ -1074,12 +1100,18 @@ async function handle(
       error: {
         code: 'forbidden',
         message: 'you are signed in, but not allowed to do that',
-        hint: 'an admin of this box decides who may use the CLI and Studio',
+        hint: 'an admin of this box decides who may do what',
       },
     })
     return
   }
   if (decision === 404) {
+    // On a guarded route: a project that is not the caller's. Answered as
+    // the route's own handler answers for one that does not exist.
+    if (access.class === 'guarded' && missing !== null) {
+      sendJson(res, missing.httpStatus, missing.toWire())
+      return
+    }
     notFound()
     return
   }

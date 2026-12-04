@@ -9,7 +9,7 @@
 // a wire-shaped error response, so every route gets identical error
 // handling for free and none of them can accidentally diverge from it.
 
-import { callerOf, matchRoute, type RouteDef, type RouteResult } from './route-table.js'
+import { callerOf, matchRoute, type ProjectFinder, type RouteAccess, type RouteDef, type RouteResult } from './route-table.js'
 import {
   addPerson,
   assertAdminInput,
@@ -18,6 +18,7 @@ import {
   createOrg,
   getOrg,
   listPeople,
+  type Permission,
   removePerson,
   resetPassword,
   roleOf,
@@ -3034,20 +3035,56 @@ function refuseServerPathForDeveloper(req: IncomingMessage, hasSource: boolean):
   }
 }
 
+// --- who may call what -------------------------------------------------------
+
+function guard(permission: Permission, project?: ProjectFinder): RouteAccess {
+  return project === undefined ? { class: 'guarded', permission } : { class: 'guarded', permission, project }
+}
+
+// The three ways a route names its project. Each returns the error its own
+// handlers raise for a thing that does not exist (see ProjectFinder).
+const byName: ProjectFinder = (ctx, params) => ({
+  id: ctx.store.getProjectByName(params['name'] as string)?.id ?? null,
+  missing: new HobbyError('project_not_found', `no project named ${params['name']}`),
+})
+
+// The snapshot routes under a project raise the same error with a hint.
+const byNameForSnapshots: ProjectFinder = (ctx, params) => ({
+  id: ctx.store.getProjectByName(params['name'] as string)?.id ?? null,
+  missing: new HobbyError('project_not_found', `no project named ${params['name']}`, 'run `hobby ls` to see what exists'),
+})
+
+const byResource: ProjectFinder = (ctx, params) => ({
+  id: ctx.store.getResource(params['id'] as string)?.projectId ?? null,
+  missing: new HobbyError('resource_not_found', `no resource with id ${params['id']}`),
+})
+
+// A snapshot is filed under its project's name and outlives the project. If
+// the project is gone it belongs to nobody's list, and only someone with
+// every project may touch it.
+const bySnapshot: ProjectFinder = async (ctx, params) => {
+  const found = await findSnapshot(ctx, params['id'] as string)
+  return {
+    id: found === null ? null : (ctx.store.getProjectByName(found.project)?.id ?? null),
+    missing: new HobbyError('resource_not_found', `no snapshot ${params['id']}`, 'run `hobby snapshot ls <project>`'),
+  }
+}
+
 // Every route the control plane serves, in one list (route-table.ts explains
 // why it is a list). The order is the order the old if-chain tried them in,
 // and it does not matter: route-table.test.ts and
 // route-classification.test.ts require that no two entries can match the same
 // request.
 //
-// `class` says who may call a route over the network. It is read by the gate
-// on the network listener (studio/authorize.ts) and by nothing here: the unix
+// `access` says who may call a route over the network: the permission it
+// needs and how to find the project it is about. It is read by the gate on
+// the network listener (studio/authorize.ts) and by nothing here: the unix
 // socket serves every entry to whoever can open it.
 export const ROUTES: readonly RouteDef[] = [
   {
     method: 'GET',
     pattern: 'v1/health',
-    class: 'open',
+    access: { class: 'open' },
     // With the proxy as its own process, its supervisor's state too
     // (proxy-supervisor.ts): `failed` after a crash loop it gave up on, when
     // every database is unreachable, which makes the daemon `degraded`. Only
@@ -3069,7 +3106,7 @@ export const ROUTES: readonly RouteDef[] = [
     // reads it over the unix socket or an authenticated remote (ADR 0018).
     method: 'GET',
     pattern: 'v1/version',
-    class: 'admin',
+    access: guard('box.read'),
     handler: () => ({ status: 200, body: { version: CLI_VERSION } }),
   },
   {
@@ -3082,7 +3119,7 @@ export const ROUTES: readonly RouteDef[] = [
     // The password arrives in the body and nothing here logs or echoes it.
     method: 'POST',
     pattern: 'v1/identity/admins',
-    class: 'socket-only',
+    access: { class: 'socket-only' },
     handler: async (ctx, req) => {
       const body = await readJsonBody(req)
       const name = isRecord(body) ? body['name'] : undefined
@@ -3104,7 +3141,7 @@ export const ROUTES: readonly RouteDef[] = [
     // creating one is.
     method: 'POST',
     pattern: 'v1/identity/admins/password',
-    class: 'socket-only',
+    access: { class: 'socket-only' },
     handler: async (ctx, req) => {
       const body = await readJsonBody(req)
       const email = isRecord(body) ? body['email'] : undefined
@@ -3124,7 +3161,7 @@ export const ROUTES: readonly RouteDef[] = [
     // only admin has left, or nobody can sign in. Socket-only.
     method: 'POST',
     pattern: 'v1/identity/admins/role',
-    class: 'socket-only',
+    access: { class: 'socket-only' },
     handler: async (ctx, req) => {
       const body = await readJsonBody(req)
       const email = isRecord(body) ? body['email'] : undefined
@@ -3144,7 +3181,7 @@ export const ROUTES: readonly RouteDef[] = [
     // before `hobby create org`, over the socket.
     method: 'GET',
     pattern: 'v1/org',
-    class: 'admin',
+    access: guard('people.read'),
     handler: async (ctx) => {
       if (ctx.identity === undefined) {
         return { status: 200, body: { org: null, admins: 0 } }
@@ -3158,7 +3195,7 @@ export const ROUTES: readonly RouteDef[] = [
     // this build.
     method: 'POST',
     pattern: 'v1/org',
-    class: 'socket-only',
+    access: { class: 'socket-only' },
     handler: async (ctx, req) => {
       const body = await readJsonBody(req)
       const name = isRecord(body) ? body['name'] : undefined
@@ -3171,7 +3208,7 @@ export const ROUTES: readonly RouteDef[] = [
   {
     method: 'GET',
     pattern: 'v1/people',
-    class: 'admin',
+    access: guard('people.read'),
     handler: async (ctx) => ({ status: 200, body: { people: await listPeople(await requireOrgIdentity(ctx)) } }),
   },
   {
@@ -3179,7 +3216,7 @@ export const ROUTES: readonly RouteDef[] = [
     // password. The link is in this response and nowhere else, ever.
     method: 'POST',
     pattern: 'v1/people',
-    class: 'admin',
+    access: guard('people.manage'),
     handler: async (ctx, req) => {
       const body = await readJsonBody(req)
       const name = isRecord(body) ? body['name'] : undefined
@@ -3196,7 +3233,7 @@ export const ROUTES: readonly RouteDef[] = [
     // over the network: see requireAdminAccount.
     method: 'POST',
     pattern: 'v1/people/:id/admin',
-    class: 'admin',
+    access: guard('admins.manage'),
     handler: async (ctx, req, { id }) => {
       requireAdminAccount(req, 'Making or unmaking an admin')
       const body = await readJsonBody(req)
@@ -3213,7 +3250,7 @@ export const ROUTES: readonly RouteDef[] = [
     // code execution on this machine, and the screen that calls this says so.
     method: 'POST',
     pattern: 'v1/people/:id/cli-access',
-    class: 'admin',
+    access: guard('people.manage'),
     handler: async (ctx, req, { id }) => {
       const body = await readJsonBody(req)
       const enabled = isRecord(body) ? body['enabled'] : undefined
@@ -3227,7 +3264,7 @@ export const ROUTES: readonly RouteDef[] = [
   {
     method: 'POST',
     pattern: 'v1/people/:id/reset-password',
-    class: 'admin',
+    access: guard('people.manage'),
     handler: async (ctx, req, { id }) => {
       const caller = callerOf(req)
       const link = await resetPassword(await requireOrgIdentity(ctx), caller.kind === 'account' ? caller.account : null, id as string)
@@ -3237,7 +3274,7 @@ export const ROUTES: readonly RouteDef[] = [
   {
     method: 'DELETE',
     pattern: 'v1/people/:id',
-    class: 'admin',
+    access: guard('people.manage'),
     handler: async (ctx, req, { id }) => {
       const identity = await requireOrgIdentity(ctx)
       // Removing an admin is unmaking one by another name.
@@ -3259,7 +3296,7 @@ export const ROUTES: readonly RouteDef[] = [
     // (design 17.1).
     method: 'POST',
     pattern: 'v1/import',
-    class: 'admin',
+    access: guard('box.manage'),
     handler: async (ctx, req) => {
       const request = readImportRequest(await readJsonBody(req))
       return { status: 200, body: { import: await runImport(ctx, request, { deleteProject }) } }
@@ -3268,7 +3305,7 @@ export const ROUTES: readonly RouteDef[] = [
   {
     method: 'GET',
     pattern: 'v1/preflight',
-    class: 'admin',
+    access: guard('box.read'),
     handler: async (ctx) => ({ status: 200, body: await runPreflight(ctx) }),
   },
 
@@ -3281,7 +3318,7 @@ export const ROUTES: readonly RouteDef[] = [
     // guessing from its own config, which may not match (issue #110).
     method: 'GET',
     pattern: 'v1/projects',
-    class: 'developer',
+    access: { class: 'guarded', permission: 'project.read', acrossProjects: true },
     handler: (ctx) => ({
       status: 200,
       body: { projects: ctx.store.listProjects(), defaultSleepAfterSeconds: ctx.config.sleepAfterSeconds },
@@ -3290,27 +3327,26 @@ export const ROUTES: readonly RouteDef[] = [
   {
     method: 'POST',
     pattern: 'v1/projects',
-    class: 'developer',
+    access: guard('project.create'),
     handler: async (ctx, req) => ({ status: 201, body: { project: await createProjectRoute(ctx, req) } }),
   },
   {
     method: 'GET',
     pattern: 'v1/projects/:name',
-    class: 'developer',
+    access: guard('project.read', byName),
     handler: (ctx, _req, { name }) => getProjectRoute(ctx, name as string),
   },
   {
     method: 'DELETE',
     pattern: 'v1/projects/:name',
-    class: 'developer',
+    access: guard('project.delete', byName),
     handler: (ctx, _req, { name }) => deleteProjectRoute(ctx, name as string),
   },
   {
     // Creating an app or a worker builds and runs it in the same call.
     method: 'POST',
     pattern: 'v1/projects/:name/resources',
-    class: 'developer',
-    sensitive: 'runs-code',
+    access: guard('resource.manage', byName),
     handler: async (ctx, req, { name }) => {
       const created = await createResourceRoute(ctx, req, name as string)
       const url = publicUrl(ctx, created.resource)
@@ -3331,7 +3367,7 @@ export const ROUTES: readonly RouteDef[] = [
     // itself is not driven through the API.
     method: 'GET',
     pattern: 'v1/projects/:name/crons',
-    class: 'developer',
+    access: guard('project.read', byName),
     handler: (ctx, _req, { name }) => {
       getProjectByNameOrThrow(ctx, name as string)
       return { status: 200, body: { crons: listCrons(ctx, name as string) } }
@@ -3342,19 +3378,19 @@ export const ROUTES: readonly RouteDef[] = [
     // through the proxy. Admin: it is a network control, not project work.
     method: 'GET',
     pattern: 'v1/projects/:name/allowlist',
-    class: 'admin',
+    access: guard('box.manage'),
     handler: (ctx, _req, { name }) => ({ status: 200, body: { project: getProjectByNameOrThrow(ctx, name as string) } }),
   },
   {
     method: 'POST',
     pattern: 'v1/projects/:name/allowlist',
-    class: 'admin',
+    access: guard('box.manage'),
     handler: (ctx, req, { name }) => setAllowlistRoute(ctx, req, name as string),
   },
   {
     method: 'DELETE',
     pattern: 'v1/projects/:name/allowlist',
-    class: 'admin',
+    access: guard('box.manage'),
     handler: (ctx, _req, { name }) => {
       const project = getProjectByNameOrThrow(ctx, name as string)
       ctx.store.setProjectAllowlist(project.id, null)
@@ -3365,31 +3401,31 @@ export const ROUTES: readonly RouteDef[] = [
     // Admin: pinning a project awake spends the box's memory for everyone.
     method: 'POST',
     pattern: 'v1/projects/:name/sleep-policy',
-    class: 'admin',
+    access: guard('box.manage'),
     handler: (ctx, req, { name }) => setSleepPolicyRoute(ctx, req, name as string),
   },
   {
     method: 'POST',
     pattern: 'v1/projects/:name/branch',
-    class: 'developer',
+    access: guard('data.branch', byName),
     handler: (ctx, req, { name }) => branchProjectRoute(ctx, req, name as string),
   },
   {
     method: 'POST',
     pattern: 'v1/projects/:name/reset',
-    class: 'developer',
+    access: guard('data.branch', byName),
     handler: (ctx, req, { name }) => resetBranchRoute(ctx, req, name as string),
   },
   {
     method: 'POST',
     pattern: 'v1/projects/:name/expiry',
-    class: 'developer',
+    access: guard('data.branch', byName),
     handler: (ctx, req, { name }) => setExpiryRoute(ctx, req, name as string),
   },
   {
     method: 'POST',
     pattern: 'v1/projects/:name/diff',
-    class: 'developer',
+    access: guard('data.branch', byName),
     handler: (ctx, req, { name }) => diffSchemasRoute(ctx, req, name as string),
   },
   {
@@ -3399,33 +3435,32 @@ export const ROUTES: readonly RouteDef[] = [
     // of a verb is never the one a bare request gets.
     method: 'POST',
     pattern: 'v1/projects/:name/eject',
-    class: 'developer',
-    adminWhen: (url) => url.searchParams.get('release') === 'true',
-    sensitive: 'secrets',
+    access: guard('secrets.read', byName),
+    accessFor: (url) => (url.searchParams.get('release') === 'true' ? guard('box.manage') : null),
     handler: (ctx, _req, { name }, url) => ejectRoute(ctx, name as string, url.searchParams.get('release') === 'true'),
   },
   {
     method: 'POST',
     pattern: 'v1/projects/:name/adopt',
-    class: 'admin',
+    access: guard('box.manage'),
     handler: (ctx, _req, { name }) => adoptRoute(ctx, name as string),
   },
   {
     method: 'GET',
     pattern: 'v1/projects/:name/queues',
-    class: 'developer',
+    access: guard('project.read', byName),
     handler: (ctx, _req, { name }) => listQueuesRoute(ctx, name as string),
   },
   {
     method: 'POST',
     pattern: 'v1/projects/:name/snapshots',
-    class: 'developer',
+    access: guard('data.branch', byNameForSnapshots),
     handler: (ctx, req, { name }) => takeSnapshotRoute(ctx, req, name as string),
   },
   {
     method: 'GET',
     pattern: 'v1/projects/:name/snapshots',
-    class: 'developer',
+    access: guard('project.read', byNameForSnapshots),
     handler: (ctx, _req, { name }) => listSnapshotsRoute(ctx, name as string),
   },
 
@@ -3438,13 +3473,13 @@ export const ROUTES: readonly RouteDef[] = [
   {
     method: 'DELETE',
     pattern: 'v1/snapshots/:id',
-    class: 'developer',
+    access: guard('data.branch', bySnapshot),
     handler: (ctx, _req, { id }) => deleteSnapshotRoute(ctx, id as string),
   },
   {
     method: 'POST',
     pattern: 'v1/snapshots/:id/restore',
-    class: 'developer',
+    access: guard('data.branch', bySnapshot),
     handler: (ctx, req, { id }) => restoreSnapshotRoute(ctx, req, id as string),
   },
 
@@ -3453,7 +3488,7 @@ export const ROUTES: readonly RouteDef[] = [
   {
     method: 'GET',
     pattern: 'v1/resources/:id',
-    class: 'developer',
+    access: guard('project.read', byResource),
     handler: async (ctx, _req, { id }) => ({
       status: 200,
       body: { resource: await toWireResource(ctx, getResourceOrThrow(ctx, id as string)) },
@@ -3462,83 +3497,78 @@ export const ROUTES: readonly RouteDef[] = [
   {
     method: 'DELETE',
     pattern: 'v1/resources/:id',
-    class: 'developer',
+    access: guard('resource.manage', byResource),
     handler: (ctx, _req, { id }) => destroyResourceRoute(ctx, id as string),
   },
   {
     method: 'POST',
     pattern: 'v1/resources/:id/start',
-    class: 'developer',
+    access: guard('resource.manage', byResource),
     handler: (ctx, _req, { id }) => startResourceRoute(ctx, id as string),
   },
   {
     method: 'POST',
     pattern: 'v1/resources/:id/stop',
-    class: 'developer',
+    access: guard('resource.manage', byResource),
     handler: (ctx, req, { id }) => stopResourceRoute(ctx, req, id as string),
   },
   {
     // A connection string, password included.
     method: 'GET',
     pattern: 'v1/resources/:id/connection',
-    class: 'developer',
-    sensitive: 'secrets',
+    access: guard('secrets.read', byResource),
     handler: (ctx, _req, { id }) => connectionRoute(ctx, id as string),
   },
   {
     // Logs print whatever the program printed, which is often a secret.
     method: 'GET',
     pattern: 'v1/resources/:id/logs',
-    class: 'developer',
-    sensitive: 'secrets',
+    access: guard('secrets.read', byResource),
     handler: (ctx, _req, { id }, url) => logsRoute(ctx, id as string, url),
   },
   {
     // SQL, as a Postgres superuser.
     method: 'POST',
     pattern: 'v1/resources/:id/query',
-    class: 'developer',
-    sensitive: 'runs-code',
+    access: guard('database.query', byResource),
     handler: (ctx, req, { id }) => queryRoute(ctx, req, id as string),
   },
   {
     method: 'GET',
     pattern: 'v1/resources/:id/extensions',
-    class: 'developer',
+    access: guard('project.read', byResource),
     handler: (ctx, _req, { id }) => getExtensionsRoute(ctx, id as string),
   },
   {
     method: 'POST',
     pattern: 'v1/resources/:id/extensions',
-    class: 'developer',
+    access: guard('resource.manage', byResource),
     handler: (ctx, req, { id }) => setExtensionsRoute(ctx, req, id as string),
   },
   {
     method: 'GET',
     pattern: 'v1/resources/:id/settings',
-    class: 'developer',
+    access: guard('project.read', byResource),
     handler: (ctx, _req, { id }) => getSettingsRoute(ctx, id as string),
   },
   {
     method: 'POST',
     pattern: 'v1/resources/:id/settings',
-    class: 'developer',
+    access: guard('resource.manage', byResource),
     handler: (ctx, req, { id }) => setSettingsRoute(ctx, req, id as string),
   },
   {
     // Builds and runs the caller's code on this machine.
     method: 'POST',
     pattern: 'v1/resources/:id/deploy',
-    class: 'developer',
-    sensitive: 'runs-code',
+    access: guard('app.deploy', byResource),
     handler: (ctx, req, { id }) => deployResourceRoute(ctx, req, id as string),
   },
   {
     // Sets env values, and answers with the names it holds.
     method: 'POST',
     pattern: 'v1/resources/:id/env',
-    class: 'developer',
-    sensitive: 'secrets',
+    access: guard('secrets.read', byResource),
     handler: (ctx, req, { id }) => envRoute(ctx, req, id as string),
   },
 
@@ -3551,25 +3581,25 @@ export const ROUTES: readonly RouteDef[] = [
   {
     method: 'GET',
     pattern: 'v1/resources/:id/queue/messages',
-    class: 'developer',
+    access: guard('project.read', byResource),
     handler: (ctx, _req, { id }, url) => peekQueueRoute(ctx, id as string, url),
   },
   {
     method: 'POST',
     pattern: 'v1/resources/:id/queue/messages',
-    class: 'developer',
+    access: guard('queue.write', byResource),
     handler: (ctx, req, { id }) => enqueueRoute(ctx, req, id as string),
   },
   {
     method: 'DELETE',
     pattern: 'v1/resources/:id/queue/messages',
-    class: 'developer',
+    access: guard('queue.write', byResource),
     handler: (ctx, _req, { id }) => purgeQueueRoute(ctx, id as string),
   },
   {
     method: 'POST',
     pattern: 'v1/resources/:id/queue/retention',
-    class: 'developer',
+    access: guard('resource.manage', byResource),
     handler: (ctx, req, { id }) => setRetentionRoute(ctx, req, id as string),
   },
 ]
