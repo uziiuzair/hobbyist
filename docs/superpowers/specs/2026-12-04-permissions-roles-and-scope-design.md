@@ -1,6 +1,6 @@
 # Permissions, roles and scope
 
-Status: PROPOSED, for Uzair to approve
+Status: RATIFIED
 Date:   2026-12-04
 
 Extends ADR 0026 and
@@ -276,12 +276,18 @@ chooses to.
 - How a route finds its project for resources and snapshots.
 - Wording in Studio, within the rule in section 6.
 
-## 10. For Uzair to decide before the plan
+## 10. Approved by Uzair, 2026-12-04
 
-1. **A read-only template.** A developer with both switches off can still
-   create, stop and delete things. A fourth template, "Viewer" (read only),
-   is the one most companies ask for first, and it is fully contained. You
-   said the templated roles stay, so it is not in this design. Add it?
-2. **The record of changes** (5.6): in this project, or later?
-3. **The Access column wording** in 5.5: is that the level of detail you
-   want on the list, with the rest in the dialog?
+He approved this design without answering the three questions that stood
+here, so each took the recommended answer. They are Claude's calls, made on
+his approval, and his to reverse:
+
+1. **A read-only template, Viewer, is added.** It holds `project.read` and
+   nothing else: no secrets, no code, no changes. It takes the same project
+   list a developer does. It is the one template that is contained with no
+   switches to remember.
+2. **The record of changes (5.6) is in this project**, as the last step.
+3. **The Access column** reads as in 5.5, with the detail in the dialog.
+
+The plan is
+`docs/superpowers/plans/2026-12-04-permissions-roles-and-scope.md`.
