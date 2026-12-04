@@ -11,6 +11,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { HobbyError } from '@hobby.sh/core'
+import { parseAssignment } from './access.js'
 import type { Identity } from './identity.js'
 
 export interface Org {
@@ -26,13 +27,14 @@ export interface Org {
 //   developer  may use the CLI and Studio: an admin switched that on for
 //              them. This is code execution on the box, and is labelled so
 //              wherever it is granted.
+//   viewer     may read the projects they were given, and change nothing.
 //   member     may open the apps they were given, and nothing in the control
 //              plane.
 //
-// Derived, not stored as one field: admin is a flag on the account,
-// developer is CLI access being on, member is everyone else in the org. So
-// taking CLI access away is one write, and the next request sees it.
-export type Role = 'admin' | 'developer' | 'member'
+// Admin is a flag on the account. The rest is the template in the person's
+// assignment (access.ts), read from the database each time it is asked, so
+// a change is one write and the next request sees it.
+export type Role = 'admin' | 'developer' | 'viewer' | 'member'
 
 const MAX_ORG_NAME_LENGTH = 80
 
@@ -126,19 +128,5 @@ export async function roleOf(identity: Identity, accountId: string): Promise<Rol
   if (Boolean(user.isAdmin)) {
     return 'admin'
   }
-  return cliEnabled(user.cliPolicy) ? 'developer' : 'member'
-}
-
-// Reads the stored CLI policy (policy.ts) far enough to answer one question.
-// Anything missing or unreadable is off.
-export function cliEnabled(stored: string | null | undefined): boolean {
-  if (typeof stored !== 'string' || stored === '') {
-    return false
-  }
-  try {
-    const parsed: unknown = JSON.parse(stored)
-    return typeof parsed === 'object' && parsed !== null && (parsed as { enabled?: unknown }).enabled === true
-  } catch {
-    return false
-  }
+  return parseAssignment(user.cliPolicy).role
 }

@@ -18,6 +18,17 @@ import {
   createOrg,
   getOrg,
   listPeople,
+  type Access,
+  addProjectToAssignment,
+  assertAssignment,
+  type Assignment,
+  can,
+  canSeeProject,
+  describeAccess,
+  permissionInfo,
+  permissionsOf,
+  setAssignment,
+  dropProjectEverywhere,
   type Permission,
   removePerson,
   resetPassword,
@@ -29,6 +40,7 @@ import {
   type Identity,
 } from '@hobby.sh/identity'
 import { ensureIdentity } from './identity.js'
+import { accessOfCaller } from './studio/authorize.js'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { existsSync } from 'node:fs'
 import { rmdir } from 'node:fs/promises'
@@ -668,6 +680,22 @@ async function diffSchemasRoute(ctx: DaemonContext, req: IncomingMessage, name: 
   if (against !== undefined && (typeof against !== 'string' || against.length === 0)) {
     throw new HobbyError('usage', 'against must be a project name', 'POST /v1/projects/:name/diff expects { "against"?: string }')
   }
+  // The other side of the comparison is read too, so it has to be the
+  // caller's to see. A named one that is not answers as one that does not
+  // exist. The default, the project this was branched from, cannot be
+  // hidden that way (its id is on the branch), so it is refused plainly.
+  const access = accessOfRequest(req)
+  if (typeof against === 'string') {
+    const other = ctx.store.getProjectByName(against)
+    if (other !== null && !canSeeProject(access, other.id)) {
+      throw new HobbyError('project_not_found', `no project named ${against}`, 'run `hobby ls` to see what exists')
+    }
+  } else {
+    const parentId = ctx.store.getProjectByName(name)?.parentId
+    if (typeof parentId === 'string' && !canSeeProject(access, parentId)) {
+      throw new HobbyError('forbidden', 'the project this one was branched from is not one of yours', 'name a project to compare against, or ask an admin')
+    }
+  }
   return { status: 200, body: await diffSchemas(ctx, name, against) }
 }
 
@@ -907,6 +935,13 @@ async function createResourceRoute(
       'name is required',
       'POST /v1/projects/:name/resources expects { "kind": "postgres" | "app" | "worker", "name": string }'
     )
+  }
+
+  // Creating an app or a worker builds and runs it in the same call, so it
+  // takes the permission to run code as well as the route's own. A database
+  // or a queue does not.
+  if (kind === 'app' || kind === 'worker') {
+    requirePermission(req, 'app.deploy', project.id, 'Creating an app or a worker')
   }
 
   if (kind === 'postgres') {
@@ -3005,13 +3040,67 @@ function requireAdminAccount(req: IncomingMessage, what: string): void {
   )
 }
 
-// Pinning a project awake spends the box's memory for everyone, which is why
-// changing a project's sleep policy is an admin's route. Creating a project
-// takes the same field, so it is refused there to anyone who is not one.
-function refuseSleepPolicyForDeveloper(req: IncomingMessage, given: boolean): void {
+// The answer the access routes give, for a person and for oneself.
+function renderAccess(role: string | null, held: Access, assignment: Assignment | null): RouteResult['body'] {
+  return {
+    role,
+    assignment,
+    description: describeAccess(held),
+    permissions: permissionsOf(held).map((name) => {
+      const info = permissionInfo(name)
+      return { name, covers: info.covers, scope: info.scope, contained: info.contained }
+    }),
+  }
+}
+
+async function accessAnswer(identity: Identity, accountId: string): Promise<RouteResult['body']> {
+  const person = (await listPeople(identity)).find((p) => p.id === accountId)
+  if (person === undefined) {
+    throw new HobbyError('usage', 'there is no such person')
+  }
+  const held: Access = person.assignment === null ? { kind: 'everything' } : { kind: 'assigned', assignment: person.assignment }
+  return renderAccess(person.role, held, person.assignment)
+}
+
+// What the caller of this request holds. The unix socket and the box owner
+// hold everything.
+function accessOfRequest(req: IncomingMessage): Access {
+  return accessOfCaller(callerOf(req))
+}
+
+// The projects in a list that this caller may see. The one place a
+// permission reaches into a handler: a route that spans projects lets
+// through anyone who can read any, and shows each caller their own.
+function visibleProjects(req: IncomingMessage, projects: Project[]): Project[] {
+  const access = accessOfRequest(req)
+  return projects.filter((project) => canSeeProject(access, project.id))
+}
+
+// A project someone just made is theirs to see. Without this a developer
+// limited to a list would create a project, or a branch, and lose sight of
+// it at once.
+async function joinCallerToProject(ctx: DaemonContext, req: IncomingMessage, projectId: string | undefined): Promise<void> {
   const caller = callerOf(req)
-  if (given && caller.kind === 'account' && caller.role !== 'admin') {
-    throw new HobbyError('forbidden', 'choosing how long a project stays awake needs an admin', 'create it without that, and it gets the box\'s usual sleep time')
+  if (projectId === undefined || caller.kind !== 'account' || ctx.identity === undefined) {
+    return
+  }
+  await addProjectToAssignment(ctx.identity, caller.account.id, projectId)
+}
+
+// A second permission a handler needs, beyond the one its route names, once
+// it has read enough of the request to know. Refused with 403.
+function requirePermission(req: IncomingMessage, permission: Permission, projectId: string | null, what: string): void {
+  if (!can(accessOfRequest(req), permission, projectId)) {
+    throw new HobbyError('forbidden', `${what} needs a permission you do not have: ${permissionInfo(permission).covers.toLowerCase()}`, 'an admin of this box decides who may do what')
+  }
+}
+
+// Pinning a project awake spends the box's memory for everyone, which is why
+// changing a project's sleep policy needs box.manage. Creating a project
+// takes the same field, so it needs it there too.
+function refuseSleepPolicyForDeveloper(req: IncomingMessage, given: boolean): void {
+  if (given) {
+    requirePermission(req, 'box.manage', null, 'Choosing how long a project stays awake')
   }
 }
 
@@ -3262,6 +3351,49 @@ export const ROUTES: readonly RouteDef[] = [
     },
   },
   {
+    // What a person holds: their role, what narrows it, the few words for
+    // it, and every permission that follows, each with whether it can be
+    // contained.
+    method: 'GET',
+    pattern: 'v1/people/:id/access',
+    access: guard('people.read'),
+    handler: async (ctx, _req, { id }) => ({ status: 200, body: await accessAnswer(await requireOrgIdentity(ctx), id as string) }),
+  },
+  {
+    // Sets what a person holds. The body is an assignment (access.ts).
+    method: 'POST',
+    pattern: 'v1/people/:id/access',
+    access: guard('people.manage'),
+    handler: async (ctx, req, { id }) => {
+      const identity = await requireOrgIdentity(ctx)
+      const assignment = assertAssignment(await readJsonBody(req))
+      // A list may only name projects that exist: a typo must not become a
+      // grant on whatever project is one day given that id.
+      if (assignment.projects !== 'all') {
+        for (const projectId of assignment.projects) {
+          if (ctx.store.getProject(projectId) === null) {
+            throw new HobbyError('usage', `there is no project with the id ${projectId}`, 'projects are listed by id, as GET /v1/projects gives them')
+          }
+        }
+      }
+      await setAssignment(identity, id as string, assignment)
+      return { status: 200, body: await accessAnswer(identity, id as string) }
+    },
+  },
+  {
+    // The caller's own access. Anyone signed in may read what they hold.
+    method: 'GET',
+    pattern: 'v1/access',
+    access: { class: 'signed-in' },
+    handler: (_ctx, req) => {
+      const caller = callerOf(req)
+      const held = accessOfCaller(caller)
+      const role = caller.kind === 'account' ? caller.role : 'admin'
+      const assignment = held.kind === 'assigned' ? held.assignment : null
+      return { status: 200, body: renderAccess(role, held, assignment) }
+    },
+  },
+  {
     method: 'POST',
     pattern: 'v1/people/:id/reset-password',
     access: guard('people.manage'),
@@ -3319,16 +3451,20 @@ export const ROUTES: readonly RouteDef[] = [
     method: 'GET',
     pattern: 'v1/projects',
     access: { class: 'guarded', permission: 'project.read', acrossProjects: true },
-    handler: (ctx) => ({
+    handler: (ctx, req) => ({
       status: 200,
-      body: { projects: ctx.store.listProjects(), defaultSleepAfterSeconds: ctx.config.sleepAfterSeconds },
+      body: { projects: visibleProjects(req, ctx.store.listProjects()), defaultSleepAfterSeconds: ctx.config.sleepAfterSeconds },
     }),
   },
   {
     method: 'POST',
     pattern: 'v1/projects',
     access: guard('project.create'),
-    handler: async (ctx, req) => ({ status: 201, body: { project: await createProjectRoute(ctx, req) } }),
+    handler: async (ctx, req) => {
+      const project = await createProjectRoute(ctx, req)
+      await joinCallerToProject(ctx, req, project.id)
+      return { status: 201, body: { project } }
+    },
   },
   {
     method: 'GET',
@@ -3340,7 +3476,16 @@ export const ROUTES: readonly RouteDef[] = [
     method: 'DELETE',
     pattern: 'v1/projects/:name',
     access: guard('project.delete', byName),
-    handler: (ctx, _req, { name }) => deleteProjectRoute(ctx, name as string),
+    handler: async (ctx, _req, { name }) => {
+      const id = ctx.store.getProjectByName(name as string)?.id
+      const result = await deleteProjectRoute(ctx, name as string)
+      // Gone from the box, so gone from every list. Here and not in the
+      // gate, so a delete over the unix socket prunes too.
+      if (id !== undefined && ctx.identity !== undefined && ctx.store.getProject(id) === null) {
+        await dropProjectEverywhere(ctx.identity, id)
+      }
+      return result
+    },
   },
   {
     // Creating an app or a worker builds and runs it in the same call.
@@ -3408,7 +3553,11 @@ export const ROUTES: readonly RouteDef[] = [
     method: 'POST',
     pattern: 'v1/projects/:name/branch',
     access: guard('data.branch', byName),
-    handler: (ctx, req, { name }) => branchProjectRoute(ctx, req, name as string),
+    handler: async (ctx, req, { name }) => {
+      const result = await branchProjectRoute(ctx, req, name as string)
+      await joinCallerToProject(ctx, req, (result.body as { project?: { id?: string } }).project?.id)
+      return result
+    },
   },
   {
     method: 'POST',
@@ -3480,7 +3629,11 @@ export const ROUTES: readonly RouteDef[] = [
     method: 'POST',
     pattern: 'v1/snapshots/:id/restore',
     access: guard('data.branch', bySnapshot),
-    handler: (ctx, req, { id }) => restoreSnapshotRoute(ctx, req, id as string),
+    handler: async (ctx, req, { id }) => {
+      const result = await restoreSnapshotRoute(ctx, req, id as string)
+      await joinCallerToProject(ctx, req, (result.body as { project?: { id?: string } | null }).project?.id)
+      return result
+    },
   },
 
   // --- resources ------------------------------------------------------------

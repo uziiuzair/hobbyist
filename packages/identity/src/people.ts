@@ -8,10 +8,16 @@ import { HobbyError } from '@hobby.sh/core'
 import { assertPersonInput, clearPassword, hasPassword, toAccount, type Account, type UserRow } from './accounts.js'
 import type { Identity } from './identity.js'
 import { issueLink, revokeLinks, type OneTimeLink } from './links.js'
-import { addMember, cliEnabled, getOrg, type Role } from './org.js'
+import { describeAccess, parseAssignment, type Access, type Assignment } from './access.js'
+import { addMember, getOrg, type Role } from './org.js'
 
 export interface Person extends Account {
   role: Role
+  // What they hold, in a few words: "Developer, 2 projects, no secrets".
+  access: string
+  // The template and what narrows it. Null for an admin, who has no
+  // assignment: an admin holds everything.
+  assignment: Assignment | null
   // False for someone who was added and has not used their link yet.
   hasPassword: boolean
 }
@@ -49,8 +55,16 @@ async function assertNotLastAdmin(identity: Identity, row: PersonRow, doing: str
 export async function listPeople(identity: Identity): Promise<Person[]> {
   const people: Person[] = []
   for (const row of await allUsers(identity)) {
-    const role: Role = Boolean(row.isAdmin) ? 'admin' : cliEnabled(row.cliPolicy) ? 'developer' : 'member'
-    people.push({ ...toAccount(row), role, hasPassword: await hasPassword(identity, row.id) })
+    const isAdmin = Boolean(row.isAdmin)
+    const assignment = isAdmin ? null : parseAssignment(row.cliPolicy)
+    const held: Access = assignment === null ? { kind: 'everything' } : { kind: 'assigned', assignment }
+    people.push({
+      ...toAccount(row),
+      role: assignment === null ? 'admin' : assignment.role,
+      access: describeAccess(held),
+      assignment,
+      hasPassword: await hasPassword(identity, row.id),
+    })
   }
   return people.sort((a, b) => Number(b.isAdmin) - Number(a.isAdmin) || a.name.localeCompare(b.name))
 }

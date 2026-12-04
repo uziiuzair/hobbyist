@@ -119,7 +119,7 @@ test('the frozen table and the route table name the same routes, apart from ones
 })
 
 // Routes that did not exist when the table above was frozen.
-const ADDED_SINCE: string[] = []
+const ADDED_SINCE: string[] = ['GET v1/people/:id/access', 'POST v1/people/:id/access', 'GET v1/access']
 
 test('eject with release=true is still an admin\'s', () => {
   const eject = find('POST v1/projects/:name/eject')

@@ -20,6 +20,7 @@ Over the network. The unix socket is never asked: it is the box owner.
 |---|---|
 | open | Anyone, signed in or not |
 | socket-only | Nobody over the network. Signed in, the answer is 404, as for a route that does not exist. Not signed in, 401 |
+| signed-in | Anyone signed in, about themselves |
 | a permission | The box owner and admins. Anyone else who holds that permission, and for a permission about a project, on a project in their list |
 
 A project that is not in a person's list answers 404, in the words the route
@@ -44,6 +45,9 @@ The permissions, what each covers, and which cannot be contained are in
 | `POST /v1/people` | `people.manage` |
 | `POST /v1/people/:id/admin` | `admins.manage` |
 | `POST /v1/people/:id/cli-access` | `people.manage` |
+| `GET /v1/people/:id/access` | `people.read` |
+| `POST /v1/people/:id/access` | `people.manage` |
+| `GET /v1/access` | signed-in |
 | `POST /v1/people/:id/reset-password` | `people.manage` |
 | `DELETE /v1/people/:id` | `people.manage` |
 | `POST /v1/import` | `box.manage` |
@@ -89,15 +93,23 @@ The permissions, what each covers, and which cannot be contained are in
 
 ## Checks that live inside a handler
 
-Three things a permission on a route cannot say, in
+Things a permission on a route cannot say, in
 `packages/cli/src/daemon/routes.ts`:
 
+- Creating an app or a worker also needs `app.deploy`, because it builds and
+  runs code in the same call. Creating a database or a queue does not.
+- Choosing how long a project stays awake while creating it also needs
+  `box.manage` (`refuseSleepPolicyForDeveloper`).
 - `refuseServerPathForDeveloper`: only an admin may have the daemon build
   from a folder on the server.
-- `refuseSleepPolicyForDeveloper`: only an admin may choose how long a
-  project stays awake while creating it.
 - `requireAdminAccount`: making, unmaking and removing an admin needs an
   admin signed in with their own account, not the box password or a token.
+- A schema diff reads a second project, which has to be the caller's to see
+  (`diffSchemasRoute`).
+- A list that spans projects shows each caller their own
+  (`visibleProjects`).
+- A project, a branch, or a restore into a new project joins its maker's
+  list (`joinCallerToProject`), and a deleted project leaves every list.
 
 ## What is outside this table
 
