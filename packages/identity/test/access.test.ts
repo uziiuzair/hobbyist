@@ -122,7 +122,7 @@ test('describeAccess says it in a few words', () => {
   assert.equal(describeAccess(assigned({ projects: ['a'], secrets: false, runsCode: false })), 'Developer, 1 project, no secrets, no code')
   assert.equal(describeAccess(assigned({ projects: [], runsCode: false })), 'Developer, no projects, no code')
   assert.equal(describeAccess(assigned({ role: 'viewer', createProjects: false })), 'Viewer, all projects')
-  assert.equal(describeAccess({ kind: 'assigned', assignment: MEMBER }), 'No apps yet')
+  assert.equal(describeAccess({ kind: 'assigned', assignment: MEMBER }), 'No Studio access')
   assert.equal(describeAccess(NONE), 'Nothing')
 })
 

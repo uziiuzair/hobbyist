@@ -455,11 +455,6 @@ export function Shell({
               style={{ padding: "0 10px 8px" }}
             >
               <div>{signedInAs}</div>
-              {who?.kind === "box-owner" && (
-                <div>
-                  The box password still works. Retiring it is a later step.
-                </div>
-              )}
             </div>
           )}
           <Button

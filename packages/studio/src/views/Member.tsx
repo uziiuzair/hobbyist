@@ -1,11 +1,11 @@
 /**
  * What a member sees
  *
- * A person who is signed in and has no CLI access. Studio is the control
- * plane and none of it is theirs, so they get this page and not the shell:
- * who they are signed in as, where, and the plain fact that there is nothing
- * for them to open yet. Apps are not built (ADR 0025). When they are, this is
- * where a person's apps will be listed. It says so without promising a date.
+ * A person who is signed in and has no access to Studio. Studio is the
+ * control plane and none of it is theirs, so they get this page and not the
+ * shell: who they are signed in as, where, and who to ask for access.
+ *
+ * It says what is true now and nothing about what may be built later.
  */
 
 import * as api from "../api.js";
@@ -39,12 +39,11 @@ export function Member({
         <div className={cn("card", "p-4.5")}>
           <div className="stack">
             <p className="text-ink text-sm font-medium">
-              There is nothing for you to open yet.
+              You do not have access to Studio.
             </p>
             <p className="text-ink-2 text-sm leading-relaxed">
-              This is where your apps will be, once {place} has some. None is
-              set up at the moment. If you were expecting to use the command
-              line or Studio, ask an admin of {place} to give you CLI access.
+              To use Studio or the command line, ask an admin of {place} to
+              give you access.
             </p>
             <div className="flex items-center justify-end pt-2">
               <Button type="button" variant="ghost" onClick={onLogout}>

@@ -192,7 +192,7 @@ export function describeAccess(access: Access): string {
   }
   const { assignment } = access
   if (assignment.role === 'member') {
-    return 'No apps yet'
+    return 'No Studio access'
   }
   const parts = [assignment.role === 'viewer' ? 'Viewer' : 'Developer']
   if (assignment.projects === 'all') {

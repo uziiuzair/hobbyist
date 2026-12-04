@@ -278,20 +278,8 @@ export const ACCOUNT_NAV: NavGroup[] = [
         status: "ready",
         adminOnly: true,
         blurb: "The people in this box's Organization, and what each can reach.",
-        today:
-          "Built. Add people, make and unmake admins, give and take CLI access, reset passwords, remove.",
-        phase: "After Phase 3 (ADR 0026)",
-      },
-      {
-        id: "sign-in",
-        label: "Sign-in",
-        status: "soon",
-        adminOnly: true,
-        blurb:
-          "How people prove who they are: passwords held on this box today, and an outside directory later.",
-        today:
-          "People sign in with an email and a password stored on this box. Signing in through an outside directory (SAML) and syncing people from one (SCIM) are not built.",
-        phase: "After Phase 3 (ADR 0026)",
+        today: "Add people, change their access, reset passwords, remove.",
+        phase: "",
       },
       {
         id: "machine",

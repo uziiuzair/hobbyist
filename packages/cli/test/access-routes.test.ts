@@ -138,7 +138,7 @@ test('nobody but an admin reads or sets someone else\'s access, and anyone signe
     assert.equal((mine.body as AccessBody).description, 'Developer, all projects')
     const hers = await send(baseUrl, 'GET', '/v1/access', { cookie: danaCookie })
     assert.equal(hers.status, 200)
-    assert.equal((hers.body as AccessBody).description, 'No apps yet')
+    assert.equal((hers.body as AccessBody).description, 'No Studio access')
     assert.deepEqual((hers.body as AccessBody).permissions, [])
     const admins = await send(baseUrl, 'GET', '/v1/access', { cookie: await signInAs(baseUrl, ADA) })
     assert.equal((admins.body as AccessBody).description, 'Everything')
@@ -156,7 +156,7 @@ test('the people list carries each person\'s access in words', async () => {
       people.map((p) => [p.name, p.role, p.access]),
       [
         ['Ada Admin', 'admin', 'Everything'],
-        ['Dana Reyes', 'member', 'No apps yet'],
+        ['Dana Reyes', 'member', 'No Studio access'],
         ['Sam Okoro', 'developer', 'Developer, 1 project, no secrets'],
       ]
     )
@@ -193,11 +193,11 @@ test('every change to who can do what is recorded, with who, whom, before and af
     assert.deepEqual(
       changes.map((c) => [c.byName, c.aboutName, c.what, c.before, c.after]),
       [
-        ['Ada Admin', 'Lee Park', 'removed', 'No apps yet', 'Removed'],
+        ['Ada Admin', 'Lee Park', 'removed', 'No Studio access', 'Removed'],
         ['Ada Admin', 'Lee Park', 'password-reset', 'Password in use', 'Password taken away, a new link made'],
-        ['Ada Admin', 'Lee Park', 'added', 'Not in the Organization', 'No apps yet'],
+        ['Ada Admin', 'Lee Park', 'added', 'Not in the Organization', 'No Studio access'],
         ['Ada Admin', 'Dana Reyes', 'admin', 'Developer, all projects', 'Everything'],
-        ['Ada Admin', 'Dana Reyes', 'access', 'No apps yet', 'Developer, all projects'],
+        ['Ada Admin', 'Dana Reyes', 'access', 'No Studio access', 'Developer, all projects'],
         ['Ada Admin', 'Sam Okoro', 'access', 'Developer, all projects', 'Developer, 1 project, no secrets'],
       ]
     )

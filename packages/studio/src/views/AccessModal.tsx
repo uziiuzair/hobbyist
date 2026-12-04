@@ -45,7 +45,7 @@ const ROLES: Array<{
   {
     role: "member",
     label: "Member",
-    says: "Nothing in Studio or the command line. Opens the apps they are given.",
+    says: "Can sign in. Nothing in Studio or the command line.",
   },
 ];
 
@@ -325,9 +325,7 @@ export function AccessModal({
           <p className="text-ink-3 m-0 text-sm">Working it out.</p>
         ) : preview.permissions.length === 0 ? (
           <p className="text-ink-2 m-0 text-sm leading-relaxed">
-            Nothing in Studio or the command line.
-            {assignment.role === "member" &&
-              " Apps are not built yet, so for now a member can sign in and that is all."}
+            Nothing in Studio or the command line. They can sign in.
           </p>
         ) : (
           <ul className="m-0 flex list-none flex-col gap-1.5 p-0">

@@ -3205,16 +3205,17 @@ function refuseSleepPolicyForDeveloper(req: IncomingMessage, given: boolean): vo
 // the context and every database password is in the image. The box owner
 // and admins may, as before, and so may the unix socket.
 //
-// Uploading code from another machine is not built yet. Until it is, a
-// developer can deploy an app from an image reference and nothing that has
-// to be built here. That is said in the message.
+// Uploading code from another machine is not built (Phase F of the plan).
+// Until it is, a developer can deploy an app from an image reference and
+// nothing that has to be built here. The message says what they can do,
+// not what is missing.
 function refuseServerPathForDeveloper(req: IncomingMessage, hasSource: boolean): void {
   const caller = callerOf(req)
   if (hasSource && caller.kind === 'account' && caller.role !== 'admin') {
     throw new HobbyError(
       'forbidden',
       'a deploy from a folder on the server needs an admin',
-      'uploading code from your own machine is not built yet. For now, deploy an app from an image, or ask an admin to run this one'
+      'deploy an app from an image, or ask an admin to run this deploy'
     )
   }
 }
@@ -3437,7 +3438,7 @@ export const ROUTES: readonly RouteDef[] = [
       }
       const identity = await requireOrgIdentity(ctx)
       const { account, link } = await addPerson(identity, { name, email })
-      await logChange(identity, req, account, 'added', 'Not in the Organization', 'No apps yet')
+      await logChange(identity, req, account, 'added', 'Not in the Organization', 'No Studio access')
       return { status: 201, body: { person: { ...account, role: 'member', hasPassword: false }, link } }
     },
   },

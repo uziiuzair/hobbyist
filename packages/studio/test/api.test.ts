@@ -342,7 +342,7 @@ test('describeChange says a row of the record as a sentence', () => {
   assert.equal(api.describeChange({ ...row, what: 'removed' }), 'Ada removed Sam')
   assert.equal(api.describeChange({ ...row, what: 'password-reset' }), "Ada reset Sam's password")
   assert.equal(api.describeChange({ ...row, what: 'admin', after: 'Everything' }), 'Ada made Sam an admin')
-  assert.equal(api.describeChange({ ...row, what: 'admin', after: 'No apps yet' }), 'Ada unmade Sam as an admin')
+  assert.equal(api.describeChange({ ...row, what: 'admin', after: 'No Studio access' }), 'Ada unmade Sam as an admin')
   assert.equal(api.describeChange({ ...row, what: 'access' }), "Ada changed Sam's access")
 })
 
