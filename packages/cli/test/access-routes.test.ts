@@ -228,3 +228,20 @@ test('the record is for those who may see people, and nothing can write to it or
     }
   })
 })
+
+test('a preview says what an assignment would give, and changes nobody', async () => {
+  const { ctx, developer: sam } = await buildOrgBox()
+  await withNetworkListener(ctx, async (baseUrl) => {
+    const admin = await signInAs(baseUrl, ADA)
+    const preview = await send(baseUrl, 'POST', '/v1/people/access/preview', { cookie: admin, body: { role: 'developer', projects: 'all', secrets: false, runsCode: false } })
+    assert.equal(preview.status, 200)
+    const body = preview.body as AccessBody
+    assert.equal(body.description, 'Developer, all projects, no secrets, no code')
+    assert.deepEqual(body.permissions.filter((p) => !p.contained), [])
+    assert.equal((await send(baseUrl, 'POST', '/v1/people/access/preview', { cookie: admin, body: { role: 'king' } })).status, 400)
+    assert.equal((await send(baseUrl, 'POST', '/v1/people/access/preview', { cookie: await signInAs(baseUrl, SAM), body: { role: 'member' } })).status, 403)
+    const still = (await send(baseUrl, 'GET', `/v1/people/${sam.id}/access`, { cookie: admin })).body as AccessBody
+    assert.equal(still.description, 'Developer, all projects')
+    assert.deepEqual(((await send(baseUrl, 'GET', '/v1/people/changes', { cookie: admin })).body as { changes: unknown[] }).changes, [])
+  })
+})

@@ -3453,6 +3453,19 @@ export const ROUTES: readonly RouteDef[] = [
     },
   },
   {
+    // What an assignment would give, without setting it on anyone. Studio
+    // asks this while an admin is choosing, so the dialog can list every
+    // permission the choice gives before it is saved, from the one catalogue
+    // there is.
+    method: 'POST',
+    pattern: 'v1/people/access/preview',
+    access: guard('people.read'),
+    handler: async (_ctx, req) => {
+      const assignment = assertAssignment(await readJsonBody(req))
+      return { status: 200, body: renderAccess(assignment.role, { kind: 'assigned', assignment }, assignment) }
+    },
+  },
+  {
     // The caller's own access. Anyone signed in may read what they hold.
     method: 'GET',
     pattern: 'v1/access',

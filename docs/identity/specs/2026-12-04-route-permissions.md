@@ -48,6 +48,7 @@ The permissions, what each covers, and which cannot be contained are in
 | `POST /v1/people/:id/cli-access` | `people.manage` |
 | `GET /v1/people/:id/access` | `people.read` |
 | `POST /v1/people/:id/access` | `people.manage` |
+| `POST /v1/people/access/preview` | `people.read` |
 | `GET /v1/access` | signed-in |
 | `POST /v1/people/:id/reset-password` | `people.manage` |
 | `DELETE /v1/people/:id` | `people.manage` |

@@ -296,10 +296,54 @@ test('mayManagePeople is true for the box owner and admins on a box with account
   assert.equal(api.mayManagePeople({ kind: 'account', name: 'S', email: 's@x', isAdmin: false, role: 'developer' }), false)
 })
 
-test('accessLabel says what a person can reach, in the words the People screen uses', () => {
-  assert.equal(api.accessLabel({ role: 'admin' }), 'Everything')
-  assert.equal(api.accessLabel({ role: 'developer' }), 'CLI and Studio')
-  assert.equal(api.accessLabel({ role: 'member' }), 'Nothing yet')
+test('the access calls use the routes the daemon documents', async () => {
+  const calls = installFakeFetch(() => jsonResponse(200, { changes: [], permissions: [] }))
+  const assignment = api.defaultsFor('viewer')
+  await api.getPersonAccess('p 1')
+  await api.setPersonAccess('p 1', assignment)
+  await api.previewAccess(assignment)
+  await api.myAccess()
+  await api.listAccessChanges()
+  assert.deepEqual(
+    calls.map((c) => [c.method, c.url, c.body]),
+    [
+      ['GET', '/v1/people/p%201/access', undefined],
+      ['POST', '/v1/people/p%201/access', assignment],
+      ['POST', '/v1/people/access/preview', assignment],
+      ['GET', '/v1/access', undefined],
+      ['GET', '/v1/people/changes', undefined],
+    ]
+  )
+})
+
+test('defaultsFor starts a developer as today\'s developer, a viewer reading everything, and a member with nothing', () => {
+  assert.deepEqual(api.defaultsFor('developer'), { role: 'developer', projects: 'all', secrets: true, runsCode: true, createProjects: true })
+  assert.deepEqual(api.defaultsFor('viewer'), { role: 'viewer', projects: 'all', secrets: false, runsCode: false, createProjects: false })
+  assert.deepEqual(api.defaultsFor('member'), { role: 'member', projects: [], secrets: false, runsCode: false, createProjects: false })
+})
+
+test('isTrustedWithTheBox is true for an admin and for a developer with either switch on, and for nobody else', () => {
+  const dev = api.defaultsFor('developer')
+  assert.equal(api.isTrustedWithTheBox({ role: 'admin', assignment: null }), true)
+  assert.equal(api.isTrustedWithTheBox({ role: 'developer', assignment: dev }), true)
+  assert.equal(api.isTrustedWithTheBox({ role: 'developer', assignment: { ...dev, secrets: false } }), true)
+  assert.equal(api.isTrustedWithTheBox({ role: 'developer', assignment: { ...dev, secrets: false, runsCode: false } }), false)
+  assert.equal(api.isTrustedWithTheBox({ role: 'viewer', assignment: api.defaultsFor('viewer') }), false)
+  assert.equal(api.isTrustedWithTheBox({ role: 'member', assignment: api.defaultsFor('member') }), false)
+})
+
+test('a viewer lands in Studio', () => {
+  assert.equal(api.landingFor({ kind: 'account', name: 'V', email: 'v@x', isAdmin: false, role: 'viewer' }), 'studio')
+})
+
+test('describeChange says a row of the record as a sentence', () => {
+  const row = { at: '', by: '', byName: 'Ada', about: '', aboutName: 'Sam', before: '', after: '' }
+  assert.equal(api.describeChange({ ...row, what: 'added' }), 'Ada added Sam')
+  assert.equal(api.describeChange({ ...row, what: 'removed' }), 'Ada removed Sam')
+  assert.equal(api.describeChange({ ...row, what: 'password-reset' }), "Ada reset Sam's password")
+  assert.equal(api.describeChange({ ...row, what: 'admin', after: 'Everything' }), 'Ada made Sam an admin')
+  assert.equal(api.describeChange({ ...row, what: 'admin', after: 'No apps yet' }), 'Ada unmade Sam as an admin')
+  assert.equal(api.describeChange({ ...row, what: 'access' }), "Ada changed Sam's access")
 })
 
 // Found by using it: on a box with no hostname configured the daemon builds

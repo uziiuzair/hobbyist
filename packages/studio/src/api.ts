@@ -175,7 +175,7 @@ export function signIn(email: string, password: string): Promise<void> {
 // CLI access), a member, or null for an account that is in no Organization.
 // It decides what the page shows. It never decides what the daemon allows:
 // the daemon asks itself again on every request.
-export type Role = "admin" | "developer" | "member";
+export type Role = "admin" | "developer" | "viewer" | "member";
 
 export type Who =
   | { kind: "box-owner" }
@@ -203,7 +203,11 @@ export function session(): Promise<SessionInfo> {
 // signed in and there is nothing for them to open yet (apps are not built).
 export function landingFor(who: Who | undefined): "studio" | "member" {
   if (who === undefined || who.kind === "box-owner") return "studio";
-  return who.role === "admin" || who.role === "developer" ? "studio" : "member";
+  return who.role === "admin" ||
+    who.role === "developer" ||
+    who.role === "viewer"
+    ? "studio"
+    : "member";
 }
 
 // Whether to offer making, unmaking and removing admins. An admin signed in
@@ -455,12 +459,46 @@ export function runQuery(
 
 // --- People (ADR 0026). Every route here is an admin's. ---
 
+// What a person who is not an admin holds: a role template and what narrows
+// it. The daemon's packages/identity/src/access.ts is the definition; this
+// is its shape on the wire.
+export interface Assignment {
+  role: "developer" | "viewer" | "member";
+  // Every project, or these, by id.
+  projects: "all" | string[];
+  secrets: boolean;
+  runsCode: boolean;
+  createProjects: boolean;
+}
+
+export interface HeldPermission {
+  name: string;
+  // One sentence a person can read.
+  covers: string;
+  scope: "box" | "project" | "app";
+  // False for a permission that cannot be contained: it runs code or hands
+  // over a credential, so whoever holds it is trusted with the box.
+  contained: boolean;
+}
+
+export interface AccessAnswer {
+  role: Role | null;
+  // Null for an admin, who holds everything and has nothing to narrow.
+  assignment: Assignment | null;
+  // A few words: "Developer, 2 projects, no secrets".
+  description: string;
+  permissions: HeldPermission[];
+}
+
 export interface Person {
   id: string;
   name: string;
   email: string;
   isAdmin: boolean;
   role: Role;
+  // What they hold, in a few words, from the daemon.
+  access: string;
+  assignment: Assignment | null;
   // False for someone who was added and has not used their link yet.
   hasPassword: boolean;
 }
@@ -541,10 +579,98 @@ export function setPasswordFromLink(
   return request("/identity/set-password", jsonBody({ token, password }));
 }
 
-// What a person can reach, in the People screen's words. "Nothing yet" is
-// honest: a member's whole purpose is opening apps, and no app is built.
-export function accessLabel(person: { role: Role }): string {
-  if (person.role === "admin") return "Everything";
-  if (person.role === "developer") return "CLI and Studio";
-  return "Nothing yet";
+export function getPersonAccess(id: string): Promise<AccessAnswer> {
+  return request(`/v1/people/${encodeURIComponent(id)}/access`);
+}
+
+export function setPersonAccess(
+  id: string,
+  assignment: Assignment,
+): Promise<AccessAnswer> {
+  return request(
+    `/v1/people/${encodeURIComponent(id)}/access`,
+    jsonBody(assignment),
+  );
+}
+
+// What an assignment would give, without setting it on anyone. The dialog
+// asks while an admin is choosing, so the list of permissions it shows comes
+// from the daemon's one catalogue and is never a copy kept here.
+export function previewAccess(assignment: Assignment): Promise<AccessAnswer> {
+  return request("/v1/people/access/preview", jsonBody(assignment));
+}
+
+// The caller's own access.
+export function myAccess(): Promise<AccessAnswer> {
+  return request("/v1/access");
+}
+
+// One row of the record of changes to who can do what.
+export interface AccessChange {
+  at: string;
+  by: string;
+  byName: string;
+  about: string;
+  aboutName: string;
+  what: "added" | "removed" | "access" | "admin" | "password-reset";
+  before: string;
+  after: string;
+}
+
+export function listAccessChanges(): Promise<{ changes: AccessChange[] }> {
+  return request("/v1/people/changes");
+}
+
+// Whether a person holds anything that cannot be contained, which is what
+// the People list marks. An admin always does. A developer does unless both
+// switches are off.
+export function isTrustedWithTheBox(person: {
+  role: Role;
+  assignment: Assignment | null;
+}): boolean {
+  if (person.role === "admin" || person.assignment === null) return true;
+  return (
+    person.assignment.role === "developer" &&
+    (person.assignment.secrets || person.assignment.runsCode)
+  );
+}
+
+// The assignment a dialog starts from when someone is switched to a role.
+export function defaultsFor(role: Assignment["role"]): Assignment {
+  if (role === "developer") {
+    return {
+      role,
+      projects: "all",
+      secrets: true,
+      runsCode: true,
+      createProjects: true,
+    };
+  }
+  return {
+    role,
+    projects: role === "viewer" ? "all" : [],
+    secrets: false,
+    runsCode: false,
+    createProjects: false,
+  };
+}
+
+// One row of the record, as a sentence.
+export function describeChange(change: AccessChange): string {
+  const who = change.byName;
+  const whom = change.aboutName;
+  switch (change.what) {
+    case "added":
+      return `${who} added ${whom}`;
+    case "removed":
+      return `${who} removed ${whom}`;
+    case "password-reset":
+      return `${who} reset ${whom}'s password`;
+    case "admin":
+      return change.after === "Everything"
+        ? `${who} made ${whom} an admin`
+        : `${who} unmade ${whom} as an admin`;
+    case "access":
+      return `${who} changed ${whom}'s access`;
+  }
 }

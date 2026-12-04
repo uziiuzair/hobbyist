@@ -2,8 +2,8 @@
  * People
  *
  * The people in this box's Organization, and what an admin may do to them
- * (ADR 0026): add, make or unmake an admin, give or take CLI access, reset a
- * password, remove. Admins and the box owner only. The daemon refuses the
+ * (ADR 0026): add, change access, make or unmake an admin, reset a password,
+ * remove. Admins and the box owner only. The daemon refuses the
  * routes behind every action here to anyone else, whatever this page shows.
  *
  * Every action is a modal, per DESIGN.md ("Forms live in modals, always"):
@@ -33,6 +33,8 @@ import { Table, type Column } from "../components/reusable/table.js";
 import { Button } from "../components/reusable/button.js";
 import { Badge } from "../components/reusable/badge.js";
 import { CopyCode } from "../components/reusable/copy-code.js";
+import { AccessModal } from "./AccessModal.js";
+import { AccessChanges } from "./AccessChanges.js";
 
 function message(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -47,8 +49,7 @@ interface FreshLink {
 }
 
 type ActionKind =
-  | "cli-on"
-  | "cli-off"
+  | "access"
   | "make-admin"
   | "unmake-admin"
   | "reset"
@@ -62,6 +63,7 @@ interface PendingAction {
 function roleWord(role: api.Role): string {
   if (role === "admin") return "Admin";
   if (role === "developer") return "Developer";
+  if (role === "viewer") return "Viewer";
   return "Member";
 }
 
@@ -76,42 +78,9 @@ function describeAction(action: PendingAction): {
 } {
   const { person } = action;
   switch (action.kind) {
-    case "cli-on":
-      return {
-        title: `Give ${person.name} CLI access`,
-        body: (
-          <>
-            <p className="text-ink text-sm font-medium">
-              {person.name} will be able to run code on this server.
-            </p>
-            <p className="text-ink-2 mt-2 text-sm leading-relaxed">
-              CLI access means deploying apps, running SQL as a database
-              superuser, and reading every project's connection strings and
-              env values. It is trust in the person, not a fence around them.
-              You can take it away again, and that takes effect on their next
-              request.
-            </p>
-          </>
-        ),
-        confirm: "Give CLI access",
-        busy: "Giving access",
-        danger: false,
-      };
-    case "cli-off":
-      return {
-        title: `Take CLI access away from ${person.name}`,
-        body: (
-          <p className="text-ink-2 text-sm leading-relaxed">
-            Their next request to the command line or Studio is refused. They
-            stay signed in, as a member. This does not change anything{" "}
-            {person.name} has already seen, such as database passwords. Rotate
-            those if you need to.
-          </p>
-        ),
-        confirm: "Take access away",
-        busy: "Taking access away",
-        danger: false,
-      };
+    case "access":
+      // Never shown: changing access has a dialog of its own (AccessModal).
+      return { title: "", body: null, confirm: "", busy: "", danger: false };
     case "make-admin":
       return {
         title: `Make ${person.name} an admin`,
@@ -187,10 +156,6 @@ function describeAction(action: PendingAction): {
 
 async function runAction(action: PendingAction): Promise<FreshLink | null> {
   const { kind, person } = action;
-  if (kind === "cli-on" || kind === "cli-off") {
-    await api.setPersonCliAccess(person.id, kind === "cli-on");
-    return null;
-  }
   if (kind === "make-admin" || kind === "unmake-admin") {
     await api.setPersonAdmin(person.id, kind === "make-admin");
     return null;
@@ -443,11 +408,8 @@ interface MenuEntry {
 
 function entriesFor(person: api.Person, manageAdmins: boolean): MenuEntry[] {
   const entries: MenuEntry[] = [];
-  if (person.role === "member") {
-    entries.push({ kind: "cli-on", label: "Give CLI access" });
-  }
-  if (person.role === "developer") {
-    entries.push({ kind: "cli-off", label: "Take CLI access away" });
+  if (person.role !== "admin") {
+    entries.push({ kind: "access", label: "Change access" });
   }
   if (person.role !== "admin") {
     entries.push({
@@ -552,6 +514,7 @@ export function People({
   const [adding, setAdding] = useState<boolean>(false);
   const [pending, setPending] = useState<PendingAction | null>(null);
   const [fresh, setFresh] = useState<FreshLink | null>(null);
+  const [history, setHistory] = useState<boolean>(false);
 
   const hasOrg = org !== null && org !== undefined;
 
@@ -622,7 +585,16 @@ export function People({
     {
       key: "access",
       header: "Access",
-      cell: (person) => api.accessLabel(person),
+      // The daemon's own few words for what they hold, and a mark when any
+      // of it cannot be contained by a project list.
+      cell: (person) => (
+        <span className="flex items-center gap-2">
+          {person.access}
+          {api.isTrustedWithTheBox(person) && (
+            <Badge tone="preview">Trusted</Badge>
+          )}
+        </span>
+      ),
     },
     {
       key: "actions",
@@ -643,9 +615,18 @@ export function People({
       title="People"
       description={`The people in ${org.name}, and what each of them can reach on this box.`}
       actions={
-        <Button type="button" variant="primary" onClick={() => setAdding(true)}>
-          Add person
-        </Button>
+        <>
+          <Button type="button" variant="ghost" onClick={() => setHistory(true)}>
+            History
+          </Button>
+          <Button
+            type="button"
+            variant="primary"
+            onClick={() => setAdding(true)}
+          >
+            Add person
+          </Button>
+        </>
       }
     >
       {error !== null && <div className="notice notice-danger">{error}</div>}
@@ -662,7 +643,9 @@ export function People({
       />
 
       <p className="text-ink-3 text-xs leading-normal">
-        An admin's own password is never reset from here. That is done on the
+        Trusted means they can run code on this server or read its passwords,
+        which a project list does not contain. An admin's own password is
+        never reset from here. That is done on the
         box, with <CopyCode>hobby auth admin passwd</CopyCode>.
       </p>
 
@@ -677,7 +660,20 @@ export function People({
         />
       )}
 
-      {pending !== null && (
+      {pending !== null && pending.kind === "access" && (
+        <AccessModal
+          person={pending.person}
+          onClose={() => setPending(null)}
+          onSaved={() => {
+            setPending(null);
+            load();
+          }}
+        />
+      )}
+
+      {history && <AccessChanges onClose={() => setHistory(false)} />}
+
+      {pending !== null && pending.kind !== "access" && (
         <ActionModal
           action={pending}
           onClose={() => setPending(null)}
