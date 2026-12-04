@@ -17,7 +17,9 @@ import {
   createAdmin,
   createOrg,
   getOrg,
+  listChanges,
   listPeople,
+  recordChange,
   type Access,
   addProjectToAssignment,
   assertAssignment,
@@ -3040,6 +3042,53 @@ function requireAdminAccount(req: IncomingMessage, what: string): void {
   )
 }
 
+// --- the record of changes ---------------------------------------------------
+
+// What a person holds right now, in the words the record keeps, and their
+// name. Null when there is no such person.
+async function snapshotOf(identity: Identity, accountId: string): Promise<{ name: string; access: string } | null> {
+  const person = (await listPeople(identity)).find((p) => p.id === accountId)
+  return person === undefined ? null : { name: person.name, access: person.access }
+}
+
+// Writes one row to the record (packages/identity/src/changes.ts). Called
+// after a change has happened, never before, so a refused change leaves
+// nothing behind.
+async function logChange(
+  identity: Identity,
+  req: IncomingMessage,
+  about: { id: string; name: string },
+  what: 'added' | 'removed' | 'access' | 'admin' | 'password-reset',
+  before: string,
+  after: string
+): Promise<void> {
+  const caller = callerOf(req)
+  const who =
+    caller.kind === 'account'
+      ? { by: caller.account.id, byName: caller.account.name }
+      : caller.kind === 'box-owner'
+        ? { by: 'box-owner', byName: 'The box password, or a token made with it' }
+        : { by: 'box', byName: 'A command run on the box' }
+  await recordChange(identity, { ...who, about: about.id, aboutName: about.name, what, before, after })
+}
+
+// Runs a change to one person's access and records it: what they held
+// before, what they hold after.
+async function changeAndLog(
+  identity: Identity,
+  req: IncomingMessage,
+  accountId: string,
+  what: 'access' | 'admin',
+  change: () => Promise<void>
+): Promise<void> {
+  const before = await snapshotOf(identity, accountId)
+  await change()
+  const after = await snapshotOf(identity, accountId)
+  if (before !== null && after !== null && before.access !== after.access) {
+    await logChange(identity, req, { id: accountId, name: after.name }, what, before.access, after.access)
+  }
+}
+
 // The answer the access routes give, for a person and for oneself.
 function renderAccess(role: string | null, held: Access, assignment: Assignment | null): RouteResult['body'] {
   return {
@@ -3220,7 +3269,9 @@ export const ROUTES: readonly RouteDef[] = [
       // Checked before the database is created, so a refused first admin does
       // not leave an empty identity.db behind.
       assertAdminInput({ name, email, password })
-      const admin = await createAdmin(await ensureIdentity(ctx), { name, email, password })
+      const identity = await ensureIdentity(ctx)
+      const admin = await createAdmin(identity, { name, email, password })
+      await logChange(identity, req, admin, 'added', 'No account', 'Everything')
       return { status: 201, body: { admin: { id: admin.id, name: admin.name, email: admin.email } } }
     },
   },
@@ -3258,7 +3309,10 @@ export const ROUTES: readonly RouteDef[] = [
       if (typeof email !== 'string' || typeof admin !== 'boolean') {
         throw new HobbyError('usage', 'email and admin are required', 'expects { "email": string, "admin": true } or { ..., "admin": false }')
       }
-      const account = await setAdminByEmail(requireIdentity(ctx), email, admin)
+      const identity = requireIdentity(ctx)
+      const account = await setAdminByEmail(identity, email, admin)
+      const after = await snapshotOf(identity, account.id)
+      await logChange(identity, req, account, 'admin', admin ? 'Not an admin' : 'Everything', after?.access ?? (admin ? 'Everything' : 'No longer an admin'))
       return { status: 200, body: { account: { id: account.id, name: account.name, email: account.email, isAdmin: account.isAdmin } } }
     },
   },
@@ -3301,6 +3355,20 @@ export const ROUTES: readonly RouteDef[] = [
     handler: async (ctx) => ({ status: 200, body: { people: await listPeople(await requireOrgIdentity(ctx)) } }),
   },
   {
+    // The record of changes to who can do what, newest first. Nothing can
+    // be edited or removed through any route.
+    method: 'GET',
+    pattern: 'v1/people/changes',
+    access: guard('people.read'),
+    handler: async (ctx, _req, _params, url) => {
+      const limit = Number(url.searchParams.get('limit') ?? '')
+      return {
+        status: 200,
+        body: { changes: await listChanges(await requireOrgIdentity(ctx), Number.isInteger(limit) && limit > 0 ? limit : undefined) },
+      }
+    },
+  },
+  {
     // Adds a person and answers with the one-time link that lets them set a
     // password. The link is in this response and nowhere else, ever.
     method: 'POST',
@@ -3313,7 +3381,9 @@ export const ROUTES: readonly RouteDef[] = [
       if (typeof name !== 'string' || typeof email !== 'string') {
         throw new HobbyError('usage', 'name and email are required', 'POST /v1/people expects { "name": string, "email": string }')
       }
-      const { account, link } = await addPerson(await requireOrgIdentity(ctx), { name, email })
+      const identity = await requireOrgIdentity(ctx)
+      const { account, link } = await addPerson(identity, { name, email })
+      await logChange(identity, req, account, 'added', 'Not in the Organization', 'No apps yet')
       return { status: 201, body: { person: { ...account, role: 'member', hasPassword: false }, link } }
     },
   },
@@ -3330,7 +3400,8 @@ export const ROUTES: readonly RouteDef[] = [
       if (typeof admin !== 'boolean') {
         throw new HobbyError('usage', 'admin is required', 'expects { "admin": true } or { "admin": false }')
       }
-      await setAdmin(await requireOrgIdentity(ctx), id as string, admin)
+      const identity = await requireOrgIdentity(ctx)
+      await changeAndLog(identity, req, id as string, 'admin', () => setAdmin(identity, id as string, admin))
       return { status: 200, body: { ok: true } }
     },
   },
@@ -3346,7 +3417,8 @@ export const ROUTES: readonly RouteDef[] = [
       if (typeof enabled !== 'boolean') {
         throw new HobbyError('usage', 'enabled is required', 'expects { "enabled": true } or { "enabled": false }')
       }
-      await setCliAccess(await requireOrgIdentity(ctx), id as string, enabled)
+      const identity = await requireOrgIdentity(ctx)
+      await changeAndLog(identity, req, id as string, 'access', () => setCliAccess(identity, id as string, enabled))
       return { status: 200, body: { ok: true } }
     },
   },
@@ -3376,7 +3448,7 @@ export const ROUTES: readonly RouteDef[] = [
           }
         }
       }
-      await setAssignment(identity, id as string, assignment)
+      await changeAndLog(identity, req, id as string, 'access', () => setAssignment(identity, id as string, assignment))
       return { status: 200, body: await accessAnswer(identity, id as string) }
     },
   },
@@ -3399,7 +3471,12 @@ export const ROUTES: readonly RouteDef[] = [
     access: guard('people.manage'),
     handler: async (ctx, req, { id }) => {
       const caller = callerOf(req)
-      const link = await resetPassword(await requireOrgIdentity(ctx), caller.kind === 'account' ? caller.account : null, id as string)
+      const identity = await requireOrgIdentity(ctx)
+      const link = await resetPassword(identity, caller.kind === 'account' ? caller.account : null, id as string)
+      const person = await snapshotOf(identity, id as string)
+      if (person !== null) {
+        await logChange(identity, req, { id: id as string, name: person.name }, 'password-reset', 'Password in use', 'Password taken away, a new link made')
+      }
       return { status: 200, body: { link } }
     },
   },
@@ -3413,7 +3490,11 @@ export const ROUTES: readonly RouteDef[] = [
       if ((await roleOf(identity, id as string)) === 'admin') {
         requireAdminAccount(req, 'Removing an admin')
       }
+      const before = await snapshotOf(identity, id as string)
       await removePerson(identity, id as string)
+      if (before !== null) {
+        await logChange(identity, req, { id: id as string, name: before.name }, 'removed', before.access, 'Removed')
+      }
       return { status: 200, body: { deleted: true } }
     },
   },

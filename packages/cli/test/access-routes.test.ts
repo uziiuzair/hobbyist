@@ -159,3 +159,72 @@ test('the people list carries each person\'s access in words', async () => {
     )
   })
 })
+
+// --- the record of changes --------------------------------------------------
+
+interface Change {
+  at: string
+  by: string
+  byName: string
+  about: string
+  aboutName: string
+  what: string
+  before: string
+  after: string
+}
+
+test('every change to who can do what is recorded, with who, whom, before and after', async () => {
+  const { ctx, developer: sam, member: dana } = await buildOrgBox()
+  const { id } = oneProject(ctx)
+  await withNetworkListener(ctx, async (baseUrl) => {
+    const admin = await signInAs(baseUrl, ADA)
+    await send(baseUrl, 'POST', `/v1/people/${sam.id}/access`, { cookie: admin, body: { role: 'developer', projects: [id], secrets: false } })
+    await send(baseUrl, 'POST', `/v1/people/${dana.id}/cli-access`, { cookie: admin, body: { enabled: true } })
+    await send(baseUrl, 'POST', `/v1/people/${dana.id}/admin`, { cookie: admin, body: { admin: true } })
+    const added = await send(baseUrl, 'POST', '/v1/people', { cookie: admin, body: { name: 'Lee Park', email: 'lee@acme.test' } })
+    const lee = (added.body as { person: { id: string } }).person.id
+    await send(baseUrl, 'POST', `/v1/people/${lee}/reset-password`, { cookie: admin, body: {} })
+    await send(baseUrl, 'DELETE', `/v1/people/${lee}`, { cookie: admin })
+
+    const changes = ((await send(baseUrl, 'GET', '/v1/people/changes', { cookie: admin })).body as { changes: Change[] }).changes
+    assert.deepEqual(
+      changes.map((c) => [c.byName, c.aboutName, c.what, c.before, c.after]),
+      [
+        ['Ada Admin', 'Lee Park', 'removed', 'No apps yet', 'Removed'],
+        ['Ada Admin', 'Lee Park', 'password-reset', 'Password in use', 'Password taken away, a new link made'],
+        ['Ada Admin', 'Lee Park', 'added', 'Not in the Organization', 'No apps yet'],
+        ['Ada Admin', 'Dana Reyes', 'admin', 'Developer, all projects', 'Everything'],
+        ['Ada Admin', 'Dana Reyes', 'access', 'No apps yet', 'Developer, all projects'],
+        ['Ada Admin', 'Sam Okoro', 'access', 'Developer, all projects', 'Developer, 1 project, no secrets'],
+      ]
+    )
+    assert.ok(changes.every((c) => !Number.isNaN(Date.parse(c.at))))
+    assert.equal(((await send(baseUrl, 'GET', '/v1/people/changes?limit=2', { cookie: admin })).body as { changes: Change[] }).changes.length, 2)
+  })
+})
+
+test('a change that was refused, or changed nothing, leaves no row', async () => {
+  const { ctx, developer: sam, admin: ada } = await buildOrgBox()
+  await withNetworkListener(ctx, async (baseUrl) => {
+    const admin = await signInAs(baseUrl, ADA)
+    await send(baseUrl, 'POST', `/v1/people/${sam.id}/access`, { cookie: admin, body: { role: 'king' } })
+    await send(baseUrl, 'POST', `/v1/people/${ada.id}/access`, { cookie: admin, body: { role: 'member' } })
+    await send(baseUrl, 'POST', `/v1/people/${ada.id}/admin`, { cookie: admin, body: { admin: false } })
+    await send(baseUrl, 'POST', `/v1/people/${sam.id}/cli-access`, { cookie: admin, body: { enabled: true } })
+    await send(baseUrl, 'DELETE', '/v1/people/no-such-id', { cookie: admin })
+    assert.deepEqual(((await send(baseUrl, 'GET', '/v1/people/changes', { cookie: admin })).body as { changes: Change[] }).changes, [])
+  })
+})
+
+test('the record is for those who may see people, and nothing can write to it or remove from it', async () => {
+  const { ctx } = await buildOrgBox()
+  await withNetworkListener(ctx, async (baseUrl) => {
+    const sam = await signInAs(baseUrl, SAM)
+    const admin = await signInAs(baseUrl, ADA)
+    assert.equal((await send(baseUrl, 'GET', '/v1/people/changes', { cookie: sam })).status, 403)
+    for (const method of ['POST', 'DELETE', 'PUT', 'PATCH']) {
+      const res = await send(baseUrl, method, '/v1/people/changes', { cookie: admin, ...(method === 'DELETE' ? {} : { body: {} }) })
+      assert.ok(res.status === 404 || res.status === 400, `${method}: ${res.status}`)
+    }
+  })
+})

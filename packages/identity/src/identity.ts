@@ -40,6 +40,27 @@ export interface IdentityOptions {
   now?: () => Date
 }
 
+// A plugin of our own, for one thing: it gives identity.db a table for the
+// record of changes (changes.ts), created and upgraded by the same
+// migrations as every other table. It adds no routes and no behaviour.
+const accessLog = {
+  id: 'hobby-access-log',
+  schema: {
+    accessChange: {
+      fields: {
+        at: { type: 'string', required: true },
+        by: { type: 'string', required: true },
+        byName: { type: 'string', required: true },
+        about: { type: 'string', required: true },
+        aboutName: { type: 'string', required: true },
+        what: { type: 'string', required: true },
+        before: { type: 'string', required: true },
+        after: { type: 'string', required: true },
+      },
+    },
+  },
+} as const
+
 function buildAuth(database: unknown, baseUrl: string, secret: string, trustedOrigins: string[]) {
   return betterAuth({
     // The runtime's own sqlite object: Better Auth picks its driver from it.
@@ -108,7 +129,7 @@ function buildAuth(database: unknown, baseUrl: string, secret: string, trustedOr
       disableCSRFCheck: true,
       disableOriginCheck: true,
     },
-    plugins: [organization({ allowUserToCreateOrganization: false })],
+    plugins: [organization({ allowUserToCreateOrganization: false }), accessLog],
   })
 }
 
