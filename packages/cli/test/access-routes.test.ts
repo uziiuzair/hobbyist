@@ -35,7 +35,7 @@ test('secrets off: the routes that hand back a credential are refused, and nothi
     for (const [method, path] of [
       ['GET', `/v1/resources/${res}/connection`],
       ['GET', `/v1/resources/${res}/logs`],
-      ['POST', `/v1/resources/${res}/env`],
+      ['GET', `/v1/resources/${res}/queue/messages`],
       ['POST', '/v1/projects/alpha/eject'],
     ] as const) {
       assert.equal((await send(baseUrl, method, path, { cookie, ...(method === 'POST' ? { body: {} } : {}) })).status, 403, `${method} ${path}`)
@@ -53,6 +53,9 @@ test('code off: running SQL, deploying, and creating an app or a worker are refu
     const cookie = await signInAs(baseUrl, SAM)
     assert.equal((await send(baseUrl, 'POST', `/v1/resources/${res}/query`, { cookie, body: { sql: 'select 1' } })).status, 403)
     assert.equal((await send(baseUrl, 'POST', `/v1/resources/${res}/deploy`, { cookie, body: {} })).status, 403)
+    // Setting env values changes what a program runs with (NODE_OPTIONS,
+    // the database it talks to): it is running code by another door.
+    assert.equal((await send(baseUrl, 'POST', `/v1/resources/${res}/env`, { cookie, body: { set: { NODE_OPTIONS: '--inspect' } } })).status, 403)
     for (const kind of ['app', 'worker']) {
       const made = await send(baseUrl, 'POST', '/v1/projects/alpha/resources', { cookie, body: { kind, name: `${kind}one`, image: 'nginx:alpine' } })
       assert.equal(made.status, 403, kind)

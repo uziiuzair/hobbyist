@@ -82,13 +82,13 @@ The permissions, what each covers, and which cannot be contained are in
 | `GET /v1/resources/:id/connection` | `secrets.read` |
 | `GET /v1/resources/:id/logs` | `secrets.read` |
 | `POST /v1/resources/:id/query` | `database.query` |
-| `GET /v1/resources/:id/extensions` | `project.read` |
+| `GET /v1/resources/:id/extensions` | `resource.manage` |
 | `POST /v1/resources/:id/extensions` | `resource.manage` |
 | `GET /v1/resources/:id/settings` | `project.read` |
 | `POST /v1/resources/:id/settings` | `resource.manage` |
 | `POST /v1/resources/:id/deploy` | `app.deploy` |
-| `POST /v1/resources/:id/env` | `secrets.read` |
-| `GET /v1/resources/:id/queue/messages` | `project.read` |
+| `POST /v1/resources/:id/env` | `app.deploy` |
+| `GET /v1/resources/:id/queue/messages` | `secrets.read` |
 | `POST /v1/resources/:id/queue/messages` | `queue.write` |
 | `DELETE /v1/resources/:id/queue/messages` | `queue.write` |
 | `POST /v1/resources/:id/queue/retention` | `resource.manage` |
@@ -106,12 +106,29 @@ Things a permission on a route cannot say, in
   from a folder on the server.
 - `requireAdminAccount`: making, unmaking and removing an admin needs an
   admin signed in with their own account, not the box password or a token.
-- A schema diff reads a second project, which has to be the caller's to see
-  (`diffSchemasRoute`).
+- A schema diff reads a second project, and resetting a branch copies its
+  parent's data. In both, the other project has to be the caller's to see
+  (`diffSchemasRoute`, `resetBranchRoute`).
+- A snapshot belongs to the project whose id was written into it when it was
+  taken, never to whoever holds that name now (`projectOfSnapshot`). One
+  taken before 2026-12-04 carries no id and is in nobody's list.
+- An app or worker binds a database in its own project only
+  (`readDatabaseBinding`).
+- A snapshot of a pinned project restores pinned only for someone who holds
+  `box.manage`.
+- A project body carries the address allowlist only for someone who holds
+  `box.manage` (`projectFor`).
 - A list that spans projects shows each caller their own
   (`visibleProjects`).
 - A project, a branch, or a restore into a new project joins its maker's
   list (`joinCallerToProject`), and a deleted project leaves every list.
+
+## What a project list does not hide
+
+Project names are unique across the box. Someone who may create a project,
+or branch one, learns that a name is taken when they try to use it, whether
+or not that project is in their list. Nothing else about it is shown. Hiding
+this would mean names per person, which this does not do.
 
 ## What is outside this table
 

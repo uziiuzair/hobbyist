@@ -39,14 +39,11 @@ export async function getCliPolicy(identity: Identity, accountId: string): Promi
 // so switching on does not quietly undo a narrowing an admin made. Off: a
 // member.
 export async function setCliAccess(identity: Identity, accountId: string, enabled: boolean): Promise<void> {
-  const current = await readStored(identity, accountId)
-  if (!enabled) {
-    await write(identity, accountId, { ...MEMBER, projects: [] })
-    return
-  }
-  if (current.role === 'member') {
-    await write(identity, accountId, { ...DEVELOPER_DEFAULTS })
-  }
+  await refuseAdmin(identity, accountId)
+  await change(identity, accountId, (current) => {
+    if (!enabled) return { ...MEMBER, projects: [] }
+    return current.role === 'member' ? { ...DEVELOPER_DEFAULTS } : null
+  })
 }
 
 // What a person holds: their role template and what narrows it (access.ts).
@@ -64,6 +61,19 @@ export async function getAssignment(identity: Identity, accountId: string): Prom
 // Sets what a person holds. Refused for an admin: an admin holds everything
 // and has nothing to narrow. To limit an admin, unmake them first.
 export async function setAssignment(identity: Identity, accountId: string, assignment: Assignment): Promise<void> {
+  await refuseAdmin(identity, accountId)
+  const checked = assertAssignment(assignment)
+  await change(identity, accountId, () => checked)
+}
+
+// What someone unmade as an admin goes back to: a member, whatever was
+// stored for them before they were an admin. Nobody chose that older access
+// for them now, so it does not come back by itself.
+export async function clearAssignment(identity: Identity, accountId: string): Promise<void> {
+  await change(identity, accountId, () => ({ ...MEMBER, projects: [] }))
+}
+
+async function refuseAdmin(identity: Identity, accountId: string): Promise<void> {
   const ctx = await identity.auth.$context
   const user = await ctx.adapter.findOne<{ id: string; name: string; isAdmin?: boolean | number | null }>({
     model: 'user',
@@ -75,17 +85,17 @@ export async function setAssignment(identity: Identity, accountId: string, assig
   if (Boolean(user.isAdmin)) {
     throw new HobbyError('conflict', `${user.name} is an admin, and an admin has everything`, 'to limit what they can do, unmake them as an admin first')
   }
-  await write(identity, accountId, assertAssignment(assignment))
 }
 
 // A project someone just made joins their own list, so they can see what
 // they made. Nothing to do for someone who already has every project.
 export async function addProjectToAssignment(identity: Identity, accountId: string, projectId: string): Promise<void> {
-  const current = await readStored(identity, accountId)
-  if (current.role === 'member' || current.projects === 'all' || current.projects.includes(projectId)) {
-    return
-  }
-  await write(identity, accountId, { ...current, projects: [...current.projects, projectId] })
+  await change(identity, accountId, (current) => {
+    if (current.role === 'member' || current.projects === 'all' || current.projects.includes(projectId)) {
+      return null
+    }
+    return { ...current, projects: [...current.projects, projectId] }
+  })
 }
 
 // A deleted project leaves every list. Ids are never reused, so a stale one
@@ -93,28 +103,56 @@ export async function addProjectToAssignment(identity: Identity, accountId: stri
 // person has, and they no longer have this.
 export async function dropProjectEverywhere(identity: Identity, projectId: string): Promise<void> {
   const ctx = await identity.auth.$context
-  const users = await ctx.adapter.findMany<{ id: string; cliPolicy?: string | null }>({ model: 'user' })
+  const users = await ctx.adapter.findMany<{ id: string }>({ model: 'user' })
   for (const user of users) {
-    const current = parseAssignment(user.cliPolicy)
-    if (current.projects !== 'all' && current.projects.includes(projectId)) {
-      await write(identity, user.id, { ...current, projects: current.projects.filter((id) => id !== projectId) })
+    await change(identity, user.id, (current) => {
+      if (current.projects === 'all' || !current.projects.includes(projectId)) {
+        return null
+      }
+      return { ...current, projects: current.projects.filter((id) => id !== projectId) }
+    })
+  }
+}
+
+// Every write to a person's assignment goes through here, one at a time per
+// person, and each reads what is stored inside its turn. Without that, two
+// changes arriving together both read the old record and the second write
+// silently undoes the first: an admin narrows someone at the moment that
+// person creates a project, the join writes back the wide record it read,
+// and the admin's 200 was for nothing.
+//
+// `next` returns the new assignment, or null to leave it as it is.
+const queues = new WeakMap<Identity, Map<string, Promise<void>>>()
+
+function change(identity: Identity, accountId: string, next: (current: Assignment) => Assignment | null): Promise<void> {
+  let perIdentity = queues.get(identity)
+  if (perIdentity === undefined) {
+    perIdentity = new Map()
+    queues.set(identity, perIdentity)
+  }
+  const turns = perIdentity
+  const previous = turns.get(accountId) ?? Promise.resolve()
+  const mine = previous
+    .catch(() => undefined)
+    .then(async () => {
+      const ctx = await identity.auth.$context
+      const user = await ctx.adapter.findOne<{ id: string; cliPolicy?: string | null }>({
+        model: 'user',
+        where: [{ field: 'id', value: accountId }],
+      })
+      if (user === null) {
+        throw new HobbyError('usage', 'there is no such person')
+      }
+      const updated = next(parseAssignment(user.cliPolicy))
+      if (updated !== null) {
+        await ctx.internalAdapter.updateUser(accountId, { cliPolicy: serializeAssignment(updated) })
+      }
+    })
+  const settled = mine.catch(() => undefined).then(() => {
+    if (turns.get(accountId) === settled) {
+      turns.delete(accountId)
     }
-  }
-}
-
-async function readStored(identity: Identity, accountId: string): Promise<Assignment> {
-  const ctx = await identity.auth.$context
-  const user = await ctx.adapter.findOne<{ id: string; cliPolicy?: string | null }>({
-    model: 'user',
-    where: [{ field: 'id', value: accountId }],
   })
-  if (user === null) {
-    throw new HobbyError('usage', 'there is no such person')
-  }
-  return parseAssignment(user.cliPolicy)
-}
-
-async function write(identity: Identity, accountId: string, assignment: Assignment): Promise<void> {
-  const ctx = await identity.auth.$context
-  await ctx.internalAdapter.updateUser(accountId, { cliPolicy: serializeAssignment(assignment) })
+  turns.set(accountId, settled)
+  return mine
 }

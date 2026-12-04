@@ -122,6 +122,7 @@ import { treeOpsFor } from './tree-ops.js'
 import {
   deleteSnapshot,
   findSnapshot,
+  type SnapshotManifest,
   listSnapshots,
   onlineSnapshotRefusal,
   restoreSnapshot,
@@ -438,10 +439,10 @@ function readDatabaseBinding(ctx: DaemonContext, project: Project, fields: Recor
   return match.id
 }
 
-async function getProjectRoute(ctx: DaemonContext, name: string): Promise<RouteResult> {
+async function getProjectRoute(ctx: DaemonContext, req: IncomingMessage, name: string): Promise<RouteResult> {
   const project = getProjectByNameOrThrow(ctx, name)
   const resources = ctx.store.listResources(project.id)
-  return { status: 200, body: { project, resources: await toWireResources(ctx, resources) } }
+  return { status: 200, body: { project: projectFor(req, project), resources: await toWireResources(ctx, resources) } }
 }
 
 // Best-effort teardown, same shape as destroyPostgres's own contract: every
@@ -526,6 +527,7 @@ async function deleteProjectRoute(ctx: DaemonContext, name: string): Promise<Rou
   }
 
   ctx.store.deleteProject(project.id)
+  await forgetProjectInLists(ctx, project.id)
 
   if (failures.length > 0) {
     throw new HobbyError(
@@ -572,6 +574,7 @@ async function forgetReleasedProject(
     failures.push(`remove network ${project.networkName}: ${errorMessage(err)}`)
   }
   ctx.store.deleteProject(project.id)
+  await forgetProjectInLists(ctx, project.id)
 
   const kept = join(ctx.paths.projectsDir, project.name)
   if (failures.length > 0) {
@@ -637,6 +640,14 @@ async function resetBranchRoute(ctx: DaemonContext, req: IncomingMessage, name: 
   const body = await readJsonBody(req)
   const fields = isRecord(body) ? body : {}
   const allowPause = readOptionalBoolean(fields, 'allowPause', route)
+  // A reset replaces the branch's data with its parent's, and may pause the
+  // parent to copy it. The gate checked the branch. The parent has to be the
+  // caller's to see as well, or resetting would be a way to read, and stop,
+  // a project that is not in their list.
+  const parentId = ctx.store.getProjectByName(name)?.parentId
+  if (typeof parentId === 'string' && !canSeeProject(accessOfRequest(req), parentId)) {
+    throw new HobbyError('forbidden', 'the project this one was branched from is not one of yours', 'ask an admin to reset it, or to give you that project')
+  }
   const result = await resetBranch(ctx, name, { allowPause })
   return {
     status: 200,
@@ -962,8 +973,10 @@ async function createResourceRoute(
     const image = typeof fields['image'] === 'string' && fields['image'].length > 0 ? fields['image'] : null
     const rawPort = fields['port']
     const containerPort = typeof rawPort === 'number' && Number.isInteger(rawPort) ? rawPort : DEFAULT_APP_PORT
-    const databaseResourceId =
-      typeof fields['databaseResourceId'] === 'string' ? fields['databaseResourceId'] : null
+    // A database in this same project, and no other: bound by id from
+    // anywhere on the box, an app would be handed another project's
+    // superuser connection string.
+    const databaseResourceId = readDatabaseBinding(ctx, project, fields) ?? null
 
     // The build output rides on the response the same way a redeploy's
     // does (deployResourceRoute), so `hobby deploy --verbose` can print it
@@ -992,8 +1005,10 @@ async function createResourceRoute(
     // left to reject here.
     const source = readSourceInput(fields)
     refuseServerPathForDeveloper(req, source !== null)
-    const databaseResourceId =
-      typeof fields['databaseResourceId'] === 'string' ? fields['databaseResourceId'] : null
+    // A database in this same project, and no other: bound by id from
+    // anywhere on the box, an app would be handed another project's
+    // superuser connection string.
+    const databaseResourceId = readDatabaseBinding(ctx, project, fields) ?? null
 
     // A worker created WITH a source builds and deploys in this one call
     // (createWorkerResource, packages/worker/src/worker.ts), never through
@@ -2700,9 +2715,13 @@ async function takeSnapshotRoute(ctx: DaemonContext, req: IncomingMessage, name:
 // they outlive it, and "I deleted the project, what can I get back" is the
 // question this route is most needed for. validateName still runs, because
 // the name is joined into a path.
-async function listSnapshotsRoute(ctx: DaemonContext, name: string): Promise<RouteResult> {
+async function listSnapshotsRoute(ctx: DaemonContext, req: IncomingMessage, name: string): Promise<RouteResult> {
   validateName(name)
-  const snapshots = await listSnapshots(ctx, name)
+  const access = accessOfRequest(req)
+  // Snapshots are filed by name, so this directory can hold ones taken of an
+  // earlier project that had this name. Someone with every project sees
+  // them all, as before. Someone with a list sees the ones that are theirs.
+  const snapshots = (await listSnapshots(ctx, name)).filter((manifest) => can(access, 'project.read', projectOfSnapshot(ctx, manifest)))
   return { status: 200, body: { snapshots: snapshots.map(toWireSnapshotManifest) } }
 }
 
@@ -3117,12 +3136,32 @@ function accessOfRequest(req: IncomingMessage): Access {
   return accessOfCaller(callerOf(req))
 }
 
+// A project as this caller may see it. The address allowlist is a network
+// control that needs box.manage to read by its own route, so it is not
+// handed to everyone who can read the project.
+function projectFor(req: IncomingMessage, project: Project): Project {
+  if (can(accessOfRequest(req), 'box.manage', null)) {
+    return project
+  }
+  const { allowlist: _hidden, ...rest } = project as Project & { allowlist?: unknown }
+  return rest as Project
+}
+
 // The projects in a list that this caller may see. The one place a
 // permission reaches into a handler: a route that spans projects lets
 // through anyone who can read any, and shows each caller their own.
 function visibleProjects(req: IncomingMessage, projects: Project[]): Project[] {
   const access = accessOfRequest(req)
   return projects.filter((project) => canSeeProject(access, project.id))
+}
+
+// A project that is gone leaves every person's list. Called wherever a
+// project row is deleted, so the expiry sweep and an import that rolls back
+// prune too, and so does a delete whose teardown then reports a failure.
+async function forgetProjectInLists(ctx: DaemonContext, projectId: string): Promise<void> {
+  if (ctx.identity !== undefined) {
+    await dropProjectEverywhere(ctx.identity, projectId)
+  }
 }
 
 // A project someone just made is theirs to see. Without this a developer
@@ -3197,13 +3236,21 @@ const byResource: ProjectFinder = (ctx, params) => ({
   missing: new HobbyError('resource_not_found', `no resource with id ${params['id']}`),
 })
 
-// A snapshot is filed under its project's name and outlives the project. If
-// the project is gone it belongs to nobody's list, and only someone with
-// every project may touch it.
+// A snapshot is filed under its project's name and outlives the project,
+// and a name can be reused. So whose it is comes from the project id written
+// into it when it was taken, never from the name: otherwise whoever next
+// holds that name would hold a deleted project's data. If that project is
+// gone, or the snapshot predates the id being recorded, it is in nobody's
+// list and only someone with every project may touch it.
+function projectOfSnapshot(ctx: DaemonContext, manifest: SnapshotManifest): string | null {
+  const id = manifest.project.id
+  return typeof id === 'string' && ctx.store.getProject(id) !== null ? id : null
+}
+
 const bySnapshot: ProjectFinder = async (ctx, params) => {
   const found = await findSnapshot(ctx, params['id'] as string)
   return {
-    id: found === null ? null : (ctx.store.getProjectByName(found.project)?.id ?? null),
+    id: found === null ? null : projectOfSnapshot(ctx, found.manifest),
     missing: new HobbyError('resource_not_found', `no snapshot ${params['id']}`, 'run `hobby snapshot ls <project>`'),
   }
 }
@@ -3473,7 +3520,8 @@ export const ROUTES: readonly RouteDef[] = [
     handler: (_ctx, req) => {
       const caller = callerOf(req)
       const held = accessOfCaller(caller)
-      const role = caller.kind === 'account' ? caller.role : 'admin'
+      // The box password and tokens are not an account and have no role.
+      const role = caller.kind === 'account' ? caller.role : null
       const assignment = held.kind === 'assigned' ? held.assignment : null
       return { status: 200, body: renderAccess(role, held, assignment) }
     },
@@ -3547,7 +3595,10 @@ export const ROUTES: readonly RouteDef[] = [
     access: { class: 'guarded', permission: 'project.read', acrossProjects: true },
     handler: (ctx, req) => ({
       status: 200,
-      body: { projects: visibleProjects(req, ctx.store.listProjects()), defaultSleepAfterSeconds: ctx.config.sleepAfterSeconds },
+      body: {
+        projects: visibleProjects(req, ctx.store.listProjects()).map((project) => projectFor(req, project)),
+        defaultSleepAfterSeconds: ctx.config.sleepAfterSeconds,
+      },
     }),
   },
   {
@@ -3564,22 +3615,13 @@ export const ROUTES: readonly RouteDef[] = [
     method: 'GET',
     pattern: 'v1/projects/:name',
     access: guard('project.read', byName),
-    handler: (ctx, _req, { name }) => getProjectRoute(ctx, name as string),
+    handler: (ctx, req, { name }) => getProjectRoute(ctx, req, name as string),
   },
   {
     method: 'DELETE',
     pattern: 'v1/projects/:name',
     access: guard('project.delete', byName),
-    handler: async (ctx, _req, { name }) => {
-      const id = ctx.store.getProjectByName(name as string)?.id
-      const result = await deleteProjectRoute(ctx, name as string)
-      // Gone from the box, so gone from every list. Here and not in the
-      // gate, so a delete over the unix socket prunes too.
-      if (id !== undefined && ctx.identity !== undefined && ctx.store.getProject(id) === null) {
-        await dropProjectEverywhere(ctx.identity, id)
-      }
-      return result
-    },
+    handler: (ctx, _req, { name }) => deleteProjectRoute(ctx, name as string),
   },
   {
     // Creating an app or a worker builds and runs it in the same call.
@@ -3704,7 +3746,7 @@ export const ROUTES: readonly RouteDef[] = [
     method: 'GET',
     pattern: 'v1/projects/:name/snapshots',
     access: guard('project.read', byNameForSnapshots),
-    handler: (ctx, _req, { name }) => listSnapshotsRoute(ctx, name as string),
+    handler: (ctx, req, { name }) => listSnapshotsRoute(ctx, req, name as string),
   },
 
   // --- snapshots ------------------------------------------------------------
@@ -3725,7 +3767,15 @@ export const ROUTES: readonly RouteDef[] = [
     access: guard('data.branch', bySnapshot),
     handler: async (ctx, req, { id }) => {
       const result = await restoreSnapshotRoute(ctx, req, id as string)
-      await joinCallerToProject(ctx, req, (result.body as { project?: { id?: string } | null }).project?.id)
+      const restored = (result.body as { project?: Project | null }).project
+      // A snapshot of a pinned project restores as a pinned project. Pinning
+      // needs box.manage everywhere else, so here too: without it the
+      // restored project gets the box's usual sleep time.
+      if (restored !== null && restored !== undefined && restored.sleepAfterSeconds === null && !can(accessOfRequest(req), 'box.manage', null)) {
+        ctx.store.setProjectSleepAfterSeconds(restored.id, ctx.config.sleepAfterSeconds)
+        ;(result.body as { project?: Project | null }).project = ctx.store.getProject(restored.id)
+      }
+      await joinCallerToProject(ctx, req, restored?.id)
       return result
     },
   },
@@ -3781,9 +3831,11 @@ export const ROUTES: readonly RouteDef[] = [
     handler: (ctx, req, { id }) => queryRoute(ctx, req, id as string),
   },
   {
+    // Reading extensions wakes the database to ask it, so it is not a
+    // read that changes nothing, and is not a viewer's.
     method: 'GET',
     pattern: 'v1/resources/:id/extensions',
-    access: guard('project.read', byResource),
+    access: guard('resource.manage', byResource),
     handler: (ctx, _req, { id }) => getExtensionsRoute(ctx, id as string),
   },
   {
@@ -3812,10 +3864,12 @@ export const ROUTES: readonly RouteDef[] = [
     handler: (ctx, req, { id }) => deployResourceRoute(ctx, req, id as string),
   },
   {
-    // Sets env values, and answers with the names it holds.
+    // Sets env values and restarts what runs with them. It reads no secret
+    // (it answers with names only) and changes what a program runs with,
+    // which is the nearest thing to deploying without deploying.
     method: 'POST',
     pattern: 'v1/resources/:id/env',
-    access: guard('secrets.read', byResource),
+    access: guard('app.deploy', byResource),
     handler: (ctx, req, { id }) => envRoute(ctx, req, id as string),
   },
 
@@ -3826,9 +3880,11 @@ export const ROUTES: readonly RouteDef[] = [
   // resolveQueueTarget, packages/cli/src/cli/commands.ts), exactly as they
   // already do for sleep/wake/logs.
   {
+    // Peeking returns message bodies in full. They are the project's data,
+    // and often carry tokens.
     method: 'GET',
     pattern: 'v1/resources/:id/queue/messages',
-    access: guard('project.read', byResource),
+    access: guard('secrets.read', byResource),
     handler: (ctx, _req, { id }, url) => peekQueueRoute(ctx, id as string, url),
   },
   {

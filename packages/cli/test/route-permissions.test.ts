@@ -162,14 +162,16 @@ test('every guarded route names a real permission, and one about a project says 
 })
 
 test('the routes that hand back a credential need secrets.read, and the ones that run what was sent need their own', () => {
-  for (const key of ['GET v1/resources/:id/connection', 'GET v1/resources/:id/logs', 'POST v1/resources/:id/env', 'POST v1/projects/:name/eject']) {
+  for (const key of ['GET v1/resources/:id/connection', 'GET v1/resources/:id/logs', 'GET v1/resources/:id/queue/messages', 'POST v1/projects/:name/eject']) {
     const access = find(key).access
     assert.equal(access.class === 'guarded' && access.permission, 'secrets.read', key)
   }
   const query = find('POST v1/resources/:id/query').access
   assert.equal(query.class === 'guarded' && query.permission, 'database.query')
-  const deploy = find('POST v1/resources/:id/deploy').access
-  assert.equal(deploy.class === 'guarded' && deploy.permission, 'app.deploy')
+  for (const key of ['POST v1/resources/:id/deploy', 'POST v1/resources/:id/env']) {
+    const access = find(key).access
+    assert.equal(access.class === 'guarded' && access.permission, 'app.deploy', key)
+  }
 })
 
 // The same table, written out for a person to read without opening the code.
@@ -187,4 +189,19 @@ test('the written table matches the table in code', () => {
   const doc = readFileSync(join(here, '..', '..', '..', '..', 'docs', 'identity', 'specs', '2026-12-04-route-permissions.md'), 'utf8')
   const written = doc.split('\n').filter((line) => line.startsWith('| `GET') || line.startsWith('| `POST') || line.startsWith('| `DELETE') || line.startsWith('| `PUT'))
   assert.deepEqual(written, ROUTES.map(renderRow))
+})
+
+test('a viewer holds only project.read, so every route a viewer can call is a read that changes nothing', () => {
+  const readable = ROUTES.filter((r) => r.access.class === 'guarded' && r.access.permission === 'project.read').map((r) => `${r.method} ${r.pattern}`)
+  // Listed by hand on purpose: adding a route to what a viewer can reach
+  // should be a decision someone made, not a side effect.
+  assert.deepEqual(readable.sort(), [
+    'GET v1/projects',
+    'GET v1/projects/:name',
+    'GET v1/projects/:name/crons',
+    'GET v1/projects/:name/queues',
+    'GET v1/projects/:name/snapshots',
+    'GET v1/resources/:id',
+    'GET v1/resources/:id/settings',
+  ])
 })

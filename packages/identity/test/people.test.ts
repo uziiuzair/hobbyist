@@ -6,6 +6,9 @@ import { test } from 'node:test'
 import { HobbyError, openDatabaseReadOnly } from '@hobby.sh/core'
 import {
   addPerson,
+  addProjectToAssignment,
+  getAssignment,
+  setAssignment,
   createAdmin,
   createIdentity,
   createOrg,
@@ -296,5 +299,34 @@ test('a person who was never an admin can be reset at once', async () => {
   const { account, link } = await addPerson(identity, { name: 'Dana', email: 'dana@acme.test' })
   await redeemLink(identity, tokenOf(link.url), 'danas long password')
   await resetPassword(identity, ada, account.id)
+  identity.close()
+})
+
+// Review of the permission gate, finding 5: two writers on one assignment.
+test('a narrowing made at the same moment as a join is not undone by it', async () => {
+  const { identity } = await orgBox()
+  const { account, link } = await addPerson(identity, { name: 'Sam', email: 'sam@acme.test' })
+  await redeemLink(identity, tokenOf(link.url), 'sams long password')
+  await setAssignment(identity, account.id, { role: 'developer', projects: ['alpha'], secrets: true, runsCode: true, createProjects: true })
+  await Promise.all([
+    setAssignment(identity, account.id, { role: 'developer', projects: ['alpha'], secrets: false, runsCode: false, createProjects: false }),
+    addProjectToAssignment(identity, account.id, 'beta'),
+    addProjectToAssignment(identity, account.id, 'gamma'),
+  ])
+  const after = await getAssignment(identity, account.id)
+  // Whichever order they ran in, each saw the one before it. So the admin's
+  // switches are what is stored, and nothing wrote back a record it read
+  // before the narrowing.
+  assert.equal(after.secrets, false, 'the narrowing held')
+  assert.equal(after.runsCode, false, 'the narrowing held')
+  assert.equal(after.createProjects, false, 'the narrowing held')
+  assert.ok(after.projects !== 'all' && after.projects.includes('alpha'))
+
+  // And in a fixed order: narrow first, then two joins at once. Both land.
+  await setAssignment(identity, account.id, { role: 'developer', projects: ['alpha'], secrets: false, runsCode: false, createProjects: false })
+  await Promise.all([addProjectToAssignment(identity, account.id, 'beta'), addProjectToAssignment(identity, account.id, 'gamma')])
+  const joined = await getAssignment(identity, account.id)
+  assert.deepEqual([...joined.projects].sort(), ['alpha', 'beta', 'gamma'], 'two joins at once both land')
+  assert.equal(joined.secrets, false)
   identity.close()
 })

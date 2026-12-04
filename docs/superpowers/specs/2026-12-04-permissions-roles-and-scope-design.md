@@ -187,7 +187,10 @@ into a handler, and it is written once (a function that filters projects by
 caller) and used wherever a list crosses projects.
 
 **A project that is not yours does not exist.** Asking for one answers 404,
-not 403, so a name cannot be probed.
+not 403. One thing still shows: project names are unique across the box, so
+someone who may create or branch a project learns that a name is taken when
+they try to use it. Found by the independent review, and unavoidable without
+names per person.
 
 ### 5.5 Seeing it
 

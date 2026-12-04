@@ -8,6 +8,7 @@ import { HobbyError } from '@hobby.sh/core'
 import { assertPersonInput, clearPassword, hasPassword, toAccount, type Account, type UserRow } from './accounts.js'
 import type { Identity } from './identity.js'
 import { issueLink, revokeLinks, type OneTimeLink } from './links.js'
+import { clearAssignment } from './policy.js'
 import { describeAccess, parseAssignment, type Access, type Assignment } from './access.js'
 import { addMember, getOrg, type Role } from './org.js'
 
@@ -123,6 +124,11 @@ export async function setAdmin(identity: Identity, accountId: string, isAdmin: b
   }
   const ctx = await identity.auth.$context
   await ctx.internalAdapter.updateUser(accountId, { isAdmin, adminChangedAt: identity.now().toISOString() })
+  // Unmade, they are a member. Whatever access was stored for them from
+  // before they were an admin does not quietly come back.
+  if (!isAdmin) {
+    await clearAssignment(identity, accountId)
+  }
   // Their sessions end either way: what they are has changed.
   await ctx.internalAdapter.deleteUserSessions(accountId)
 }
