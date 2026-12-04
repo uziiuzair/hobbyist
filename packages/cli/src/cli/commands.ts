@@ -3262,11 +3262,10 @@ export async function cmdAuthAdminPasswd(io: Io, paths: Paths, flags: Flags): Pr
   return 0
 }
 
-// `hobby auth admin make` and `unmake`: decide who is an admin, on the box.
-// It is not done in Studio or over the network at all (design 17.2): over the
-// network one admin could unmake another, reset their password with a link
-// and make them an admin again, and a leaked token could mint an admin that
-// outlives it. So it takes a shell here.
+// `hobby auth admin make` and `unmake`: decide who is an admin, from the box.
+// Admins normally do this in Studio. This is for when no admin can: the only
+// one has left, or nobody can sign in. It takes a shell here, which is the
+// root of trust.
 export async function cmdAuthAdminRole(io: Io, paths: Paths, flags: Flags, admin: boolean): Promise<number> {
   const json = flags.json === true
   let email = typeof flags.email === 'string' ? flags.email : undefined

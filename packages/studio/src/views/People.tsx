@@ -2,8 +2,8 @@
  * People
  *
  * The people in this box's Organization, and what an admin may do to them
- * (ADR 0026): add, give or take CLI access, reset a password, remove. Not
- * who is an admin: that is decided on the box, with a shell (design 17.2). Admins and the box owner only. The daemon refuses the
+ * (ADR 0026): add, make or unmake an admin, give or take CLI access, reset a
+ * password, remove. Admins and the box owner only. The daemon refuses the
  * routes behind every button here to anyone else, whatever this page shows.
  *
  * Four sentences on this page are not decoration and should not be softened:
@@ -35,7 +35,9 @@ interface FreshLink {
 type Pending =
   | { kind: "cli-on"; person: api.Person }
   | { kind: "remove"; person: api.Person }
-  | { kind: "reset"; person: api.Person };
+  | { kind: "reset"; person: api.Person }
+  | { kind: "make-admin"; person: api.Person }
+  | { kind: "unmake-admin"; person: api.Person };
 
 function roleWord(role: api.Role): string {
   if (role === "admin") return "Admin";
@@ -128,6 +130,7 @@ export function People({
   }
 
   const myEmail = who?.kind === "account" ? who.email : null;
+  const manageAdmins = api.mayManageAdmins(who);
 
   const columns: Column<api.Person>[] = [
     {
@@ -202,10 +205,34 @@ export function People({
               {person.hasPassword ? "Reset password" : "New link"}
             </Button>
           )}
-          {person.role === "admin" && (
-            <span className="text-ink-3 text-xs">Managed on the box</span>
+          {person.role !== "admin" && manageAdmins && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="small"
+              disabled={busy || !person.hasPassword}
+              onClick={() => setPending({ kind: "make-admin", person })}
+            >
+              Make admin
+            </Button>
           )}
-          {person.role !== "admin" && (
+          {person.role === "admin" && manageAdmins && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="small"
+              disabled={busy}
+              onClick={() => setPending({ kind: "unmake-admin", person })}
+            >
+              Unmake admin
+            </Button>
+          )}
+          {person.role === "admin" && !manageAdmins && (
+            <span className="text-ink-3 text-xs">
+              Sign in as an admin to change
+            </span>
+          )}
+          {(person.role !== "admin" || manageAdmins) && (
             <Button
               type="button"
               variant="ghost"
@@ -297,6 +324,30 @@ export function People({
               </p>
             </>
           )}
+          {pending.kind === "make-admin" && (
+            <>
+              <p className="text-ink text-sm font-medium">
+                Make {pending.person.name} an admin?
+              </p>
+              <p className="text-ink-2 text-sm leading-relaxed">
+                An admin can do everything on this box that you can, including
+                adding and removing people and admins. They are signed out so
+                it takes effect, and sign in again as an admin.
+              </p>
+            </>
+          )}
+          {pending.kind === "unmake-admin" && (
+            <>
+              <p className="text-ink text-sm font-medium">
+                Take admin away from {pending.person.name}?
+              </p>
+              <p className="text-ink-2 text-sm leading-relaxed">
+                They are signed out now and become a member, with no CLI
+                access. Their password cannot be reset by link for a day after
+                this. The last admin cannot be unmade.
+              </p>
+            </>
+          )}
           <div className="flex items-center gap-2">
             <Button
               type="button"
@@ -314,6 +365,10 @@ export function People({
                     await api.removePerson(person.id);
                     return null;
                   }
+                  if (kind === "make-admin" || kind === "unmake-admin") {
+                    await api.setPersonAdmin(person.id, kind === "make-admin");
+                    return null;
+                  }
                   const reset = await api.resetPersonPassword(person.id);
                   return { name: person.name, link: reset.link };
                 });
@@ -322,6 +377,8 @@ export function People({
               {pending.kind === "cli-on" && "Give CLI access"}
               {pending.kind === "remove" && "Remove"}
               {pending.kind === "reset" && "Yes, make the link"}
+              {pending.kind === "make-admin" && "Make admin"}
+              {pending.kind === "unmake-admin" && "Unmake admin"}
             </Button>
             <Button
               type="button"
@@ -384,9 +441,9 @@ export function People({
         </div>
         <p className="text-ink-3 text-xs leading-normal">
           They start as a member, with no password. You get a link for them to
-          choose one. Who is an admin is decided on the box, not here: a shell
-          there, and <CopyCode>hobby auth admin make</CopyCode>,{" "}
-          <CopyCode>unmake</CopyCode> or <CopyCode>passwd</CopyCode>.
+          choose one. An admin's own password is never reset from here: that
+          is done on the box, with <CopyCode>hobby auth admin passwd</CopyCode>
+          .
         </p>
       </form>
     </Page>

@@ -612,6 +612,48 @@ All nine steps of "Done means" in section 15 of the design, in order, on `arlo-w
 
 ---
 
+# Phase F: deploy by uploading (added 2026-12-04, not yet designed)
+
+Uzair's decision, 2026-12-04: **the CLI deploys an artifact.** What is built
+on the developer's machine is what is sent. A Next.js app is built there and
+its bundle is deployed. Python has no build step in that sense, so it is sent
+however Python likes to be run.
+
+Why this is needed, from the code. `hobby deploy` sends the daemon a folder
+path (`cmdDeploy` in `packages/cli/src/cli/commands.ts`, `readSourceInput` in
+`packages/cli/src/daemon/routes.ts`). That only works when the CLI and the
+daemon see the same disk. Two things follow:
+
+- From another machine, a deploy names a folder that does not exist on the
+  box.
+- A person with CLI access is refused a server folder on purpose
+  (`refuseServerPathForDeveloper`), so today they can only deploy an image.
+
+Uploading fixes both, and it is the `hobby deploy` of the original vision
+("uploading artifacts and hobby.json").
+
+This phase is **not planned to the task**. It needs a short design first,
+because these are product decisions and not details:
+
+1. **What an artifact is.** A compressed folder plus the app spec
+   (`hobby.json`)? Or a built image pushed to a registry the box runs?
+2. **Who knows how to run it.** "However Python likes" means something on the
+   box turns a folder of Python into a running container. Either Hobbyist
+   ships a small set of runtimes (Node, Python, static files) and picks one
+   from the spec, or the developer always supplies a Dockerfile and the box
+   builds from the uploaded folder.
+3. **Where the build happens.** Next.js built on the laptop means the laptop
+   and the box must agree on platform (a Mac laptop, a Linux box) for
+   anything with native parts. A build on the box from uploaded source does
+   not have that problem and costs the box's memory.
+4. **Limits.** How big an upload may be, where it is kept, and for how long.
+5. **Order.** It depends on Phase E (the CLI signing in as a person) to be
+   useful to anyone but the box owner. It does not depend on Phase D.
+
+What is already settled by the design and holds here: an upload is unpacked
+into a folder the daemon chooses, never one the caller names, and deploying is
+a developer's route marked as running code.
+
 ## Decisions made while writing this plan, for Uzair to check
 
 1. **The router becomes a table in Phase C (Task C1).** The design assumed a route table existed. It does not. Making `class` a required field of each route is stronger than the design's "a test compares two tables", because an unclassified route cannot be written at all.

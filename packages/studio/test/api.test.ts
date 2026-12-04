@@ -250,6 +250,7 @@ test('the people calls use the routes the daemon documents', async () => {
   const calls = installFakeFetch(() => jsonResponse(200, { people: [], link: { url: 'x', expiresAt: 'y' }, ok: true }))
   await api.listPeople()
   await api.addPerson('Dana Reyes', 'dana@acme.test')
+  await api.setPersonAdmin('p 1', true)
   await api.setPersonCliAccess('p 1', false)
   await api.resetPersonPassword('p 1')
   await api.removePerson('p 1')
@@ -259,6 +260,7 @@ test('the people calls use the routes the daemon documents', async () => {
     [
       ['GET', '/v1/people', undefined],
       ['POST', '/v1/people', { name: 'Dana Reyes', email: 'dana@acme.test' }],
+      ['POST', '/v1/people/p%201/admin', { admin: true }],
       ['POST', '/v1/people/p%201/cli-access', { enabled: false }],
       ['POST', '/v1/people/p%201/reset-password', {}],
       ['DELETE', '/v1/people/p%201', undefined],
@@ -318,4 +320,11 @@ test('linkOnThisOrigin moves a one-time link onto the address the admin is using
 test('linkOnThisOrigin leaves alone anything that is not a set-password link', () => {
   assert.equal(api.linkOnThisOrigin('not a url', 'https://hobby.acme.test'), 'not a url')
   assert.equal(api.linkOnThisOrigin('https://evil.test/#/elsewhere/tok', 'https://hobby.acme.test'), 'https://evil.test/#/elsewhere/tok')
+})
+
+test('mayManageAdmins is true only for an admin signed in with their own account', () => {
+  assert.equal(api.mayManageAdmins(undefined), false)
+  assert.equal(api.mayManageAdmins({ kind: 'box-owner' }), false, 'the box password cannot mint an admin over the network')
+  assert.equal(api.mayManageAdmins({ kind: 'account', name: 'A', email: 'a@x', isAdmin: true, role: 'admin' }), true)
+  assert.equal(api.mayManageAdmins({ kind: 'account', name: 'S', email: 's@x', isAdmin: false, role: 'developer' }), false)
 })

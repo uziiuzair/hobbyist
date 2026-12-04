@@ -48,6 +48,7 @@ runs what the caller sent. Nothing reads it yet.
 | `POST /v1/org` | socket-only |  |
 | `GET /v1/people` | admin |  |
 | `POST /v1/people` | admin |  |
+| `POST /v1/people/:id/admin` | admin |  |
 | `POST /v1/people/:id/cli-access` | admin |  |
 | `POST /v1/people/:id/reset-password` | admin |  |
 | `DELETE /v1/people/:id` | admin |  |
@@ -104,16 +105,20 @@ out of confirming it:
   developer's, as the design listed, including a restore in place.
 - `GET /v1/projects/:name/allowlist` is an admin's along with the two routes
   that change it, so one screen is not half visible.
-- **Who is an admin is decided on the box, never over the network.** The
-  design's People screen (10.5) let an admin make or unmake an admin, and its
-  security section (17.2) made creating an admin socket-only for every
-  caller. Section 17 overrides, and an independent review showed why it has
-  to: over the network one admin could unmake another, reset their password
-  with a link, redeem it, and make them an admin again, and a leaked box
-  token could mint an admin that outlives it. So making and unmaking an admin
-  is `POST /v1/identity/admins/role`, socket-only, behind `hobby auth admin
-  make` and `unmake`. An admin is also never removed over the network, and a
-  one-time link never sets an admin's password.
+- **Admins manage admins, in Studio, signed in as themselves** (Uzair,
+  2026-12-04: a company cannot be asked to find a shell to promote or
+  offboard an admin). `POST /v1/people/:id/admin`, and removing an admin
+  with `DELETE /v1/people/:id`, are an admin's. Inside the handler they are
+  refused to the box password and to tokens made with it
+  (`requireAdminAccount` in `routes.ts`), which are the box owner everywhere
+  else: a leaked one could otherwise make an admin that outlives it. An
+  independent review also showed one admin could unmake another, reset their
+  password with a link, redeem it and make them an admin again. That is
+  closed without taking admin management away: an admin's password is never
+  reset by link, a link never sets one, and someone just unmade cannot be
+  reset by link for a day. The same change can be made from the box, for when
+  no admin can sign in: `POST /v1/identity/admins/role`, socket-only, behind
+  `hobby auth admin make` and `unmake`.
 - Creating a project is a developer's, but choosing how long it stays awake
   while doing so is refused to a developer inside the handler
   (`refuseSleepPolicyForDeveloper`), since the sleep-policy route is an

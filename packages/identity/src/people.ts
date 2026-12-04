@@ -16,7 +16,11 @@ export interface Person extends Account {
   hasPassword: boolean
 }
 
-type PersonRow = UserRow & { cliPolicy?: string | null }
+type PersonRow = UserRow & { cliPolicy?: string | null; adminChangedAt?: string | null }
+
+// How long after someone stops being an admin before their password can be
+// reset by link.
+const RESET_HOLD_MS = 24 * 60 * 60 * 1000
 
 async function allUsers(identity: Identity): Promise<PersonRow[]> {
   const ctx = await identity.auth.$context
@@ -68,17 +72,27 @@ export async function addPerson(identity: Identity, input: { name: string; email
   return { account: toAccount(user as UserRow), link: await issueLink(identity, user.id) }
 }
 
-// Makes or unmakes an admin. Called only from a route the unix socket
-// serves: who is an admin is decided on the box, by someone with a shell
-// there (design 17.2), never over the network, not even by another admin.
-// The reason is what one admin could otherwise do to another: unmake them,
-// reset their password with a link, and make them an admin again, and so
-// hold their account.
+// Makes or unmakes an admin. Admins manage admins, in Studio (Uzair,
+// 2026-12-04): a company cannot be asked to find a shell to promote or
+// offboard one. The route that calls this lets an admin's own account do it,
+// and the unix socket, and nobody else.
+//
+// What that opens, and what closes it again. An admin who could unmake
+// another, reset their password with a link, redeem it and make them an
+// admin again would hold that person's account. Admins are peers and can
+// remove each other outright, so this is about doing it quietly under
+// someone else's name. Three things stop it:
+//
+// - an admin's password is never reset by link, and a link never sets one
+//   (resetPassword below, redeemLink in links.ts);
+// - someone unmade as an admin cannot be reset by link for a day
+//   (RESET_HOLD_MS), a day in which they, signed out and no longer an admin,
+//   and every other admin can see what happened;
+// - making someone an admin withdraws any link waiting for them, and is
+//   refused for someone who has not set a password.
 //
 // The last admin cannot be unmade: a box with an org and nobody to run it
-// could only be fixed from a shell. Someone with no password yet cannot be
-// made an admin: any link waiting for them is withdrawn, and an admin's
-// password is set on the box.
+// could only be fixed from a shell.
 export async function setAdmin(identity: Identity, accountId: string, isAdmin: boolean): Promise<void> {
   const row = await findUser(identity, accountId)
   if (!isAdmin) {
@@ -94,7 +108,7 @@ export async function setAdmin(identity: Identity, accountId: string, isAdmin: b
     await revokeLinks(identity, accountId)
   }
   const ctx = await identity.auth.$context
-  await ctx.internalAdapter.updateUser(accountId, { isAdmin })
+  await ctx.internalAdapter.updateUser(accountId, { isAdmin, adminChangedAt: identity.now().toISOString() })
   // Their sessions end either way: what they are has changed.
   await ctx.internalAdapter.deleteUserSessions(accountId)
 }
@@ -113,14 +127,26 @@ export async function setAdminByEmail(identity: Identity, email: string, isAdmin
 // Resets a person's password: their old one stops working and their sessions
 // end now, and the link that comes back lets them choose a new one.
 //
-// Not for admins. An admin's password is reset on the box, by someone with a
-// shell there, so that one admin's stolen session cannot be turned into every
-// admin's account.
+// Not for admins, and not for someone who was one within the last day. An
+// admin's password is set on the box, by someone with a shell there, so that
+// one admin's stolen session cannot be turned into another admin's account.
 export async function resetPassword(identity: Identity, actor: Account | null, accountId: string): Promise<OneTimeLink> {
   const row = await findUser(identity, accountId)
   if (Boolean(row.isAdmin)) {
     const whose = row.id === actor?.id ? 'your own password' : `${row.name}'s password, because they are an admin`
     throw new HobbyError('conflict', `I cannot reset ${whose} from here`, 'an admin\'s password is set on the box itself, with `hobby auth admin passwd`')
+  }
+  // Not for someone who was an admin until recently: see setAdmin.
+  const changedAt = typeof row.adminChangedAt === 'string' ? Date.parse(row.adminChangedAt) : Number.NaN
+  if (Number.isFinite(changedAt)) {
+    const until = changedAt + RESET_HOLD_MS
+    if (identity.now().getTime() < until) {
+      throw new HobbyError(
+        'conflict',
+        `${row.name} was an admin until recently, so I will not reset their password yet`,
+        `this is possible after ${new Date(until).toISOString()}. Until then their own password still works, and it can be set on the box`
+      )
+    }
   }
   const ctx = await identity.auth.$context
   await clearPassword(identity, accountId)
@@ -134,15 +160,7 @@ export async function resetPassword(identity: Identity, actor: Account | null, a
 // that calls it says so.
 export async function removePerson(identity: Identity, accountId: string): Promise<void> {
   const row = await findUser(identity, accountId)
-  // Over the network an admin is never removed: that would be unmaking an
-  // admin by another name. They are unmade on the box first.
-  if (Boolean(row.isAdmin)) {
-    throw new HobbyError(
-      'conflict',
-      `${row.name} is an admin, so I cannot remove them from here`,
-      'unmake them on the box first, with `hobby auth admin unmake`'
-    )
-  }
+  await assertNotLastAdmin(identity, row, 'remove them')
   const ctx = await identity.auth.$context
   await ctx.internalAdapter.deleteUserSessions(accountId)
   await revokeLinks(identity, accountId)

@@ -66,6 +66,10 @@ function buildAuth(database: unknown, baseUrl: string, secret: string, trustedOr
         // record (policy.ts). A record and not a boolean so it can later
         // narrow by project or by kind of action without a new column.
         cliPolicy: { type: 'string', required: false, input: false },
+        // When this account's admin flag last changed, as an ISO time. Read
+        // by people.ts to hold back a password reset for someone who was an
+        // admin until recently.
+        adminChangedAt: { type: 'string', required: false, input: false },
       },
     },
     rateLimit: { enabled: false },

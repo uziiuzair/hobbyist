@@ -243,19 +243,56 @@ test('the box password session passes the gate as the box owner', async () => {
 
 // --- from the review of the gate --------------------------------------------
 
-test('over the network nobody makes or unmakes an admin: not an admin, not the box owner', async () => {
-  const { ctx, admin, member } = await buildOrgBox()
+test('an admin makes and unmakes an admin in Studio; the box password and a token cannot', async () => {
+  const { ctx, admin, member, developer } = await buildOrgBox()
   await setOperatorPassword(ctx.paths, OPERATOR_PASSWORD)
   const token = await issueToken(ctx.paths, 'laptop')
   await withNetworkListener(ctx, async (baseUrl) => {
-    const cookie = await signInAs(baseUrl, ADA)
-    for (const opts of [{ cookie }, { headers: { authorization: `Bearer ${token}` } }]) {
-      assert.equal((await send(baseUrl, 'POST', `/v1/people/${member.id}/admin`, { ...opts, body: { admin: true } })).status, 404)
-      assert.equal((await send(baseUrl, 'POST', `/v1/people/${admin.id}/admin`, { ...opts, body: { admin: false } })).status, 404)
-      assert.equal((await send(baseUrl, 'DELETE', `/v1/people/${admin.id}`, opts)).status, 409)
+    const operator = (await send(baseUrl, 'POST', '/studio/login', { body: { password: OPERATOR_PASSWORD } })).setCookies[0]?.split(';')[0] ?? ''
+    // A leaked token or box password must not be able to mint an admin that
+    // outlives it, nor to remove one.
+    for (const opts of [{ cookie: operator }, { headers: { authorization: `Bearer ${token}` } }]) {
+      const res = await send(baseUrl, 'POST', `/v1/people/${member.id}/admin`, { ...opts, body: { admin: true } })
+      assert.equal(res.status, 403)
+      assert.equal((await send(baseUrl, 'POST', `/v1/people/${admin.id}/admin`, { ...opts, body: { admin: false } })).status, 403)
+      assert.equal((await send(baseUrl, 'DELETE', `/v1/people/${admin.id}`, opts)).status, 403)
     }
-    const people = (await send(baseUrl, 'GET', '/v1/people', { cookie })).body as { people: Array<{ email: string; role: string }> }
-    assert.deepEqual(people.people.filter((p) => p.role === 'admin').map((p) => p.email), [ADA.email])
+    const sam = await signInAs(baseUrl, SAM)
+    assert.equal((await send(baseUrl, 'POST', `/v1/people/${member.id}/admin`, { cookie: sam, body: { admin: true } })).status, 403)
+
+    const cookie = await signInAs(baseUrl, ADA)
+    assert.equal((await send(baseUrl, 'POST', `/v1/people/${admin.id}/admin`, { cookie, body: { admin: false } })).status, 409, 'the last admin')
+    assert.equal((await send(baseUrl, 'POST', `/v1/people/${member.id}/admin`, { cookie, body: { admin: true } })).status, 200)
+    assert.equal((await send(baseUrl, 'POST', `/v1/people/${member.id}/admin`, { cookie, body: { admin: 'yes' } })).status, 400)
+    const dana = await signInAs(baseUrl, DANA)
+    assert.equal((await send(baseUrl, 'GET', '/v1/people', { cookie: dana })).status, 200, 'the new admin, signed in again')
+    assert.equal((await send(baseUrl, 'POST', `/v1/people/${member.id}/admin`, { cookie, body: { admin: false } })).status, 200)
+    assert.equal((await send(baseUrl, 'GET', '/v1/people', { cookie: dana })).status, 401, 'signed out by the change')
+    void developer
+  })
+})
+
+test('the takeover does not work: unmake, then reset by link, is refused', async () => {
+  const { ctx, member } = await buildOrgBox()
+  await withNetworkListener(ctx, async (baseUrl) => {
+    const cookie = await signInAs(baseUrl, ADA)
+    assert.equal((await send(baseUrl, 'POST', `/v1/people/${member.id}/admin`, { cookie, body: { admin: true } })).status, 200)
+    assert.equal((await send(baseUrl, 'POST', `/v1/people/${member.id}/reset-password`, { cookie, body: {} })).status, 409, 'an admin')
+    assert.equal((await send(baseUrl, 'POST', `/v1/people/${member.id}/admin`, { cookie, body: { admin: false } })).status, 200)
+    const reset = await send(baseUrl, 'POST', `/v1/people/${member.id}/reset-password`, { cookie, body: {} })
+    assert.equal(reset.status, 409, 'just unmade')
+    assert.equal(JSON.stringify(reset.body).includes('set-password'), false)
+    assert.equal((await send(baseUrl, 'POST', '/identity/sign-in/email', { body: { email: DANA.email, password: DANA.password } })).status, 200, 'their own password still works')
+  })
+})
+
+test('an admin removes another admin, never the last one', async () => {
+  const { ctx, admin, member } = await buildOrgBox()
+  await withNetworkListener(ctx, async (baseUrl) => {
+    const cookie = await signInAs(baseUrl, ADA)
+    await send(baseUrl, 'POST', `/v1/people/${member.id}/admin`, { cookie, body: { admin: true } })
+    assert.equal((await send(baseUrl, 'DELETE', `/v1/people/${member.id}`, { cookie })).status, 200)
+    assert.equal((await send(baseUrl, 'DELETE', `/v1/people/${admin.id}`, { cookie })).status, 409)
   })
 })
 

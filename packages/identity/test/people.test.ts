@@ -178,7 +178,7 @@ test('a change of admin signs that person out, so it takes effect', async () => 
 // The takeover the review of Phase C found, step by step: unmake an admin,
 // reset them with a link, redeem it, make them an admin again.
 test('a link never sets the password of someone who is an admin when it is used', async () => {
-  const { identity, ada } = await orgBox()
+  const { identity, ada, now } = await orgBox()
   const { account, link } = await addPerson(identity, { name: 'Bob', email: 'bob@acme.test' })
   await redeemLink(identity, tokenOf(link.url), 'bobs first password')
   // A reset link made while Bob is a member...
@@ -192,6 +192,8 @@ test('a link never sets the password of someone who is an admin when it is used'
   // and one that somehow still exists for an admin is refused at the door.
   const ctx = await identity.auth.$context
   await ctx.internalAdapter.updateUser(account.id, { isAdmin: false })
+  // Past the day's hold, so it is the admin check at the door being tested.
+  now.value += 25 * 60 * 60 * 1000
   const planted = await resetPassword(identity, ada, account.id)
   await ctx.internalAdapter.updateUser(account.id, { isAdmin: true })
   await assert.rejects(redeemLink(identity, tokenOf(planted.url), 'an attackers password'), isRefused('unauthorized'))
@@ -225,7 +227,7 @@ test('two requests with one link: exactly one of them sets the password', async 
   identity.close()
 })
 
-test('removing a person ends their sessions and frees their email, and an admin is never removed this way', async () => {
+test('removing a person ends their sessions and frees their email, but never the last admin', async () => {
   const { identity, ada } = await orgBox()
   const { account, link } = await addPerson(identity, { name: 'Dana', email: 'dana@acme.test' })
   await redeemLink(identity, tokenOf(link.url), 'danas long password')
@@ -236,10 +238,11 @@ test('removing a person ends their sessions and frees their email, and an admin 
   assert.equal(await roleOf(identity, account.id), null)
   assert.equal((await signInWithPassword(identity, 'dana@acme.test', 'danas long password')).ok, false)
   await addPerson(identity, { name: 'New Dana', email: 'dana@acme.test' })
-  // An admin is never removed this way, last or not: unmade on the box first.
+  // The last admin stays. Another admin can be removed.
   await assert.rejects(removePerson(identity, ada.id), isRefused('conflict'))
   const grace = await createAdmin(identity, { name: 'Grace', email: 'grace@acme.test', password: GOOD_PASSWORD })
-  await assert.rejects(removePerson(identity, grace.id), isRefused('conflict'))
+  await removePerson(identity, grace.id)
+  assert.equal(await roleOf(identity, grace.id), null)
   await assert.rejects(removePerson(identity, 'no-such-id'), isRefused('usage'))
   identity.close()
 })
@@ -267,5 +270,31 @@ test('a link is built from the stored address of the box, whatever that is', asy
   await createOrg(identity, { name: 'Acme' })
   const { link } = await addPerson(identity, { name: 'Dana', email: 'dana@acme.test' })
   assert.ok(link.url.startsWith('https://hobby.acme.test/'), link.url)
+  identity.close()
+})
+
+// The takeover the review of Phase C found: unmake an admin, reset them with
+// a link, redeem it, make them an admin again. Admins are managed in Studio
+// (Uzair, 2026-12-04), so the first step is allowed. The second is what is
+// held back, for a day, in which the person and every other admin can see
+// what happened.
+test('someone just unmade as an admin cannot have their password reset by link for a day', async () => {
+  const { identity, ada, now } = await orgBox()
+  const bob = await createAdmin(identity, { name: 'Bob', email: 'bob@acme.test', password: GOOD_PASSWORD })
+  await setAdmin(identity, bob.id, false)
+  await assert.rejects(resetPassword(identity, ada, bob.id), (err: unknown) => err instanceof HobbyError && err.code === 'conflict' && /was an admin/.test(err.message))
+  now.value += 23 * 60 * 60 * 1000
+  await assert.rejects(resetPassword(identity, ada, bob.id), isRefused('conflict'))
+  now.value += 2 * 60 * 60 * 1000
+  const link = await resetPassword(identity, ada, bob.id)
+  assert.ok(link.url.includes('/#/set-password/'))
+  identity.close()
+})
+
+test('a person who was never an admin can be reset at once', async () => {
+  const { identity, ada } = await orgBox()
+  const { account, link } = await addPerson(identity, { name: 'Dana', email: 'dana@acme.test' })
+  await redeemLink(identity, tokenOf(link.url), 'danas long password')
+  await resetPassword(identity, ada, account.id)
   identity.close()
 })

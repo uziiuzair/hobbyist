@@ -90,3 +90,20 @@ review did find, all fixed:
   with CLI access uses Studio. Signing the CLI in as a person is Phase E.
 - A developer redeploying an existing app from a folder: refused in a
   reviewer's run by hand, not covered by a test here.
+
+## Changed on 2026-12-04
+
+Uzair's decision: admins are managed by admins, in Studio, not from a shell.
+A company cannot be asked to find one to promote or offboard an admin. So the
+"on the box only" rule above, and step 11's 404, no longer hold:
+
+- An admin makes, unmakes and removes admins on the People screen.
+- The box password and tokens made with it still cannot, over the network: a
+  leaked one must not be able to make an admin that outlives it.
+- The takeover the review found is closed another way. An admin's password is
+  never reset by link, a link never sets one, and someone just unmade as an
+  admin cannot be reset by link for a day.
+- `hobby auth admin make` and `unmake` stay, for when no admin can sign in.
+
+Not walked on the bench again after this change. Covered by tests through the
+real gate (`packages/cli/test/authorize.test.ts`).

@@ -20,6 +20,8 @@ import {
   listPeople,
   removePerson,
   resetPassword,
+  roleOf,
+  setAdmin,
   setAdminByEmail,
   setAdminPassword,
   setCliAccess,
@@ -2985,6 +2987,23 @@ async function requireOrgIdentity(ctx: DaemonContext): Promise<Identity> {
   return identity
 }
 
+// Who is an admin is for admins to decide, signed in as themselves, or for
+// someone with a shell on the box. Not for the box password or a token made
+// with it, even though those are the box owner everywhere else: a leaked one
+// could otherwise make an admin account that goes on working after the token
+// is revoked and the password changed (review of Phase C, finding 2).
+function requireAdminAccount(req: IncomingMessage, what: string): void {
+  const caller = callerOf(req)
+  if (caller.kind === 'socket' || (caller.kind === 'account' && caller.role === 'admin')) {
+    return
+  }
+  throw new HobbyError(
+    'forbidden',
+    `${what} needs an admin signed in with their own account`,
+    'the box password and tokens made with it cannot do this. Sign in to Studio as an admin, or use `hobby auth admin` on the box'
+  )
+}
+
 // Pinning a project awake spends the box's memory for everyone, which is why
 // changing a project's sleep policy is an admin's route. Creating a project
 // takes the same field, so it is refused there to anyone who is not one.
@@ -3100,10 +3119,9 @@ export const ROUTES: readonly RouteDef[] = [
 
   {
     // POST /v1/identity/admins/role: make someone an admin, or unmake one, by
-    // email. Socket-only, for every caller (design 17.2). Who is an admin is
-    // decided on the box: over the network one admin could otherwise unmake
-    // another, reset their password with a link, and make them an admin
-    // again, and a leaked token could mint an admin that outlives it.
+    // email, from the box. The same thing an admin does in Studio
+    // (POST /v1/people/:id/admin), for when there is no admin who can: the
+    // only admin has left, or nobody can sign in. Socket-only.
     method: 'POST',
     pattern: 'v1/identity/admins/role',
     class: 'socket-only',
@@ -3174,6 +3192,23 @@ export const ROUTES: readonly RouteDef[] = [
     },
   },
   {
+    // Makes or unmakes an admin. An admin's own account, and nobody else
+    // over the network: see requireAdminAccount.
+    method: 'POST',
+    pattern: 'v1/people/:id/admin',
+    class: 'admin',
+    handler: async (ctx, req, { id }) => {
+      requireAdminAccount(req, 'Making or unmaking an admin')
+      const body = await readJsonBody(req)
+      const admin = isRecord(body) ? body['admin'] : undefined
+      if (typeof admin !== 'boolean') {
+        throw new HobbyError('usage', 'admin is required', 'expects { "admin": true } or { "admin": false }')
+      }
+      await setAdmin(await requireOrgIdentity(ctx), id as string, admin)
+      return { status: 200, body: { ok: true } }
+    },
+  },
+  {
     // CLI access: whether this person may use the CLI and Studio. That is
     // code execution on this machine, and the screen that calls this says so.
     method: 'POST',
@@ -3203,8 +3238,13 @@ export const ROUTES: readonly RouteDef[] = [
     method: 'DELETE',
     pattern: 'v1/people/:id',
     class: 'admin',
-    handler: async (ctx, _req, { id }) => {
-      await removePerson(await requireOrgIdentity(ctx), id as string)
+    handler: async (ctx, req, { id }) => {
+      const identity = await requireOrgIdentity(ctx)
+      // Removing an admin is unmaking one by another name.
+      if ((await roleOf(identity, id as string)) === 'admin') {
+        requireAdminAccount(req, 'Removing an admin')
+      }
+      await removePerson(identity, id as string)
       return { status: 200, body: { deleted: true } }
     },
   },

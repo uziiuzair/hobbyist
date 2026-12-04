@@ -206,6 +206,14 @@ export function landingFor(who: Who | undefined): "studio" | "member" {
   return who.role === "admin" || who.role === "developer" ? "studio" : "member";
 }
 
+// Whether to offer making, unmaking and removing admins. An admin signed in
+// with their own account, and not the box password: the daemon refuses that
+// to the box password and to tokens, so a leaked one cannot make an admin
+// that outlives it.
+export function mayManageAdmins(who: Who | undefined): boolean {
+  return who !== undefined && who.kind === "account" && who.role === "admin";
+}
+
 // Whether to show the People screen. The daemon refuses the routes behind it
 // to anyone else regardless.
 export function mayManagePeople(who: Who | undefined): boolean {
@@ -492,6 +500,13 @@ export function addPerson(
   email: string,
 ): Promise<{ person: Person; link: OneTimeLink }> {
   return request("/v1/people", jsonBody({ name, email }));
+}
+
+export function setPersonAdmin(id: string, admin: boolean): Promise<void> {
+  return request(
+    `/v1/people/${encodeURIComponent(id)}/admin`,
+    jsonBody({ admin }),
+  );
 }
 
 export function setPersonCliAccess(
