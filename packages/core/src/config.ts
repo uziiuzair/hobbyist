@@ -32,6 +32,16 @@ export interface Paths {
   socketPath: string
   projectsDir: string
   configPath: string
+  // What `hobby setup` recorded about this box (box-config.ts). Not the
+  // project file above: that one is found by walking up from a working
+  // directory, this one belongs to the machine.
+  boxConfigPath: string
+  // Accounts, sessions and the org (ADR 0026). Its own file, never state.db:
+  // identity does not eject and is not in a snapshot.
+  identityDbPath: string
+  // The per-install secret Better Auth signs and encrypts with. Losing it
+  // while identity.db survives is refused at start, never repaired.
+  identitySecretPath: string
   // The resource's own directory, holding whichever parts its kind uses.
   resourceDir(project: string, resource: string): string
   resourcePath(project: string, resource: string, part: ResourcePart): string
@@ -46,6 +56,9 @@ export function resolvePaths(env: NodeJS.ProcessEnv = process.env): Paths {
     socketPath: join(home, 'hobby.sock'),
     projectsDir,
     configPath: join(home, 'hobby.json'),
+    boxConfigPath: join(home, 'config.json'),
+    identityDbPath: join(home, 'identity.db'),
+    identitySecretPath: join(home, 'identity.secret'),
     resourceDir(project: string, resource: string): string {
       return join(projectsDir, project, resource)
     },
@@ -153,6 +166,11 @@ export interface HobbyConfig {
   // catch-all, which is correct for a box that runs apps and does not
   // want its control plane on the network.
   caddyStudioHost: string | null
+  // Extra hostnames Studio answers to, beyond loopback, caddyStudioHost and
+  // this machine's tailnet name (studio/routes.ts's refuseUnknownHost). For
+  // an operator who fronts Studio with their own reverse proxy or tunnel.
+  // HOBBY_STUDIO_HOSTS, comma-separated. Optional, and absent means none.
+  studioHosts?: string[]
   // The project this directory belongs to, written by `hobby link` (ADR 0018).
   // Null means unlinked, and commands that need a project ask for one.
   project: string | null
@@ -342,6 +360,11 @@ function readEnvConfig(env: NodeJS.ProcessEnv): Partial<HobbyConfig> {
   }
   if (env.HOBBY_CADDY_STUDIO_HOST !== undefined) {
     config.caddyStudioHost = env.HOBBY_CADDY_STUDIO_HOST
+  }
+  if (env.HOBBY_STUDIO_HOSTS !== undefined) {
+    config.studioHosts = env.HOBBY_STUDIO_HOSTS.split(',')
+      .map((host) => host.trim().toLowerCase())
+      .filter((host) => host.length > 0)
   }
   return config
 }

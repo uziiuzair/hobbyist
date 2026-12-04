@@ -776,6 +776,16 @@ async function handleCancel(
 // The allowlist check, and the report of a refusal. A lookup that throws (the
 // store unreadable) refuses: an allowlist that cannot be read is not one that
 // can be assumed open.
+// Why a wake failed, as told to a client that has not authenticated yet. The
+// reason is the container runtime's own error text (container names, docker's
+// stderr), which is the operator's to read, not a stranger's: this is sent
+// before any password is checked. A client on the box itself gets all of it,
+// since that is the operator at a psql prompt; anyone else is pointed at the
+// two commands that show it. The daemon logs the full reason either way.
+function wakeFailureDetail(client: ClientAddress, err: unknown): string {
+  return client.sameBox ? errorMessage(err) : 'the reason is on the box, in `hobby ls` and `hobby logs`'
+}
+
 async function allowedOrRefuse(deps: ProxyDeps, project: string, client: ClientAddress, via: AccessRefusal['via']): Promise<boolean> {
   let allowed: boolean
   try {
@@ -880,7 +890,7 @@ async function handleStartup(
     try {
       await raceTimeout(deps.wake(target.resourceId), wakeTimeoutMs, () => new Error(`wake timed out after ${wakeTimeoutMs}ms`))
     } catch (err) {
-      sendErrorAndClose(socket, 'FATAL', CANNOT_CONNECT_NOW, `could not wake ${targetLabel(target)}: ${errorMessage(err)}`)
+      sendErrorAndClose(socket, 'FATAL', CANNOT_CONNECT_NOW, `could not wake ${targetLabel(target)}: ${wakeFailureDetail(client, err)}`)
       return
     }
     woken = true
@@ -956,7 +966,7 @@ async function handleStartup(
         () => new Error(`wake timed out after ${wakeTimeoutMs}ms`)
       )
     } catch (err) {
-      sendErrorAndClose(socket, 'FATAL', CANNOT_CONNECT_NOW, `${held.message}; could not restart it: ${errorMessage(err)}`)
+      sendErrorAndClose(socket, 'FATAL', CANNOT_CONNECT_NOW, `${held.message}; could not restart it: ${wakeFailureDetail(client, err)}`)
       return
     }
     woken = true

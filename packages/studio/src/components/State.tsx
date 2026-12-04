@@ -10,7 +10,7 @@ import type { ResourceState } from "@hobby.sh/core";
 
 const LABELS: Record<string, string> = {
   running: "Awake",
-  sleeping: "Sleeping",
+  sleeping: "Asleep",
   starting: "Waking",
   creating: "Creating",
   // Labelled for what it is doing rather than where it is heading: calling a
@@ -57,7 +57,7 @@ export function State({
   const text = label ?? LABELS[state] ?? state;
   return (
     <span className={`state ${cls}`}>
-      <span className="dot" aria-hidden="true" />
+      <span className="lamp" aria-hidden="true" />
       {!hideLabel && text}
     </span>
   );
@@ -75,7 +75,7 @@ export function summarise(states: string[]): { state: string; label: string } {
     // asleep: saying "Sleeping" about code that never arrived would be a lie.
     if (states.every((s) => s === "undeployed"))
       return { state: "undeployed", label: "Not deployed" };
-    return { state: "sleeping", label: "Sleeping" };
+    return { state: "sleeping", label: "Asleep" };
   }
   if (awake === states.length) return { state: "running", label: "Awake" };
   return { state: "running", label: `${awake} of ${states.length} awake` };

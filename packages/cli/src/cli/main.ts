@@ -15,7 +15,13 @@ import {
   cmdDaemon,
   cmdDaemonRestart,
   cmdDaemonStop,
+  cmdAdd,
   cmdAdopt,
+  cmdAuthAdminCreate,
+  cmdAuthAdminPasswd,
+  cmdAuthAdminRole,
+  cmdCreateOrg,
+  cmdAuthWhoami,
   cmdBranch,
   cmdCreate,
   cmdCron,
@@ -48,12 +54,15 @@ import {
   cmdVersion,
   cmdWake,
   errorEnvelope,
+  NotBuiltError,
   UsageError,
   type Ctx,
   type Flags,
 } from './commands.js'
 import { cmdImport } from './import.js'
-import { EXIT_DAEMON_UNREACHABLE, EXIT_OPERATION_FAILED, EXIT_USAGE, exitCodeForError } from './exit.js'
+import { cmdSetup, isFreshInstall, type SetupDeps } from './setup.js'
+import { createTailnetDetector } from '../daemon/tailnet.js'
+import { EXIT_DAEMON_UNREACHABLE, EXIT_NOT_BUILT, EXIT_OPERATION_FAILED, EXIT_USAGE, exitCodeForError } from './exit.js'
 
 export interface ReadLineOptions {
   // Never echoes what is typed back to the terminal, and is the only mode
@@ -72,6 +81,12 @@ export interface Io {
   err(s: string): void
   env: NodeJS.ProcessEnv
   cwd: string
+  // Whether a person is at a terminal: stdin and stdout are both a tty.
+  // Optional, and absent means no: a script, a pipe, CI, and every fake Io
+  // written before this existed. Only the setup wizard reads it, to decide
+  // between asking a question and refusing to wait for an answer nobody
+  // will type.
+  isTTY?: boolean
   // Reads one line from stdin. Used by `rm`'s confirmation prompt and by
   // `studio passwd`'s two password prompts, per the brief's explicit
   // instruction to read through Io rather than process.stdin directly, so
@@ -183,7 +198,11 @@ export function parseArgs(args: string[], spec: FlagSpec): ParsedArgs {
 // of this source to check the CLI reference page documents every verb, so
 // the shape of each row (`['verb', 'hobby verb ...', '...']`) is load-bearing.
 const USAGE: ReadonlyArray<readonly [verb: string, usage: string, what: string]> = [
+  ['setup', 'hobby setup', 'set this box up: an organization or not, and how it is reached'],
+  ['setup', 'hobby setup --no-org', 'the same, with no questions: a box for your own projects'],
+  ['setup', 'hobby setup --org <name> --addressing <tailnet|domain|local>', 'the same, with no questions (--hostname with domain)'],
   ['init', 'hobby init', 'prepare the host, check the filesystem'],
+  ['init', 'hobby init project <name>', 'start a project from this folder (planned, not built)'],
   ['daemon', 'hobby daemon', 'run the daemon in the foreground'],
   ['daemon', 'hobby daemon stop', 'stop the daemon and the proxy, ending sessions'],
   ['daemon', 'hobby daemon restart', 'restart the daemon, keeping the proxy and its sessions'],
@@ -212,6 +231,8 @@ const USAGE: ReadonlyArray<readonly [verb: string, usage: string, what: string]>
   ['deploy', 'hobby deploy <dir> --context <root>', 'a worker inside a workspace: install from the root'],
   ['deploy', 'hobby deploy [path] --verbose', 'the same, printing the build output when it succeeds too'],
   ['create', 'hobby create <kind> <name> --project <p>', 'a resource with no code yet'],
+  ['create', 'hobby create project <name>', 'the same as hobby new <name>, flags included'],
+  ['create', 'hobby create org [name]', 'an organization for this box, with you as its first admin'],
   ['env', 'hobby env set <target> K=V...', 'set variables on an app or worker, applied on its next wake'],
   ['env', 'hobby env set <target> --env-file <f>', 'the same, from a dotenv file'],
   ['env', 'hobby env ls <target>', 'its variable names (never the values)'],
@@ -259,6 +280,15 @@ const USAGE: ReadonlyArray<readonly [verb: string, usage: string, what: string]>
   ['cron', 'hobby cron ls [project]', 'worker cron triggers, with next and last firing'],
   ['login', 'hobby login <url>', 'connect this machine to a box'],
   ['logout', 'hobby logout [url]', 'forget a box'],
+  ['auth', 'hobby auth signin <url>', 'the same as hobby login <url>'],
+  ['auth', 'hobby auth signout [url]', 'the same as hobby logout [url]'],
+  ['auth', 'hobby auth whoami', 'who this machine is acting as, and on which box'],
+  ['auth', 'hobby auth admin create', 'an admin account for this box, made on the box itself'],
+  ['auth', 'hobby auth admin passwd', 'set a lost admin password, on the box itself'],
+  ['auth', 'hobby auth admin make', 'make someone an admin, on the box itself'],
+  ['auth', 'hobby auth admin unmake', 'take admin away from someone, on the box itself'],
+  ['add', 'hobby add', 'what can be added to an organization'],
+  ['add', 'hobby add <capability>', 'mail, drive, chat or meet (planned, not built)'],
   ['remote', 'hobby remote ls', 'which boxes this machine knows'],
   ['link', 'hobby link <project>', 'point this directory at a project'],
   ['token', 'hobby token create <name>', 'a token for another machine'],
@@ -286,12 +316,34 @@ function printConventions(io: Io): void {
   io.out('every command that returns data supports --json. every verb accepts --help.')
 }
 
+// A USAGE row is planned when its description ends with this. Kept as a
+// suffix on the row, in the one table, rather than as a second table: the
+// site's CLI reference check parses USAGE for verbs, and a planned verb is
+// still a verb the page has to document (as planned).
+const PLANNED_SUFFIX = '(planned, not built)'
+
+function isPlanned(what: string): boolean {
+  return what.endsWith(PLANNED_SUFFIX)
+}
+
 function printHelp(io: Io): void {
   io.out('hobby: your postgres, your box, their convenience')
   io.out('')
   io.out('usage:')
   for (const [, usage, what] of USAGE) {
-    io.out(usageLine(usage, what))
+    if (!isPlanned(what)) {
+      io.out(usageLine(usage, what))
+    }
+  }
+  // Planned commands are shown, so the direction is visible, and shown last
+  // under their own heading, so nobody takes one for a command that works.
+  // The repo rule is that a reader must never execute an aspiration.
+  io.out('')
+  io.out('planned, not built:')
+  for (const [, usage, what] of USAGE) {
+    if (isPlanned(what)) {
+      io.out(usageLine(usage, what))
+    }
   }
   io.out('')
   printConventions(io)
@@ -328,7 +380,21 @@ function isHelpFlag(arg: string): boolean {
 // it parses the daemon's (issue #109). The exit code is unchanged either
 // way. `json` is whether `--json` appears anywhere in argv rather than the
 // verb's parsed flag, because the error may be the parse itself.
-function handleError(err: unknown, io: Io, json: boolean): number {
+// Exported for not-built.test.ts, which checks the mapping from a thrown
+// error to output and an exit code without needing a command to throw it.
+export function handleError(err: unknown, io: Io, json: boolean): number {
+  // A planned command (commands.ts's NotBuiltError). Friendly, because the
+  // person did nothing wrong, and still a non-zero exit, because nothing
+  // happened.
+  if (err instanceof NotBuiltError) {
+    if (json) {
+      io.err(errorEnvelope('not_built', err.message, `it will ${err.willDo}`))
+    } else {
+      io.err(`hobby ${err.command} is not built yet. It is on the way.`)
+      io.err(`When it is ready, it will ${err.willDo}.`)
+    }
+    return EXIT_NOT_BUILT
+  }
   if (err instanceof DaemonUnreachableError) {
     const hint = 'is the daemon running? try `hobby init` then `hobby daemon`.'
     if (json) {
@@ -359,7 +425,17 @@ function handleError(err: unknown, io: Io, json: boolean): number {
   return EXIT_OPERATION_FAILED
 }
 
-export async function run(argv: string[], io: Io): Promise<number> {
+// What `run` needs from outside that a test has to be able to replace. Only
+// the setup wizard has any: its tailnet detector shells out to `tailscale`.
+export interface RunDeps {
+  setup: SetupDeps
+}
+
+function realSetupDeps(): SetupDeps {
+  return { detectTailnet: createTailnetDetector(), now: () => new Date() }
+}
+
+export async function run(argv: string[], io: Io, deps: Partial<RunDeps> = {}): Promise<number> {
   const json = argv.includes('--json')
   // Set inside the try once the local-only verbs are out of the way, and
   // read by the catch below to explain a rejected token (issue #113).
@@ -371,6 +447,18 @@ export async function run(argv: string[], io: Io): Promise<number> {
     const cmd = argv0 === '--version' ? 'version' : argv0
 
     if (cmd === undefined) {
+      // Typing `hobby` and nothing else, at a terminal, on a machine hobby
+      // has never been set up on, starts the setup wizard. Every other bare
+      // `hobby` is what it always was: help, and exit 2. A script or a pipe
+      // never gets a prompt, and a box that already has state is not a fresh
+      // install just because it predates the wizard (setup.ts's
+      // isFreshInstall).
+      if (io.isTTY === true) {
+        const paths = resolvePaths(io.env)
+        if (isFreshInstall(paths)) {
+          return await cmdSetup(io, paths, {}, deps.setup ?? realSetupDeps())
+        }
+      }
       printHelp(io)
       return EXIT_USAGE
     }
@@ -401,7 +489,25 @@ export async function run(argv: string[], io: Io): Promise<number> {
     // init and daemon never construct an Api: init has nothing to talk to
     // yet (see cmdInit's file comment in commands.ts), and daemon is the
     // thing that will eventually listen on that socket, not a client of it.
+    // The wizard by name: always asks (or takes its answers from flags), on a
+    // fresh box or to change what an earlier run recorded. Talks to no daemon.
+    if (cmd === 'setup') {
+      const { positionals, flags } = parseArgs(rest, {
+        bool: ['json', 'no-org'],
+        value: ['org', 'addressing', 'hostname'],
+      })
+      if (positionals.length > 0) {
+        throw new UsageError(`usage: hobby setup [--no-org | --org <name> --addressing <tailnet|domain|local>] (got: ${positionals.join(' ')})`)
+      }
+      return await cmdSetup(io, paths, flags, deps.setup ?? realSetupDeps())
+    }
     if (cmd === 'init') {
+      // `init project <name>` is the planned way to start a project from a
+      // folder. Only as the first word after `init`: bare `hobby init` and
+      // `hobby init --json` are today's command, untouched.
+      if (rest[0] === 'project') {
+        throw new NotBuiltError('init project', 'start a project from this folder and write its hobby.json')
+      }
       const { flags } = parseArgs(rest, { bool: ['json'] })
       return await cmdInit(io, paths, config, Boolean(flags.json))
     }
@@ -425,6 +531,70 @@ export async function run(argv: string[], io: Io): Promise<number> {
     // reasoning as init and daemon above.
     // Talk to no daemon: login is how a credential is obtained in the first
     // place, and logout and remote only touch local files.
+    // The new spelling of login, logout and "which box am I on". signin and
+    // signout are the existing commands by another name, same flags, same
+    // output, so nothing about them can drift. Like login, none of these
+    // talks to a daemon through the Api.
+    if (cmd === 'auth') {
+      const { positionals, flags } = parseArgs(rest, { bool: ['json', 'password-stdin'], value: ['name', 'email'] })
+      const [sub, ...args] = positionals
+      if (sub === 'admin') {
+        const adminVerbs = ['create', 'passwd', 'make', 'unmake']
+        if (args.length !== 1 || !adminVerbs.includes(args[0] as string)) {
+          throw new UsageError('usage: hobby auth admin <create|passwd|make|unmake> [--name <name>] [--email <email>] [--password-stdin]')
+        }
+        // Local by definition, like `hobby token`: an admin is made, or let
+        // back in, with a shell on the box, never with a token from another
+        // machine, and the daemon refuses both routes over the network.
+        const elsewhere = activeRemote(paths, io.env)
+        if (elsewhere !== null) {
+          throw new HobbyError(
+            'usage',
+            `an admin is managed on the box itself, and this machine is logged in to ${elsewhere.url}`,
+            `run \`hobby auth admin ${args[0]}\` in a shell on that box`
+          )
+        }
+        if (args[0] === 'create') return await cmdAuthAdminCreate(io, paths, flags)
+        if (args[0] === 'passwd') return await cmdAuthAdminPasswd(io, paths, flags)
+        return await cmdAuthAdminRole(io, paths, flags, args[0] === 'make')
+      }
+      if (sub === 'signin') {
+        return await cmdLogin(io, paths, args, flags)
+      }
+      if (sub === 'signout') {
+        return cmdLogout(io, paths, args, flags)
+      }
+      if (sub === 'whoami') {
+        return cmdAuthWhoami(io, paths, flags)
+      }
+      throw new UsageError('usage: hobby auth <signin|signout|whoami|admin create|passwd|make|unmake>')
+    }
+    // Lists the planned catalogue, or says a capability is not built. Asks
+    // the local daemon one thing, when there is one: whether this box has an
+    // Organization, to say that first when it is the nearer obstacle.
+    if (cmd === 'add') {
+      const { positionals, flags } = parseArgs(rest, { bool: ['json'] })
+      return await cmdAdd(io, paths, positionals, flags)
+    }
+    // `hobby create org`, before the Api is built: it is local, like
+    // `hobby auth admin`, and goes to the unix socket whatever else is
+    // configured. Decided on the first word after `create` and nothing else
+    // (see `case 'create'` below for why not "the first positional").
+    if (cmd === 'create' && rest[0] === 'org') {
+      const { positionals, flags } = parseArgs(rest.slice(1), {
+        bool: ['json', 'password-stdin'],
+        value: ['admin-name', 'admin-email'],
+      })
+      const elsewhere = activeRemote(paths, io.env)
+      if (elsewhere !== null) {
+        throw new HobbyError(
+          'usage',
+          `an Organization is created on the box itself, and this machine is logged in to ${elsewhere.url}`,
+          'run `hobby create org` in a shell on that box'
+        )
+      }
+      return await cmdCreateOrg(io, paths, positionals, flags)
+    }
     if (cmd === 'login') {
       const { positionals, flags } = parseArgs(rest, { bool: ['json'], value: ['name'] })
       return await cmdLogin(io, paths, positionals, flags)
@@ -531,6 +701,21 @@ export async function run(argv: string[], io: Io): Promise<number> {
         return await cmdLs(ctx, flags)
       }
       case 'create': {
+        // `create project` (and `create org`, handled above) is decided on
+        // the first word after `create` and nothing else, before cmdCreate
+        // sees anything.
+        // Not "the first positional": in `hobby create --project org postgres
+        // db` the word org is a project's name, and that command has to keep
+        // meaning what it means today. No resource kind may ever be named org
+        // or project (new-grammar.test.ts pins that).
+        if (rest[0] === 'project') {
+          // hobby new, spelled the new way: same parser spec, same function.
+          const { positionals, flags } = parseArgs(rest.slice(1), {
+            bool: ['json', 'empty', 'pin'],
+            multi: ['extension', 'setting'],
+          })
+          return await cmdNew(ctx, positionals, flags)
+        }
         const { positionals, flags } = parseArgs(rest, { bool: ['json'], value: ['project'] })
         return await cmdCreate(ctx, positionals, flags)
       }
@@ -818,6 +1003,7 @@ function realReadLine(opts?: ReadLineOptions): Promise<string> {
 // one real, process-backed Io and hands it to run().
 export function main(argv: string[]): void {
   const io: Io = {
+    isTTY: process.stdin.isTTY === true && process.stdout.isTTY === true,
     out(s: string): void {
       process.stdout.write(`${s}\n`)
     },

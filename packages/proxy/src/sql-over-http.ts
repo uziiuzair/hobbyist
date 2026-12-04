@@ -456,25 +456,43 @@ export interface SqlOverHttpDeps {
   // A fresh in-process connection to the proxy: the client side of a socket
   // pair whose other side the proxy's connection handler is already reading.
   openConnection(): Duplex
+  // The browser origin this response may be read from, already checked
+  // against the operator's list (serverless.ts's browserOrigin). Unset for a
+  // request that carried no Origin header at all, which is every server-side
+  // caller: it gets no CORS header, because it needs none.
+  allowOrigin?: string
   maxRequestBytes?: number
   maxResponseBytes?: number
 }
 
-function send(res: ServerResponse, status: number, body: string, extraHeaders: Record<string, string> = {}): void {
+// Never `*`. A wildcard let any page in the operator's browser read this
+// endpoint's answers on loopback: which project names exist, and the text of
+// a failed wake. Only an origin the operator listed is named here.
+export function corsHeaders(allowOrigin: string | undefined): Record<string, string> {
+  return allowOrigin === undefined ? {} : { 'Access-Control-Allow-Origin': allowOrigin, Vary: 'Origin' }
+}
+
+function send(
+  res: ServerResponse,
+  status: number,
+  body: string,
+  allowOrigin: string | undefined,
+  extraHeaders: Record<string, string> = {}
+): void {
   if (res.headersSent || res.destroyed) return
   res.writeHead(status, {
     'Content-Type': 'application/json',
-    'Access-Control-Allow-Origin': '*',
+    ...corsHeaders(allowOrigin),
     'Content-Length': Buffer.byteLength(body),
     ...extraHeaders,
   })
   res.end(body)
 }
 
-export function handleSqlPreflight(res: ServerResponse): void {
+export function handleSqlPreflight(res: ServerResponse, allowOrigin: string | undefined): void {
   res.writeHead(200, {
     Allow: 'OPTIONS, POST',
-    'Access-Control-Allow-Origin': '*',
+    ...corsHeaders(allowOrigin),
     'Access-Control-Allow-Headers': ALLOWED_REQUEST_HEADERS,
     'Access-Control-Max-Age': '86400',
     'Content-Length': 0,
@@ -556,11 +574,11 @@ export async function handleSql(req: IncomingMessage, res: ServerResponse, deps:
       if (isolationHeader !== undefined) headers['Neon-Batch-Isolation-Level'] = isolationHeader
     }
     finished = true
-    send(res, 200, body, headers)
+    send(res, 200, body, deps.allowOrigin, headers)
   } catch (err) {
     finished = true
     const { status, body } = errorJson(err)
-    send(res, status, JSON.stringify(body))
+    send(res, status, JSON.stringify(body), deps.allowOrigin)
   } finally {
     finished = true
     if (client !== null) await client.end().catch(() => {})

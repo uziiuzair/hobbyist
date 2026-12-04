@@ -260,6 +260,15 @@ export function createHttpRouter(deps: HttpProxyDeps, opts: HttpRouterOptions = 
     if (hostname !== '127.0.0.1' && hostname !== '::1') {
       return false
     }
+    // The Host header is the client's to choose, and Caddy forwards it as
+    // sent: `Host: 127.0.0.1` on port 80 arrived here looking internal, and
+    // the answer told anyone which hostnames are deployed on the box. Caddy
+    // asking for itself is a direct request with no forwarding header;
+    // everything it relays for a client carries X-Forwarded-For, which
+    // reverse_proxy always sets.
+    if (req.headers['x-forwarded-for'] !== undefined) {
+      return false
+    }
     const path = (req.url ?? '').split('?')[0]
     if (path !== TLS_ASK_PATH) {
       return false

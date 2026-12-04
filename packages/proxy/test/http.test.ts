@@ -35,9 +35,9 @@ interface Fetched {
   headers: Record<string, string | string[] | undefined>
 }
 
-function fetchThrough(port: number, host: string, path = '/'): Promise<Fetched> {
+function fetchThrough(port: number, host: string, path = '/', extraHeaders: Record<string, string> = {}): Promise<Fetched> {
   return new Promise((resolve, reject) => {
-    const req = httpGet({ host: '127.0.0.1', port, path, headers: { host } }, (res) => {
+    const req = httpGet({ host: '127.0.0.1', port, path, headers: { host, ...extraHeaders } }, (res) => {
       let body = ''
       res.setEncoding('utf8')
       res.on('data', (chunk: string) => {
@@ -408,6 +408,15 @@ test('the tls ask endpoint answers yes only for a hostname this box serves', asy
 
     const no = await fetchThrough(router.port, '127.0.0.1', `${TLS_ASK_PATH}?domain=someone-elses.example.com`)
     assert.equal(no.status, 404)
+
+    // A client that sends `Host: 127.0.0.1` through Caddy must not reach the
+    // ask endpoint: its answer says which hostnames are deployed here. What
+    // Caddy relays always carries X-Forwarded-For; its own ask never does.
+    const relayed = await fetchThrough(router.port, '127.0.0.1', `${TLS_ASK_PATH}?domain=web.blog.example.com`, {
+      'x-forwarded-for': '203.0.113.9',
+    })
+    assert.notEqual(relayed.status, 200)
+    assert.notEqual(relayed.body, 'ok\n')
 
     assert.equal(wakes, 0, 'the ask endpoint must never wake anything')
   } finally {

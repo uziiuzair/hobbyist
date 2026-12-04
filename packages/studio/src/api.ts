@@ -28,6 +28,7 @@ export type ErrorCode =
   | "conflict"
   | "usage"
   | "unauthorized"
+  | "forbidden"
   | "internal"
   // Studio-side fallback for a response that did not match the documented
   // envelope at all, for example a proxy error page or a network failure.
@@ -60,7 +61,12 @@ function looksLikeErrorEnvelope(value: unknown): value is ErrorEnvelope {
   );
 }
 
-const LOGIN_PATHS = new Set(["/studio/login", "/studio/token"]);
+const LOGIN_PATHS = new Set([
+  "/studio/login",
+  "/studio/token",
+  "/identity/sign-in/email",
+  "/identity/set-password",
+]);
 const unauthorizedHandlers = new Set<() => void>();
 
 // Registers a listener for a 401 on any authenticated route. Returns the
@@ -154,8 +160,77 @@ export function logout(): Promise<void> {
   return request("/studio/logout", { method: "POST" });
 }
 
-export function session(): Promise<{ authenticated: boolean }> {
+// An account signing in with its own email and password (ADR 0026). Same
+// shape of answer as login above, and the same single failure message
+// whatever went wrong, so the form shows it as it comes.
+export function signIn(email: string, password: string): Promise<void> {
+  return request("/identity/sign-in/email", jsonBody({ email, password }));
+}
+
+// Who is signed in. Present only on a box that has accounts; a box with none
+// says `{ authenticated }` alone, as it always has.
+//
+// `role` is what the person is right now, read by the daemon from its
+// database when this was asked: an admin, a developer (an admin gave them
+// CLI access), a member, or null for an account that is in no Organization.
+// It decides what the page shows. It never decides what the daemon allows:
+// the daemon asks itself again on every request.
+export type Role = "admin" | "developer" | "viewer" | "member";
+
+export type Who =
+  | { kind: "box-owner" }
+  | {
+      kind: "account";
+      name: string;
+      email: string;
+      isAdmin: boolean;
+      role: Role | null;
+    };
+
+export interface SessionInfo {
+  authenticated: boolean;
+  who?: Who;
+  // The box's Organization, or null when it has none.
+  org?: { name: string } | null;
+}
+
+export function session(): Promise<SessionInfo> {
   return request("/studio/session");
+}
+
+// Where a signed-in person lands. Studio is the control plane: the box owner,
+// admins and developers. Everyone else gets the page that says they are
+// signed in and there is nothing for them to open yet (apps are not built).
+export function landingFor(who: Who | undefined): "studio" | "member" {
+  if (who === undefined || who.kind === "box-owner") return "studio";
+  return who.role === "admin" ||
+    who.role === "developer" ||
+    who.role === "viewer"
+    ? "studio"
+    : "member";
+}
+
+// Whether to offer making, unmaking and removing admins. An admin signed in
+// with their own account, and not the box password: the daemon refuses that
+// to the box password and to tokens, so a leaked one cannot make an admin
+// that outlives it.
+export function mayManageAdmins(who: Who | undefined): boolean {
+  return who !== undefined && who.kind === "account" && who.role === "admin";
+}
+
+// Whether to show the People screen. The daemon refuses the routes behind it
+// to anyone else regardless.
+export function mayManagePeople(who: Who | undefined): boolean {
+  if (who === undefined) return false;
+  return who.kind === "box-owner" || who.role === "admin";
+}
+
+// The few words Studio shows for who is signed in, or null when the daemon
+// did not say.
+export function describeWho(who: Who | undefined): string | null {
+  if (who === undefined) return null;
+  if (who.kind === "box-owner") return "Signed in with the box password";
+  return who.name.trim().length > 0 ? who.name : who.email;
 }
 
 // --- Host ---
@@ -380,4 +455,222 @@ export function runQuery(
     `/v1/resources/${encodeURIComponent(resourceId)}/query`,
     jsonBody({ sql, params }),
   );
+}
+
+// --- People (ADR 0026). Every route here is an admin's. ---
+
+// What a person who is not an admin holds: a role template and what narrows
+// it. The daemon's packages/identity/src/access.ts is the definition; this
+// is its shape on the wire.
+export interface Assignment {
+  role: "developer" | "viewer" | "member";
+  // Every project, or these, by id.
+  projects: "all" | string[];
+  secrets: boolean;
+  runsCode: boolean;
+  createProjects: boolean;
+}
+
+export interface HeldPermission {
+  name: string;
+  // One sentence a person can read.
+  covers: string;
+  scope: "box" | "project" | "app";
+  // False for a permission that cannot be contained: it runs code or hands
+  // over a credential, so whoever holds it is trusted with the box.
+  contained: boolean;
+}
+
+export interface AccessAnswer {
+  role: Role | null;
+  // Null for an admin, who holds everything and has nothing to narrow.
+  assignment: Assignment | null;
+  // A few words: "Developer, 2 projects, no secrets".
+  description: string;
+  permissions: HeldPermission[];
+}
+
+export interface Person {
+  id: string;
+  name: string;
+  email: string;
+  isAdmin: boolean;
+  role: Role;
+  // What they hold, in a few words, from the daemon.
+  access: string;
+  assignment: Assignment | null;
+  // False for someone who was added and has not used their link yet.
+  hasPassword: boolean;
+}
+
+// The address a person opens, once, to choose a password. No mail is sent:
+// the admin who made it hands it over.
+export interface OneTimeLink {
+  url: string;
+  expiresAt: string;
+}
+
+// The same link, on the address this browser is using.
+//
+// The daemon builds a link on the box's stored address and never on a
+// request's Host header, so a forged header cannot point one somewhere else.
+// On a box with no hostname configured that stored address is loopback,
+// which only works on the box itself. The admin looking at this page is, by
+// definition, on an address that reaches the box, so the page shows the link
+// there. Only the origin changes: the token after the "#" is untouched.
+export function linkOnThisOrigin(url: string, origin: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return url;
+  }
+  if (!parsed.hash.startsWith("#/set-password/")) return url;
+  return `${origin}/${parsed.hash}`;
+}
+
+export function listPeople(): Promise<{ people: Person[] }> {
+  return request("/v1/people");
+}
+
+export function addPerson(
+  name: string,
+  email: string,
+): Promise<{ person: Person; link: OneTimeLink }> {
+  return request("/v1/people", jsonBody({ name, email }));
+}
+
+export function setPersonAdmin(id: string, admin: boolean): Promise<void> {
+  return request(
+    `/v1/people/${encodeURIComponent(id)}/admin`,
+    jsonBody({ admin }),
+  );
+}
+
+export function setPersonCliAccess(
+  id: string,
+  enabled: boolean,
+): Promise<void> {
+  return request(
+    `/v1/people/${encodeURIComponent(id)}/cli-access`,
+    jsonBody({ enabled }),
+  );
+}
+
+export function resetPersonPassword(
+  id: string,
+): Promise<{ link: OneTimeLink }> {
+  return request(
+    `/v1/people/${encodeURIComponent(id)}/reset-password`,
+    jsonBody({}),
+  );
+}
+
+export function removePerson(id: string): Promise<void> {
+  return request(`/v1/people/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+// Uses a one-time link. Open to anyone, because the person using it has no
+// password yet. It does not sign them in.
+export function setPasswordFromLink(
+  token: string,
+  password: string,
+): Promise<void> {
+  return request("/identity/set-password", jsonBody({ token, password }));
+}
+
+export function getPersonAccess(id: string): Promise<AccessAnswer> {
+  return request(`/v1/people/${encodeURIComponent(id)}/access`);
+}
+
+export function setPersonAccess(
+  id: string,
+  assignment: Assignment,
+): Promise<AccessAnswer> {
+  return request(
+    `/v1/people/${encodeURIComponent(id)}/access`,
+    jsonBody(assignment),
+  );
+}
+
+// What an assignment would give, without setting it on anyone. The dialog
+// asks while an admin is choosing, so the list of permissions it shows comes
+// from the daemon's one catalogue and is never a copy kept here.
+export function previewAccess(assignment: Assignment): Promise<AccessAnswer> {
+  return request("/v1/people/access/preview", jsonBody(assignment));
+}
+
+// The caller's own access.
+export function myAccess(): Promise<AccessAnswer> {
+  return request("/v1/access");
+}
+
+// One row of the record of changes to who can do what.
+export interface AccessChange {
+  at: string;
+  by: string;
+  byName: string;
+  about: string;
+  aboutName: string;
+  what: "added" | "removed" | "access" | "admin" | "password-reset";
+  before: string;
+  after: string;
+}
+
+export function listAccessChanges(): Promise<{ changes: AccessChange[] }> {
+  return request("/v1/people/changes");
+}
+
+// Whether a person holds anything that cannot be contained, which is what
+// the People list marks. An admin always does. A developer does unless both
+// switches are off.
+export function isTrustedWithTheBox(person: {
+  role: Role;
+  assignment: Assignment | null;
+}): boolean {
+  if (person.role === "admin" || person.assignment === null) return true;
+  return (
+    person.assignment.role === "developer" &&
+    (person.assignment.secrets || person.assignment.runsCode)
+  );
+}
+
+// The assignment a dialog starts from when someone is switched to a role.
+export function defaultsFor(role: Assignment["role"]): Assignment {
+  if (role === "developer") {
+    return {
+      role,
+      projects: "all",
+      secrets: true,
+      runsCode: true,
+      createProjects: true,
+    };
+  }
+  return {
+    role,
+    projects: role === "viewer" ? "all" : [],
+    secrets: false,
+    runsCode: false,
+    createProjects: false,
+  };
+}
+
+// One row of the record, as a sentence.
+export function describeChange(change: AccessChange): string {
+  const who = change.byName;
+  const whom = change.aboutName;
+  switch (change.what) {
+    case "added":
+      return `${who} added ${whom}`;
+    case "removed":
+      return `${who} removed ${whom}`;
+    case "password-reset":
+      return `${who} reset ${whom}'s password`;
+    case "admin":
+      return change.after === "Everything"
+        ? `${who} made ${whom} an admin`
+        : `${who} unmade ${whom} as an admin`;
+    case "access":
+      return `${who} changed ${whom}'s access`;
+  }
 }

@@ -31,18 +31,20 @@ export const Page = (props: PageProps) => {
 
   return (
     <Wrapper wide={wide}>
-      <div className="flex flex-col gap-6 py-10">
-        <header className="flex items-start justify-between gap-6">
-          <div className="flex min-w-0 flex-col gap-1">
-            <h1 className="text-ink text-2xl font-semibold tracking-tight">
+      <div className="flex flex-col gap-4 pt-6 pb-12">
+        <header className="flex flex-wrap items-end justify-between gap-3">
+          <div className="flex min-w-0 flex-col">
+            <h1 className="text-ink text-display flex items-center gap-2">
               {title}
             </h1>
             {description !== undefined && (
-              <p className="text-ink-3 max-w-2xl text-sm">{description}</p>
+              <p className="text-ink-2 max-w-[68ch] text-sm">{description}</p>
             )}
           </div>
           {actions !== undefined && (
-            <div className="flex flex-none items-center gap-2">{actions}</div>
+            <div className="flex flex-none flex-wrap items-center gap-2">
+              {actions}
+            </div>
           )}
         </header>
 

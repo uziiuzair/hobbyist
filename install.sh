@@ -15,6 +15,11 @@ set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUN_MIN="1.1.0"
+# The bun a fresh box gets. Pinned, because the installer below is fetched
+# and run sight unseen, and "whatever is newest today" is one more thing that
+# can change under an install nobody is watching. A bun already on the box is
+# left alone (only BUN_MIN applies to it). HOBBY_BUN_VERSION overrides.
+BUN_PIN="${HOBBY_BUN_VERSION:-1.3.14}"
 
 # Colour only when a human is looking at a terminal. Piped into a file or a
 # log, escape codes are noise.
@@ -148,12 +153,12 @@ else
   # it fails ("unzip is required to install bun" is the common one on a fresh
   # cloud image), and throwing that away left the user with nothing to act on.
   BUN_LOG="$(mktemp)"
-  if ! curl -fsSL https://bun.sh/install | bash >"$BUN_LOG" 2>&1; then
+  if ! curl -fsSL https://bun.sh/install | bash -s "bun-v$BUN_PIN" >"$BUN_LOG" 2>&1; then
     printf '\n%s\n' "$(tail -n 15 "$BUN_LOG")" >&2
     rm -f "$BUN_LOG"
     die "installing bun failed." "bun's own output is above. Try it by hand and run this again:
 
-    curl -fsSL https://bun.sh/install | bash"
+    curl -fsSL https://bun.sh/install | bash -s bun-v$BUN_PIN"
   fi
   rm -f "$BUN_LOG"
   export BUN_INSTALL="${BUN_INSTALL:-$HOME/.bun}"

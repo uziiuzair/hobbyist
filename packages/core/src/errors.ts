@@ -35,6 +35,11 @@ export type ErrorCode =
   // HOBBY_HOME is full, which is not a daemon fault and not something a
   // retry fixes until space is freed. 507 Insufficient Storage.
   | 'disk_full'
+  // Signed in, and not allowed (ADR 0026). Distinct from `unauthorized`
+  // (401, nobody is signed in): signing in again would not help, an admin
+  // has to grant it. A member calling the control plane, a developer calling
+  // an admin's route. 403.
+  | 'forbidden'
   | 'internal'
 
 const HTTP_STATUS_BY_CODE: Record<ErrorCode, number> = {
@@ -55,6 +60,7 @@ const HTTP_STATUS_BY_CODE: Record<ErrorCode, number> = {
   too_many_attempts: 429,
   not_found: 404,
   disk_full: 507,
+  forbidden: 403,
   internal: 500,
 }
 

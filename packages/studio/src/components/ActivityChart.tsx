@@ -7,9 +7,10 @@ import { useEffect, useRef, useState } from 'react'
 // would be the exact thing CLAUDE.md forbids: a reader must never execute an
 // aspiration. So this samples while the page is open and says so.
 //
-// What it plots is the wedge itself. The hatched bands are the minutes the
-// database was asleep, costing nothing but the disk it sits on, and the green
-// line is the connections that woke it. Every other dashboard in this category
+// What it plots is the wedge itself. The grey bands are the minutes the
+// database was asleep, costing nothing but the disk it sits on, and the line
+// is the connections that woke it, drawn in the awake colour because a
+// connection only exists on a database that is awake. Every other dashboard in this category
 // draws CPU. This one draws the thing that makes the CPU line optional.
 
 export interface Sample {
@@ -89,18 +90,6 @@ export function ActivityChart({ samples, windowMs }: { samples: Sample[]; window
     <div className="chart" ref={ref}>
       {width > 0 && (
         <svg width={width} height={HEIGHT} role="img" aria-label="Connections over time, with the idle periods marked">
-          <defs>
-            <pattern id="idle-hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
-              <line x1="0" y1="0" x2="0" y2="6" stroke="var(--line-strong)" strokeWidth="1.6" />
-            </pattern>
-            {/* The area under the line fades to nothing, so the fill reads
-                as the line's own light rather than a second data series. */}
-            <linearGradient id="chart-fill" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="var(--accent)" stopOpacity="0.22" />
-              <stop offset="100%" stopColor="var(--accent)" stopOpacity="0" />
-            </linearGradient>
-          </defs>
-
           {/* Baseline and ceiling only. A full grid on a chart this short is
               decoration competing with a single line. */}
           <line x1={PAD_LEFT} y1={PAD_TOP} x2={width - PAD_RIGHT} y2={PAD_TOP} stroke="var(--line)" strokeWidth="1" />
@@ -120,22 +109,18 @@ export function ActivityChart({ samples, windowMs }: { samples: Sample[]; window
               y={PAD_TOP}
               width={Math.max(1.5, xFor(band.to) - xFor(band.from))}
               height={plotH}
-              fill="url(#idle-hatch)"
-              opacity="0.5"
+              fill="var(--surface-hover)"
             />
           ))}
 
-          {area !== null && <path d={area} fill="url(#chart-fill)" />}
+          {area !== null && <path d={area} fill="var(--awake-wash)" />}
           {samples.length > 1 && (
-            <polyline points={line} fill="none" stroke="var(--accent)" strokeWidth="1.6" strokeLinejoin="round" />
+            <polyline points={line} fill="none" stroke="var(--awake)" strokeWidth="1.5" strokeLinejoin="miter" />
           )}
-          {/* The newest sample is the one that is true right now, so it gets
-              the light: a solid endpoint inside a soft halo. */}
+          {/* The newest sample is the one that is true right now, so it is
+              marked with a lamp: the same 6px square that leads every row. */}
           {lastPoint !== undefined && last !== undefined && (
-            <>
-              <circle cx={lastPoint[0]} cy={lastPoint[1]} r="6" fill="var(--accent)" opacity="0.22" />
-              <circle cx={lastPoint[0]} cy={lastPoint[1]} r="2.5" fill="var(--accent)" />
-            </>
+            <rect x={lastPoint[0] - 3} y={lastPoint[1] - 3} width="6" height="6" rx="1" fill="var(--awake)" />
           )}
 
           <text x="0" y={PAD_TOP + 4} className="chart-axis">

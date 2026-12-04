@@ -23,8 +23,14 @@
 import { HobbyError } from '@hobby.sh/core'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { DaemonContext } from '../context.js'
+import { timingSafeEqual } from 'node:crypto'
+import { accountCookieCandidates, clearAccountCookie, getOrg, redeemLink, signInWithPassword, signOut, whoIs, type Account } from '@hobby.sh/identity'
+import type { Principal } from './principal.js'
+import { callerFor, decide } from './authorize.js'
+import { accessOf, matchRoute, setCaller, type RouteAccess } from '../route-table.js'
+import { ROUTES } from '../routes.js'
 import { issueToken, readBearerToken, verifyToken } from './tokens.js'
-import { DUMMY_CREDENTIAL_HASH, LoginThrottle, ThrottledError, readOperatorCredential, verifyPassword } from './auth.js'
+import { DUMMY_CREDENTIAL_HASH, LoginThrottle, MIN_PASSWORD_LENGTH, ThrottledError, readOperatorCredential, verifyPassword } from './auth.js'
 import { readSessionCookie, serializeClearCookie, serializeSessionCookie, SessionStore } from './session.js'
 import { resolveStudioDistDir, serveStudioStatic } from './static.js'
 
@@ -163,6 +169,9 @@ export function createRouter(): DispatchableRouter {
 interface StudioState {
   sessions: SessionStore
   throttle: LoginThrottle
+  // See FRONT_DOOR_HEADER. Null means nothing was configured, so no request
+  // is treated as having come through Caddy.
+  frontDoorSecret: string | null
 }
 
 const registry = new WeakMap<DaemonContext, StudioState>()
@@ -170,7 +179,7 @@ const registry = new WeakMap<DaemonContext, StudioState>()
 function stateFor(ctx: DaemonContext): StudioState {
   let state = registry.get(ctx)
   if (state === undefined) {
-    state = { sessions: new SessionStore(), throttle: new LoginThrottle() }
+    state = { sessions: new SessionStore(), throttle: new LoginThrottle(), frontDoorSecret: null }
     registry.set(ctx, state)
   }
   return state
@@ -209,13 +218,34 @@ export function throttleKey(forwardedFor: string | string[] | undefined, socketA
   return socketAddress ?? 'unknown'
 }
 
-function remoteKey(req: IncomingMessage): string {
-  return throttleKey(req.headers['x-forwarded-for'], req.socket.remoteAddress)
+// The header the managed Caddy sets, on Studio's route only, to a secret the
+// daemon generates at start (server.ts). X-Forwarded-For is only meaningful
+// when a proxy we run wrote it: without Caddy in front, every hop in it is a
+// value the client chose, so a client could pick a fresh throttle key per
+// request. The peer address cannot tell Caddy apart from anything else,
+// because Caddy uses host networking and, on Docker Desktop and OrbStack,
+// every container on the machine reaches host loopback as well. A secret
+// only Caddy holds can.
+export const FRONT_DOOR_HEADER = 'x-hobby-front-door'
+
+function cameThroughFrontDoor(req: IncomingMessage, secret: string | null): boolean {
+  const presented = req.headers[FRONT_DOOR_HEADER]
+  if (secret === null || typeof presented !== 'string') {
+    return false
+  }
+  const a = Buffer.from(presented)
+  const b = Buffer.from(secret)
+  return a.length === b.length && timingSafeEqual(a, b)
+}
+
+function remoteKey(req: IncomingMessage, state: StudioState): string {
+  const forwardedFor = cameThroughFrontDoor(req, state.frontDoorSecret) ? req.headers['x-forwarded-for'] : undefined
+  return throttleKey(forwardedFor, req.socket.remoteAddress)
 }
 
 async function loginHandler(ctx: DaemonContext, req: IncomingMessage, res: ServerResponse): Promise<RouteResult> {
   const state = stateFor(ctx)
-  const key = remoteKey(req)
+  const key = remoteKey(req, state)
   state.throttle.check(key)
 
   const body = await readJsonBody(req)
@@ -224,6 +254,12 @@ async function loginHandler(ctx: DaemonContext, req: IncomingMessage, res: Serve
     throw new HobbyError('usage', 'password is required', 'POST /studio/login expects { "password": string }')
   }
 
+  // Counted before the verify, not after it. The verify is an await, so a
+  // failure recorded only once it resolves is invisible to every request
+  // already in flight: twelve parallel guesses all passed check() and all
+  // got a real argon2 comparison. Reserving here, with no await since the
+  // check, makes the second of those twelve see the first.
+  state.throttle.reserve(key)
   const stored = readOperatorCredential(ctx.paths)
   // Always run a real argon2 comparison, against the real stored hash if one
   // exists or against a fixed dummy hash if it does not, and always return
@@ -235,31 +271,247 @@ async function loginHandler(ctx: DaemonContext, req: IncomingMessage, res: Serve
   const ok = await verifyPassword(password, stored ?? DUMMY_CREDENTIAL_HASH)
 
   if (!ok || stored === null) {
-    state.throttle.fail(key)
     throw new HobbyError('unauthorized', 'invalid credentials')
   }
 
   state.throttle.succeed(key)
-  const token = state.sessions.issue()
-  res.setHeader('set-cookie', serializeSessionCookie(token))
+  const token = state.sessions.issue(stored)
+  // If this browser was signed in with an account, that ends here: in the
+  // database, and in the browser. One browser holds one kind of session
+  // (resolvePrincipal refuses a request with two valid ones). A request that
+  // presented no account cookie gets exactly the one cookie it always has.
+  const ended = await endAccountSessions(ctx, req)
+  res.setHeader('set-cookie', ended ? [serializeSessionCookie(token), clearAccountCookie()] : serializeSessionCookie(token))
   return { status: 200, body: { ok: true } }
 }
 
-function logoutHandler(ctx: DaemonContext, req: IncomingMessage, res: ServerResponse): RouteResult {
+// POST /identity/sign-in/email: an account signing in with email and
+// password (ADR 0026). It is the same door as loginHandler above, for a
+// different kind of credential, and is held to the same behaviour: the same
+// failure, word for word, whether the password was wrong, the account does not
+// exist, or this box has no accounts at all, and a real argon2 comparison on
+// every attempt so none of those is faster than another.
+//
+// Two keys limit it. The source address, exactly as loginHandler uses it, but
+// only when the request came through the front door: without the front door
+// secret every person on the box shares one address (see
+// LoginThrottle.accountDelayMs), and locking that address out locks out the
+// org. And the email being tried, always, which delays and never refuses.
+async function accountSignInHandler(ctx: DaemonContext, req: IncomingMessage, res: ServerResponse): Promise<RouteResult> {
+  const state = stateFor(ctx)
+  const bySource = cameThroughFrontDoor(req, state.frontDoorSecret)
+  const key = remoteKey(req, state)
+  if (bySource) {
+    state.throttle.check(key)
+  }
+
+  const body = await readJsonBody(req)
+  const email = isRecord(body) ? body['email'] : undefined
+  const password = isRecord(body) ? body['password'] : undefined
+  if (typeof email !== 'string' || email.trim().length === 0 || typeof password !== 'string' || password.length === 0) {
+    throw new HobbyError('usage', 'email and password are required', 'POST /identity/sign-in/email expects { "email": string, "password": string }')
+  }
+
+  // One attempt per email at a time, and for attempts with no source of
+  // their own a cap and a budget (LoginThrottle.accountBegin). Refused ones
+  // are answered 429 before anything is hashed.
+  const done = state.throttle.accountBegin(email, !bySource)
+  let setCookies: string[] | null = null
+  try {
+    // Counted before the verify, for the reason loginHandler gives.
+    if (bySource) {
+      state.throttle.reserve(key)
+    }
+    const delayMs = state.throttle.accountDelayMs(email)
+    state.throttle.accountFail(email)
+    if (delayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, delayMs))
+    }
+
+    if (ctx.identity === undefined) {
+      // No accounts on this box. Pay for a comparison anyway, and say the same.
+      await verifyPassword(password, DUMMY_CREDENTIAL_HASH)
+    } else {
+      const result = await signInWithPassword(ctx.identity, email, password)
+      setCookies = result.ok ? result.setCookies : null
+    }
+  } finally {
+    done()
+  }
+  if (setCookies === null) {
+    throw new HobbyError('unauthorized', 'invalid credentials')
+  }
+
+  if (bySource) {
+    state.throttle.succeed(key)
+  }
+  state.throttle.accountSucceed(email)
+  // And the other way round from loginHandler: a box password session this
+  // browser held ends here, on the server and in the browser.
+  const operatorToken = readSessionCookie(req)
+  if (operatorToken !== null) {
+    state.sessions.revoke(operatorToken)
+  }
+  res.setHeader('set-cookie', [...setCookies, serializeClearCookie()])
+  return { status: 200, body: { ok: true } }
+}
+
+// Ends, in the database, every account session the request's cookies name.
+// Returns whether the request presented an account cookie at all, which is
+// what decides whether the answer clears one: a request that sent none gets
+// the same bytes on a box with accounts as on a box without.
+async function endAccountSessions(ctx: DaemonContext, req: IncomingMessage): Promise<boolean> {
+  const candidates = accountCookieCandidates(typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined)
+  if (ctx.identity !== undefined) {
+    for (const candidate of candidates) {
+      await signOut(ctx.identity, candidate)
+    }
+  }
+  return candidates.length > 0
+}
+
+// POST /identity/set-password: a person choosing a password with the
+// one-time link an admin gave them (packages/identity/src/links.ts). Open to
+// anyone, because the person using it has no password yet, so the link's
+// token is the whole credential and guessing it is what has to be limited:
+// the source address through the front door, and for everyone else the same
+// small shared budget account sign-in draws on. One answer for every refusal.
+//
+// It does not sign anyone in. The person goes to the sign-in page next, so
+// a link that leaked gives whoever used it a password and no session, and
+// the real person finds out when theirs does not work.
+async function setPasswordHandler(ctx: DaemonContext, req: IncomingMessage): Promise<RouteResult> {
+  const state = stateFor(ctx)
+  const bySource = cameThroughFrontDoor(req, state.frontDoorSecret)
+  const key = remoteKey(req, state)
+  if (bySource) {
+    state.throttle.check(key)
+  }
+
+  const body = await readJsonBody(req)
+  const token = isRecord(body) ? body['token'] : undefined
+  const password = isRecord(body) ? body['password'] : undefined
+  if (typeof token !== 'string' || token.length === 0 || typeof password !== 'string' || password.length === 0) {
+    throw new HobbyError('usage', 'token and password are required', 'POST /identity/set-password expects { "token": string, "password": string }')
+  }
+
+  // Before anything that depends on what kind of box this is, so the same
+  // request gets the same answer on a box with accounts and a box without.
+  if (password.length < MIN_PASSWORD_LENGTH) {
+    throw new HobbyError('usage', `a password needs at least ${MIN_PASSWORD_LENGTH} characters`, 'a few words in a row is fine, and easier to remember than symbols')
+  }
+
+  const done = state.throttle.accountBegin(`link:${token.slice(0, 64)}`, !bySource)
+  try {
+    // Counted against the source like a wrong password, and never cleared by
+    // a good link: a person with a valid link must not be able to wipe away
+    // the backoff their guesses at the box password earned.
+    if (bySource) {
+      state.throttle.reserve(key)
+    }
+    if (ctx.identity === undefined) {
+      throw new HobbyError('unauthorized', 'this link is not valid. It may have been used already, replaced by a newer one, or expired')
+    }
+    await redeemLink(ctx.identity, token, password)
+  } finally {
+    done()
+  }
+  return { status: 200, body: { ok: true } }
+}
+
+// Everything under /identity on this listener: sign-in, and setting a
+// password from a one-time link.
+// The library behind it has more than fifty (packages/identity/src/
+// endpoints.ts), and none of them is reachable from here: the caller answers
+// 404 for anything this does not handle, the same with or without accounts on
+// the box, so the path says nothing about which kind of box this is.
+//
+// `rest` is the normalized path after "identity" (see pathSegments), never
+// the raw URL.
+async function handleIdentity(ctx: DaemonContext, req: IncomingMessage, res: ServerResponse, rest: string[]): Promise<void> {
+  const method = req.method ?? 'GET'
+  if (method === 'POST' && rest.length === 2 && rest[0] === 'sign-in' && rest[1] === 'email') {
+    try {
+      const result = await accountSignInHandler(ctx, req, res)
+      sendJson(res, result.status, result.body)
+    } catch (err) {
+      const hobbyErr = toHobbyError(err)
+      sendJson(res, hobbyErr.httpStatus, hobbyErr.toWire(), retryAfterHeader(hobbyErr))
+    }
+    return
+  }
+  if (method === 'POST' && rest.length === 1 && rest[0] === 'set-password') {
+    try {
+      const result = await setPasswordHandler(ctx, req)
+      sendJson(res, result.status, result.body)
+    } catch (err) {
+      const hobbyErr = toHobbyError(err)
+      sendJson(res, hobbyErr.httpStatus, hobbyErr.toWire(), retryAfterHeader(hobbyErr))
+    }
+    return
+  }
+  sendJson(res, 404, { error: { code: 'not_found', message: `unknown route: ${method} /identity/${rest.join('/')}` } })
+}
+
+// A session is bound to the credential it logged in with, and dies when the
+// stored credential changes. `hobby studio passwd` runs in its own process
+// and only rewrites the file, so the file is the signal: reading it on every
+// check is one small read, and it means a password rotation, the documented
+// recovery from a leaked credential, ends every live session without the
+// daemon being told anything.
+function currentCredential(ctx: DaemonContext): string {
+  return readOperatorCredential(ctx.paths) ?? ''
+}
+
+async function logoutHandler(ctx: DaemonContext, req: IncomingMessage, res: ServerResponse): Promise<RouteResult> {
   const state = stateFor(ctx)
   const token = readSessionCookie(req)
   if (token !== null) {
     state.sessions.revoke(token)
   }
-  res.setHeader('set-cookie', serializeClearCookie())
+  // An account session is ended in the database too, not only in the
+  // browser. This route is open to anyone, so its answer must not depend on
+  // which kind of box this is: the account cookie is cleared exactly when
+  // the request sent one.
+  const ended = await endAccountSessions(ctx, req)
+  res.setHeader('set-cookie', ended ? [serializeClearCookie(), clearAccountCookie()] : serializeClearCookie())
   return { status: 200, body: { ok: true } }
 }
 
-function sessionHandler(ctx: DaemonContext, req: IncomingMessage): RouteResult {
-  const state = stateFor(ctx)
-  const token = readSessionCookie(req)
-  const authenticated = token !== null && state.sessions.verify(token)
-  return { status: 200, body: { authenticated } }
+// GET /studio/session. Open to everyone, because it is how the page finds
+// out it is not signed in. To a stranger it says `{ authenticated: false }`
+// and nothing else, on every box. To someone signed in on a box with
+// accounts it also says who they are, so the page can show a name and tell
+// the box owner their old credential is still live. On a box with no
+// accounts the answer is exactly what it has always been.
+//
+// Cookies only. A bearer token is never checked here: this route is open,
+// and checking one would let anyone spend the daemon's argon2 time for free.
+async function sessionHandler(ctx: DaemonContext, req: IncomingMessage): Promise<RouteResult> {
+  const { principal } = await resolveCookiePrincipal(ctx, req)
+  if (principal === null) {
+    return { status: 200, body: { authenticated: false } }
+  }
+  if (ctx.identity === undefined) {
+    return { status: 200, body: { authenticated: true } }
+  }
+  // The org's name, and for a person their role, so the page can decide
+  // what to show: Studio for an admin or a developer, and for a member
+  // nothing of the control plane at all. The role is read now, from the
+  // database, like every other use of it.
+  const org = await getOrg(ctx.identity)
+  const caller = await callerFor(ctx, principal)
+  const who =
+    caller.kind === 'account'
+      ? {
+          kind: 'account',
+          name: caller.account.name,
+          email: caller.account.email,
+          isAdmin: caller.account.isAdmin,
+          role: caller.role,
+        }
+      : { kind: 'box-owner' }
+  return { status: 200, body: { authenticated: true, who, org: org === null ? null : { name: org.name } } }
 }
 
 // Registers Studio's three routes on `app`. Session cookies are set by
@@ -277,7 +529,7 @@ function sessionHandler(ctx: DaemonContext, req: IncomingMessage): RouteResult {
 // survives revoking the first.
 async function tokenHandler(ctx: DaemonContext, req: IncomingMessage): Promise<RouteResult> {
   const state = stateFor(ctx)
-  const key = remoteKey(req)
+  const key = remoteKey(req, state)
   state.throttle.check(key)
 
   const body = await readJsonBody(req)
@@ -290,10 +542,11 @@ async function tokenHandler(ctx: DaemonContext, req: IncomingMessage): Promise<R
     throw new HobbyError('usage', 'name is required', 'a token is named so it can be revoked by name later')
   }
 
+  // Reserved before the verify, for the reason loginHandler gives.
+  state.throttle.reserve(key)
   const stored = readOperatorCredential(ctx.paths)
   const ok = await verifyPassword(password, stored ?? DUMMY_CREDENTIAL_HASH)
   if (!ok || stored === null) {
-    state.throttle.fail(key)
     throw new HobbyError('unauthorized', 'invalid credentials')
   }
   state.throttle.succeed(key)
@@ -311,23 +564,25 @@ export function mountStudioRoutes(app: Router, ctx: DaemonContext): void {
 
   app.add('POST', '/studio/login', (routeCtx, req, res) => loginHandler(routeCtx, req, res))
 
-  app.add('POST', '/studio/logout', (routeCtx, req, res) => Promise.resolve(logoutHandler(routeCtx, req, res)))
+  app.add('POST', '/studio/logout', (routeCtx, req, res) => logoutHandler(routeCtx, req, res))
 
-  app.add('GET', '/studio/session', (routeCtx, req) => Promise.resolve(sessionHandler(routeCtx, req)))
+  app.add('GET', '/studio/session', (routeCtx, req) => sessionHandler(routeCtx, req))
 
   app.add('POST', '/studio/token', (routeCtx, req) => tokenHandler(routeCtx, req))
 }
 
-// Every path an unauthenticated request may reach on the studio-fronted TCP
-// listener, written as the normalized segments pathKey() below produces,
-// never as a raw pathname string. Login must be reachable to log in at all.
-// Health is harmless to leave open (Caddy or an operator polling liveness)
-// and reveals nothing. Session is deliberately open too: it is how the
-// client finds out whether it is currently authenticated, and if calling it
-// required already being authenticated it could never usefully answer "no."
-// Everything else, without exception, needs a session: this list is the
-// entire exception surface, and the gate is default-deny around it.
-const UNAUTHENTICATED_PATHS = new Set(['studio/login', 'studio/logout', 'studio/session', 'studio/token', 'v1/health'])
+// Studio's own paths an unauthenticated request may reach on this listener,
+// written as the normalized segments pathKey() below produces, never as a raw
+// pathname string. Login must be reachable to log in at all. Session is open
+// because it is how the page finds out it is not signed in. The control
+// plane (/v1/...) is not in this list: who may call each of its routes is in
+// the route table (../routes.ts, ROUTES), and the gate in handle() below
+// asks studio/authorize.ts.
+// What a path that matches no route is asked about: a permission nobody but
+// an admin and the box owner holds.
+const UNKNOWN_ROUTE: RouteAccess = { class: 'guarded', permission: 'box.manage' }
+
+const UNAUTHENTICATED_PATHS = new Set(['studio/login', 'studio/logout', 'studio/session', 'studio/token'])
 
 // One gate for two credentials (ADR 0018). A browser presents the session
 // cookie; a CLI presents an API token as a bearer header. Both end here rather
@@ -345,25 +600,85 @@ const UNAUTHENTICATED_PATHS = new Set(['studio/login', 'studio/logout', 'studio/
 // the gate in handle() below renders exactly as the login route would; a
 // valid token clears the window the way a correct password does.
 export async function isAuthenticated(ctx: DaemonContext, req: IncomingMessage): Promise<boolean> {
-  const cookie = readSessionCookie(req)
-  if (cookie !== null && stateFor(ctx).sessions.verify(cookie)) {
-    return true
+  return (await resolvePrincipal(ctx, req)) !== null
+}
+
+// Who this request is, or null. Three credentials, tried in this order, and
+// the first that matches wins:
+//
+// 1. The Studio session cookie from the box password login: the box owner.
+// 2. An account session cookie: that account, read from the database on
+//    every request, so a removed person is refused on their next one.
+// 3. A bearer token made with the box password (ADR 0018): the box owner.
+//
+// The two cookies have different names, so a request never has to be guessed.
+// A request that carries both is refused outright. Picking one would mean
+// deciding, silently, which of two identities a person meant, and the only
+// safe pick (the weaker) is still a surprise. Each login clears the other's
+// cookie so a browser does not get into that state by itself.
+//
+// Throws ThrottledError exactly where the bearer check always has.
+export async function resolvePrincipal(ctx: DaemonContext, req: IncomingMessage): Promise<Principal | null> {
+  const state = stateFor(ctx)
+  const fromCookies = await resolveCookiePrincipal(ctx, req)
+  if (fromCookies.principal !== null || fromCookies.conflict) {
+    return fromCookies.principal
   }
 
   const bearer = readBearerToken(req.headers.authorization)
   if (bearer === null) {
-    return false
+    return null
   }
 
-  const state = stateFor(ctx)
-  const key = remoteKey(req)
+  const key = remoteKey(req, state)
   state.throttle.check(key)
   if (!(await verifyToken(ctx.paths, bearer))) {
     state.throttle.fail(key)
-    return false
+    return null
   }
   state.throttle.succeed(key)
-  return true
+  return { kind: 'box-owner', via: 'legacy-token' }
+}
+
+// The first two of the three: who the request's cookies say it is. No token,
+// no throttle, nothing that costs a hash, so the open session route can use
+// it too.
+//
+// `conflict` is the both-sessions case: a valid box password session and a
+// valid account session on one request. Valid, not merely present. A cookie
+// that is present and worthless is ignored, because refusing on presence
+// alone would let anything able to drop a junk cookie into the jar lock a
+// person out until they cleared their cookies by hand.
+async function resolveCookiePrincipal(
+  ctx: DaemonContext,
+  req: IncomingMessage
+): Promise<{ principal: Principal | null; conflict: boolean }> {
+  const operatorCookie = readSessionCookie(req)
+  const operatorValid = operatorCookie !== null && stateFor(ctx).sessions.verify(operatorCookie, currentCredential(ctx))
+
+  let account: Account | null = null
+  if (ctx.identity !== undefined) {
+    const cookieHeader = typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined
+    // Each value sent under the account cookie's name, in turn: see
+    // accountCookieCandidates for why not only the first.
+    for (const candidate of accountCookieCandidates(cookieHeader)) {
+      account = await whoIs(ctx.identity, new Headers({ cookie: candidate }))
+      if (account !== null) {
+        break
+      }
+    }
+  }
+
+  if (operatorValid && account !== null) {
+    return { principal: null, conflict: true }
+  }
+  if (operatorValid) {
+    return { principal: { kind: 'box-owner', via: 'operator-session' }, conflict: false }
+  }
+  if (account !== null) {
+    return { principal: { kind: 'account', account }, conflict: false }
+  }
+  return { principal: null, conflict: false }
 }
 
 // Reduces a request to exactly the identity ../routes.ts's `dispatch` routes
@@ -418,6 +733,9 @@ export interface CreateStudioAppOptions {
   // instead of requiring a real `npm run build -w @hobby.sh/studio` to have
   // run first.
   studioDistDir?: string
+  // See FRONT_DOOR_HEADER. Production passes the secret it pushed to Caddy;
+  // absent means no request is treated as having come through Caddy.
+  frontDoorSecret?: string
 }
 
 // The handler actually bound to the loopback TCP listener (see server.ts):
@@ -436,6 +754,7 @@ export function createStudioApp(
 ): (req: IncomingMessage, res: ServerResponse) => void {
   const router = createRouter()
   mountStudioRoutes(router, ctx)
+  stateFor(ctx).frontDoorSecret = opts.frontDoorSecret ?? null
   const studioDistDir = opts.studioDistDir ?? resolveStudioDistDir()
 
   return (req, res) => {
@@ -517,6 +836,127 @@ function isControlPlanePath(segments: string[] | null): boolean {
   return segments[0] === 'v1' || segments[0] === 'studio'
 }
 
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
+
+// The cookie is SameSite=Strict, and that is not enough on its own. SameSite
+// is about the site, not the origin: every other port on the same host, and
+// every sibling subdomain of the same registrable domain, is same-site, so a
+// page served by any of them (including an app this box itself serves behind
+// Caddy) gets the cookie attached. With a text/plain body, which a no-cors
+// fetch may send with no preflight, that reached project creation and
+// POST /v1/resources/:id/query, which is SQL as superuser.
+//
+// So every state-changing request on this listener must show it came from
+// Studio's own origin, by whichever of these the client sends:
+//
+// - Sec-Fetch-Site, which every current browser sends and a page cannot
+//   forge. Only same-origin passes; `none` is a navigation the user typed,
+//   which is never a POST in practice but is not cross-site either.
+// - Origin, which must name the same host the request was addressed to. Caddy
+//   keeps the Host header, so this holds behind it too.
+//
+// And a body must be application/json, the one type a cross-origin page
+// cannot send without a CORS preflight, which this listener never answers.
+//
+// The CLI sends neither header and always sends JSON, so it is unaffected.
+// Login is covered too: a forced login is an attack of its own.
+function refuseCrossOrigin(req: IncomingMessage, res: ServerResponse): boolean {
+  if (SAFE_METHODS.has(req.method ?? 'GET')) {
+    return false
+  }
+
+  const fetchSite = req.headers['sec-fetch-site']
+  if (typeof fetchSite === 'string' && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+    sendJson(res, 403, { error: { code: 'forbidden', message: 'cross-origin request refused' } })
+    return true
+  }
+
+  const origin = req.headers.origin
+  if (typeof origin === 'string' && !sameHost(origin, req.headers.host)) {
+    sendJson(res, 403, { error: { code: 'forbidden', message: 'cross-origin request refused' } })
+    return true
+  }
+
+  if (hasBody(req) && !isJson(req.headers['content-type'])) {
+    sendJson(res, 415, {
+      error: { code: 'usage', message: 'unsupported content type', hint: 'send the body as application/json' },
+    })
+    return true
+  }
+
+  return false
+}
+
+// The names this listener answers to. A DNS rebinding page points its own
+// hostname at 127.0.0.1, so its requests arrive here same-origin as far as the
+// browser and refuseCrossOrigin below can tell (Origin and Host agree, both
+// are the attacker's name), and reached the login route to guess the operator
+// password. The one thing such a page cannot do is send a Host it does not
+// own: so anything but a name this box is actually reached by is refused,
+// before any route runs and before a throttle slot is spent.
+//
+// Loopback, the published Studio host, this machine's tailnet name (how
+// `tailscale serve` reaches it), and whatever the operator added with
+// HOBBY_STUDIO_HOSTS for a reverse proxy of their own. A request that came
+// through the managed Caddy needs no check: Caddy only routes the Studio host
+// here.
+const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]'])
+
+function hostnameOf(host: string | undefined): string | null {
+  if (host === undefined || host.length === 0) {
+    return null
+  }
+  try {
+    return new URL(`http://${host}`).hostname.toLowerCase()
+  } catch {
+    return null
+  }
+}
+
+async function refuseUnknownHost(ctx: DaemonContext, req: IncomingMessage, res: ServerResponse): Promise<boolean> {
+  if (cameThroughFrontDoor(req, stateFor(ctx).frontDoorSecret)) {
+    return false
+  }
+  const hostname = hostnameOf(req.headers.host)
+  if (hostname !== null) {
+    if (LOOPBACK_HOSTNAMES.has(hostname)) return false
+    if (ctx.config.caddyStudioHost !== null && hostname === ctx.config.caddyStudioHost.toLowerCase()) return false
+    if (ctx.config.studioHosts?.includes(hostname) === true) return false
+    const tailnet = await ctx.detectTailnet?.().catch(() => null)
+    if (typeof tailnet === 'string' && hostname === tailnet.toLowerCase()) return false
+  }
+  sendJson(res, 421, {
+    error: {
+      code: 'forbidden',
+      message: 'studio is not served under this hostname',
+      hint: 'reach it by the address `hobby studio` prints, or add this hostname to HOBBY_STUDIO_HOSTS on the box',
+    },
+  })
+  return true
+}
+
+function sameHost(origin: string, host: string | undefined): boolean {
+  if (host === undefined) {
+    return false
+  }
+  try {
+    // `null` (a sandboxed frame, a file: page) does not parse as a URL and
+    // is refused like any other foreign origin.
+    return new URL(origin).host === host.toLowerCase()
+  } catch {
+    return false
+  }
+}
+
+function hasBody(req: IncomingMessage): boolean {
+  const length = req.headers['content-length']
+  return req.headers['transfer-encoding'] !== undefined || (length !== undefined && length !== '0')
+}
+
+function isJson(contentType: string | undefined): boolean {
+  return contentType !== undefined && contentType.split(';')[0]?.trim().toLowerCase() === 'application/json'
+}
+
 async function handle(
   ctx: DaemonContext,
   router: DispatchableRouter,
@@ -525,12 +965,34 @@ async function handle(
   next: (req: IncomingMessage, res: ServerResponse) => void,
   studioDistDir: string
 ): Promise<void> {
-  const handled = await router.dispatch(ctx, req, res)
-  if (handled) {
+  // Before anything else: whatever this request turns out to be, it came in
+  // on the network. A request the control plane sees with no caller attached
+  // is taken for the unix socket, which may do everything, so nothing on this
+  // listener is ever handed on without one. The gate below replaces this with
+  // who the caller really is, once it knows.
+  setCaller(req, { kind: 'anonymous' })
+
+  if (await refuseUnknownHost(ctx, req, res)) {
+    return
+  }
+  if (refuseCrossOrigin(req, res)) {
     return
   }
 
   const segments = pathSegments(req)
+
+  // Before the router and before the static bundle, and decided on the
+  // normalized segments: a path that normalizes to /identity/... is identity's
+  // and nothing else's, however it was written.
+  if (segments !== null && segments[0] === 'identity') {
+    await handleIdentity(ctx, req, res, segments.slice(1))
+    return
+  }
+
+  const handled = await router.dispatch(ctx, req, res)
+  if (handled) {
+    return
+  }
 
   if (!isControlPlanePath(segments)) {
     // segments is never null here (isControlPlanePath already returned
@@ -542,16 +1004,63 @@ async function handle(
     }
   }
 
-  if (!requiresAuth(pathKey(segments))) {
+  // Studio's own paths that reach here (a raw path the router above did not
+  // match, but which normalizes to one of its routes) and anything that is
+  // not the control plane: unchanged from before roles existed. The control
+  // plane answers them with its own 404.
+  if (segments === null || segments[0] !== 'v1') {
+    if (!requiresAuth(pathKey(segments))) {
+      setCaller(req, { kind: 'anonymous' })
+      next(req, res)
+      return
+    }
+    let signedIn: boolean
+    try {
+      signedIn = (await resolvePrincipal(ctx, req)) !== null
+    } catch (err) {
+      const hobbyErr = toHobbyError(err)
+      sendJson(res, hobbyErr.httpStatus, hobbyErr.toWire(), retryAfterHeader(hobbyErr))
+      return
+    }
+    if (!signedIn) {
+      sendJson(res, 401, { error: { code: 'unauthorized', message: 'authentication required' } })
+      return
+    }
+    setCaller(req, { kind: 'anonymous' })
     next(req, res)
     return
   }
 
-  let authenticated: boolean
+  // The control plane. Which route is this, by the same normalized segments
+  // the dispatcher will match on, and so the same answer. A path that matches
+  // nothing is treated as needing a permission only an admin holds: it will
+  // be a 404 for whoever is allowed that far, and says nothing to anyone
+  // else.
+  const url = new URL(req.url ?? '/', 'http://localhost')
+  const found = matchRoute(ROUTES, req.method ?? 'GET', segments)
+  const access: RouteAccess = found === null ? UNKNOWN_ROUTE : accessOf(found.route, url)
+  // The same words, and the same hint, the control plane gives for a route
+  // it does not have, so a socket-only route looks like no route at all.
+  const notFound = (): void => {
+    sendJson(res, 404, {
+      error: {
+        code: 'not_found',
+        message: `unknown route: ${req.method ?? 'GET'} /${segments.join('/')}`,
+        hint: 'see docs/api/openapi.yaml for the route list',
+      },
+    })
+  }
+
+  if (access.class === 'open') {
+    next(req, res)
+    return
+  }
+
+  let principal: Principal | null
   try {
-    authenticated = await isAuthenticated(ctx, req)
+    principal = await resolvePrincipal(ctx, req)
   } catch (err) {
-    // Only ever a ThrottledError in practice (isAuthenticated throws
+    // Only ever a ThrottledError in practice (resolvePrincipal throws
     // nothing else), rendered through the same path a throttled login
     // takes so the two are indistinguishable: 429, Retry-After, and the
     // wait in the message.
@@ -559,10 +1068,54 @@ async function handle(
     sendJson(res, hobbyErr.httpStatus, hobbyErr.toWire(), retryAfterHeader(hobbyErr))
     return
   }
-  if (!authenticated) {
+  const caller = await callerFor(ctx, principal)
+
+  // The project this request is about, when its permission is about one.
+  // Looked up only for a signed-in caller, so a stranger cannot make the
+  // daemon read anything.
+  let projectId: string | null = null
+  let missing: HobbyError | null = null
+  if (found !== null && access.class === 'guarded' && access.project !== undefined && caller.kind !== 'anonymous') {
+    try {
+      const params: Record<string, string> = {}
+      for (const [key, value] of Object.entries(found.params)) {
+        params[key] = decodeURIComponent(value)
+      }
+      const looked = await access.project(ctx, params)
+      projectId = looked.id
+      missing = looked.missing
+    } catch {
+      // A parameter that cannot be decoded names nothing.
+      projectId = null
+    }
+  }
+
+  const decision = decide(access, caller, projectId)
+  if (decision === 401) {
     sendJson(res, 401, { error: { code: 'unauthorized', message: 'authentication required' } })
     return
   }
+  if (decision === 403) {
+    sendJson(res, 403, {
+      error: {
+        code: 'forbidden',
+        message: 'you are signed in, but not allowed to do that',
+        hint: 'an admin of this box decides who may do what',
+      },
+    })
+    return
+  }
+  if (decision === 404) {
+    // On a guarded route: a project that is not the caller's. Answered as
+    // the route's own handler answers for one that does not exist.
+    if (access.class === 'guarded' && missing !== null) {
+      sendJson(res, missing.httpStatus, missing.toWire())
+      return
+    }
+    notFound()
+    return
+  }
 
+  setCaller(req, caller)
   next(req, res)
 }

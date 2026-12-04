@@ -1,316 +1,240 @@
 /**
- * Hobbyist Studio.
- * 
+ * Hobbyist Studio, drawn in Bench.
+ *
  * Copyright (c) 2024-2025, Uzair Hayat <business@uziiuzair.com>
  * @author Uzair Hayat <business@uziiuzair.com>
- * 
+ *
+ * The rules are in packages/studio/DESIGN.md and test/bench.test.ts holds
+ * this file to the ones that can be read off its text. The short version:
+ * colour means state and nothing else, actions have no hue, the machine
+ * speaks in mono, structure is hairlines, and nothing is rounder than 4px.
+ *
  * No CDN, no external anything: this runs on a box that may have no
- * internet. The faces below are bundled files in src/fonts, loaded by local
- * @font-face; the offline rule is untouched because no request ever leaves the box.
+ * internet. The two faces are files in src/fonts, loaded by local
+ * @font-face, so no request ever leaves the box.
  */
 @import "tailwindcss/theme.css" layer(theme);
 @import "tailwindcss/utilities.css" layer(utilities);
 
 @font-face {
-  font-family: "Fraunces";
+  font-family: "Archivo";
   font-weight: 400;
   font-style: normal;
   font-display: swap;
-  src: url("./fonts/fraunces-latin-400-normal.woff2") format("woff2");
+  src: url("./fonts/archivo-latin-400-normal.woff2") format("woff2");
 }
 
 @font-face {
-  font-family: "Fraunces";
-  font-weight: 600;
-  font-style: normal;
-  font-display: swap;
-  src: url("./fonts/fraunces-latin-600-normal.woff2") format("woff2");
-}
-
-@font-face {
-  font-family: "IBM Plex Sans";
-  font-weight: 400;
-  font-style: normal;
-  font-display: swap;
-  src: url("./fonts/ibm-plex-sans-latin-400-normal.woff2") format("woff2");
-}
-
-@font-face {
-  font-family: "IBM Plex Sans";
+  font-family: "Archivo";
   font-weight: 500;
   font-style: normal;
   font-display: swap;
-  src: url("./fonts/ibm-plex-sans-latin-500-normal.woff2") format("woff2");
+  src: url("./fonts/archivo-latin-500-normal.woff2") format("woff2");
 }
 
 @font-face {
-  font-family: "IBM Plex Sans";
+  font-family: "Archivo";
   font-weight: 600;
   font-style: normal;
   font-display: swap;
-  src: url("./fonts/ibm-plex-sans-latin-600-normal.woff2") format("woff2");
+  src: url("./fonts/archivo-latin-600-normal.woff2") format("woff2");
 }
 
 @font-face {
-  font-family: "JetBrains Mono";
+  font-family: "Martian Mono";
   font-weight: 400;
   font-style: normal;
   font-display: swap;
-  src: url("./fonts/jetbrains-mono-latin-400-normal.woff2") format("woff2");
+  src: url("./fonts/martian-mono-latin-400-normal.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Martian Mono";
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+  src: url("./fonts/martian-mono-latin-500-normal.woff2") format("woff2");
 }
 
 /**
- * The three faces live in @theme rather than :root so Tailwind's font-sans,
- * font-serif and font-mono utilities resolve to the same stacks var(--font-*)
- * consumers read: @theme emits these onto :root itself, one source for both
- * worlds.
+ * Faces and the type scale live in @theme so the utilities (font-mono,
+ * text-sm, text-label) and the hand-written rules below read one source.
+ *
+ * Bench has eight type styles and no others. Tailwind's own text-xs and
+ * text-sm are re-pointed at Bench's small and body, so a utility cannot ask
+ * for a size the system does not have. text-display, text-title,
+ * text-readout, text-data and text-label are the other five; body-strong is
+ * text-sm with font-semibold.
  */
 @theme {
   --font-sans:
-    "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
-    Helvetica, Arial, sans-serif;
-  --font-serif: "Fraunces", Georgia, "Times New Roman", serif;
+    "Archivo", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica,
+    Arial, sans-serif;
   --font-mono:
-    "JetBrains Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
+    "Martian Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
     "Liberation Mono", monospace;
+
+  --text-xs: 12px;
+  --text-xs--line-height: 18px;
+  --text-sm: 13px;
+  --text-sm--line-height: 20px;
+  --text-display: 20px;
+  --text-display--line-height: 28px;
+  --text-display--font-weight: 600;
+  --text-display--letter-spacing: -0.01em;
+  --text-title: 15px;
+  --text-title--line-height: 22px;
+  --text-title--font-weight: 600;
+  --text-readout: 18px;
+  --text-readout--line-height: 24px;
+  --text-readout--font-weight: 500;
+  --text-data: 12px;
+  --text-data--line-height: 20px;
+  --text-label: 10px;
+  --text-label--line-height: 16px;
+  --text-label--font-weight: 500;
+  --text-label--letter-spacing: 0.1em;
 }
 
 /**
- * The Nocturne palette as utility names. `inline` makes each utility carry
- * var(--token) rather than a frozen value, so bg-surface and text-ink-2
- * follow the light-theme override exactly like hand-written rules do. The
- * radius names are semantic (rounded-card, not rounded-md) because the
- * numeric scale here is Nocturne's, not Tailwind's.
+ * The Bench palette as utility names. `inline` makes each utility carry
+ * var(--token), not a frozen value, so bg-surface and text-ink-2 follow the
+ * light theme exactly as the hand-written rules do. Radius names say what
+ * the thing is (rounded-control), because the scale has four steps and the
+ * largest is 4px.
  */
 @theme inline {
   --color-ground: var(--ground);
   --color-surface: var(--surface);
-  --color-surface-2: var(--surface-2);
-  --color-surface-3: var(--surface-3);
+  --color-surface-raised: var(--surface-raised);
+  --color-surface-hover: var(--surface-hover);
   --color-line: var(--line);
   --color-line-strong: var(--line-strong);
+  --color-line-control: var(--line-control);
   --color-ink: var(--ink);
   --color-ink-2: var(--ink-2);
   --color-ink-3: var(--ink-3);
-  --color-accent: var(--accent);
-  --color-accent-hover: var(--accent-hover);
-  --color-accent-ink: var(--accent-ink);
-  --color-accent-line: var(--accent-line);
+  --color-action: var(--action);
+  --color-action-hover: var(--action-hover);
+  --color-on-action: var(--on-action);
   --color-awake: var(--awake);
   --color-waking: var(--waking);
   --color-danger: var(--danger);
-  --color-sage: var(--sage);
-  --color-iris: var(--iris);
-  --color-honey: var(--honey-t);
-  --color-rose: var(--rose);
-  --radius-control: var(--radius-sm);
-  --radius-card: var(--radius);
-  --radius-modal: var(--radius-lg);
+  --color-danger-hover: var(--danger-hover);
+  --color-on-danger: var(--on-danger);
+  --color-awake-wash: var(--awake-wash);
+  --color-waking-wash: var(--waking-wash);
+  --color-danger-wash: var(--danger-wash);
+  --color-focus: var(--focus);
+  --radius-lamp: var(--radius-xs);
+  --radius-mark: var(--radius-sm);
+  --radius-control: var(--radius-md);
+  --radius-panel: var(--radius-lg);
+  --shadow-pop: var(--shadow-pop);
+  --shadow-modal: var(--shadow-modal);
 }
 
 :root {
-  /* Dark first. The physical scene is a developer at a desk, often at night, with this tab parked beside an editor, driving a machine in a cupboard. */
-  --ground: #131110;
-  --surface: #1a1715;
-  --surface-2: #211d1a;
-  --surface-3: #2a2521;
-  --line: #2f2925;
-  --line-strong: #423a32;
+  /* Dark first: the tab is parked beside an editor, often at night. */
+  --ground: #0c0e10;
+  --surface: #111417;
+  --surface-raised: #181c20;
+  --surface-hover: #1e2328;
+  --line: #22272c;
+  --line-strong: #333a41;
+  /* The edge of anything you can press. Holds 3:1 on every surface. */
+  --line-control: #626c77;
 
-  --ink: #f2eee6;
-  --ink-2: #b9ae9f;
-  --ink-3: #998f80;
+  --ink: #e7eaed;
+  --ink-2: #9ba4ad;
+  /* Labels and column heads. Does not hold contrast on surface-hover, so a
+     hovered row moves its ink-3 text to ink-2. */
+  --ink-3: #7d8791;
 
-  /* Green does two jobs and the separation between them is deliberate.
-  * --accent is action: it only ever appears on things you can press or
-  * follow. --awake is state: it only ever appears as a small glowing dot or
-  * a meter fill. A large filled surface reads as a control, a 7px dot with a
-  * halo reads as a status, so the same hue stays unambiguous. Sleeping still
-  * has no chroma at all, because sleeping is the product working. */
-  --accent: #4ed492;
-  --accent-hover: #63e0a2;
-  --accent-ink: #052419;
-  --accent-dim: rgba(78, 212, 146, 0.14);
-  --accent-line: rgba(78, 212, 146, 0.34);
+  /* Actions have no hue: the primary button is filled with ink. */
+  --action: #e7eaed;
+  --action-hover: #ffffff;
+  --on-action: #0c0e10;
 
-  --awake: var(--accent);
-  --awake-dim: rgba(78, 212, 146, 0.14);
-  --awake-ring: rgba(78, 212, 146, 0.34);
-  --waking: #e9b45c;
-  --waking-dim: rgba(233, 180, 92, 0.13);
+  /* State. These three are the only chroma on the screen, and they never
+     appear on something you press. Asleep has no colour at all. */
+  --awake: #3ddc84;
+  --waking: #ffb224;
+  --danger: #ff7a6b;
+  --danger-hover: #ff9488;
+  --on-danger: #2a0703;
 
-  --danger: #ee8a7c;
-  --danger-dim: rgba(238, 138, 124, 0.12);
+  /* Backgrounds for notices only. Text on a wash is ink. */
+  --awake-wash: rgba(61, 220, 132, 0.1);
+  --waking-wash: rgba(255, 178, 36, 0.1);
+  --danger-wash: rgba(255, 122, 107, 0.1);
 
-  /* The jewel family: decorative only (tiles, kind icons). Never state. */
-  --sage: #97d8b0;
-  --iris: #b6acf5;
-  --honey-t: #e3b878;
-  --rose: #e9a3ab;
+  /* The focus ring, and nothing else. */
+  --focus: #6ea8ff;
+  --scrim: rgba(0, 0, 0, 0.62);
 
-  /* Glow lives on state dots, the awake card edge, and primary hover. */
-  --glow-awake: rgba(78, 212, 146, 0.28);
-  --glow-waking: rgba(233, 180, 92, 0.3);
+  --radius-xs: 1px;
+  --radius-sm: 2px;
+  --radius-md: 3px;
+  --radius-lg: 4px;
 
-  --focus: var(--accent);
+  --control-sm: 24px;
+  --control-md: 28px;
+  --row: 32px;
+  --rail: 216px;
+  --topbar: 44px;
+  --modal-width: 440px;
+  --measure: 68ch;
 
-  --radius: 13px;
-  --radius-sm: 9px;
-  --radius-lg: 16px;
-  --radius-bar: 2px;
-  --scrim: rgba(0, 0, 0, 0.55);
-  --on-accent-line: color-mix(in srgb, var(--accent-ink) 26%, transparent);
-  --on-accent-fill: color-mix(in srgb, var(--accent-ink) 13%, transparent);
-  --rail: 248px;
-  --topbar: 58px;
+  --fast: 120ms;
+  --base: 180ms;
+  --blink: 500ms;
 
-  --shadow-card:
-    0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 1px 3px rgba(0, 0, 0, 0.35);
-  --shadow-lift: 0 10px 32px rgba(0, 0, 0, 0.45), 0 1px 3px rgba(0, 0, 0, 0.3);
-  --shadow-pop: 0 24px 70px rgba(0, 0, 0, 0.5), 0 2px 6px rgba(0, 0, 0, 0.35);
+  /* Only things that float cast a shadow. */
+  --shadow-pop: 0 8px 24px rgba(0, 0, 0, 0.5);
+  --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.6);
 }
 
-/* Someone's OS may be in light mode and this is their own machine, so light
-   is a real theme, not an afterthought. Same structure, same one-chroma rule. */
+/* Light is a theme of its own, not an inversion: every colour is set again.
+   Studio follows the operating system. */
 @media (prefers-color-scheme: light) {
   :root {
-    --ground: #faf9f7;
+    --ground: #f4f5f6;
     --surface: #ffffff;
-    --surface-2: #f6f4f1;
-    --surface-3: #edeae4;
-    --line: #e6e2db;
-    --line-strong: #cfc9bf;
+    --surface-raised: #ffffff;
+    --surface-hover: #eceef0;
+    --line: #dfe2e6;
+    --line-strong: #c5cad0;
+    --line-control: #868e97;
 
-    --ink: #1c1917;
-    --ink-2: #5f5a52;
-    --ink-3: #6e685e;
+    --ink: #15181b;
+    --ink-2: #4a525a;
+    --ink-3: #626b74;
 
-    --accent: #147a48;
-    --accent-hover: #0f643b;
-    --accent-ink: #ffffff;
-    --accent-dim: rgba(20, 122, 72, 0.12);
-    --accent-line: rgba(20, 122, 72, 0.32);
+    --action: #15181b;
+    --action-hover: #2e353c;
+    --on-action: #ffffff;
 
-    --awake: var(--accent);
-    --awake-dim: rgba(20, 122, 72, 0.16);
-    --awake-ring: rgba(20, 122, 72, 0.3);
-    --waking: #8a5a0e;
-    --waking-dim: rgba(138, 90, 14, 0.12);
+    --awake: #0f7a3d;
+    --waking: #8f5a00;
+    --danger: #b8281a;
+    --danger-hover: #9c2014;
+    --on-danger: #ffffff;
 
-    --danger: #b3392c;
-    --danger-dim: rgba(179, 57, 44, 0.08);
+    --awake-wash: rgba(15, 122, 61, 0.08);
+    --waking-wash: rgba(143, 90, 0, 0.08);
+    --danger-wash: rgba(184, 40, 26, 0.07);
 
-    --focus: var(--accent);
+    --focus: #1d5fd6;
+    --scrim: rgba(21, 24, 27, 0.5);
 
-    /* Jewels stay deep in the light: ink-dark hues on paper, so the tiles
-       keep their character instead of washing out to pastel candy. */
-    --sage: #1f6b43;
-    --iris: #5a4fb8;
-    --honey-t: #8a5f14;
-    --rose: #a84a55;
-    --glow-awake: rgba(20, 122, 72, 0.16);
-    --glow-waking: rgba(138, 90, 14, 0.18);
-
-    --shadow-card: 0 1px 3px rgba(28, 25, 23, 0.06);
-    --shadow-lift:
-      0 10px 32px rgba(28, 25, 23, 0.12), 0 1px 3px rgba(28, 25, 23, 0.07);
-    --shadow-pop:
-      0 24px 70px rgba(28, 25, 23, 0.16), 0 2px 6px rgba(28, 25, 23, 0.08);
-  }
-
-  /* Hue-literal rules re-tuned for paper. Tokens cover most of the theme;
-     these are the rgba literals that carry the jewels' borders and glows. */
-  .tile-sage {
-    border-color: rgba(31, 107, 67, 0.32);
-    box-shadow:
-      0 8px 30px rgba(31, 107, 67, 0.1),
-      0 1px 3px rgba(28, 25, 23, 0.05);
-  }
-
-  .tile-iris {
-    border-color: rgba(90, 79, 184, 0.32);
-    box-shadow:
-      0 8px 30px rgba(90, 79, 184, 0.1),
-      0 1px 3px rgba(28, 25, 23, 0.05);
-  }
-
-  .tile-honey {
-    border-color: rgba(138, 95, 20, 0.32);
-    box-shadow:
-      0 8px 30px rgba(138, 95, 20, 0.1),
-      0 1px 3px rgba(28, 25, 23, 0.05);
-  }
-
-  .tile-rose {
-    border-color: rgba(168, 74, 85, 0.32);
-    box-shadow:
-      0 8px 30px rgba(168, 74, 85, 0.1),
-      0 1px 3px rgba(28, 25, 23, 0.05);
-  }
-
-  .card {
-    background:
-      linear-gradient(180deg, rgba(255, 255, 255, 0.5), transparent 42%),
-      var(--surface);
-  }
-
-  .tile {
-    background:
-      linear-gradient(180deg, rgba(255, 255, 255, 0.5), transparent 45%),
-      var(--surface);
-  }
-
-  .card.is-awake {
-    border-color: rgba(20, 122, 72, 0.3);
-    box-shadow:
-      inset 0 1px 0 rgba(20, 122, 72, 0.12),
-      0 0 36px rgba(20, 122, 72, 0.05);
-  }
-
-  a.card.is-awake:hover {
-    border-color: var(--accent-line);
-    box-shadow:
-      inset 0 1px 0 rgba(20, 122, 72, 0.14),
-      var(--shadow-lift),
-      0 0 44px rgba(20, 122, 72, 0.08);
-  }
-
-  .waking-banner::after {
-    background: linear-gradient(
-      90deg,
-      transparent,
-      rgba(138, 90, 14, 0.5),
-      transparent
-    );
-  }
-
-  .login-wrap {
-    background:
-      radial-gradient(
-        ellipse 640px 420px at 50% 38%,
-        rgba(20, 122, 72, 0.05),
-        transparent
-      ),
-      var(--ground);
-  }
-
-  .login-mark {
-    background:
-      linear-gradient(180deg, rgba(255, 255, 255, 0.6), transparent),
-      var(--surface-2);
-  }
-
-  .modal {
-    background:
-      linear-gradient(180deg, rgba(255, 255, 255, 0.5), transparent 40%),
-      color-mix(in srgb, var(--surface) 90%, transparent);
+    --shadow-pop: 0 8px 24px rgba(21, 24, 27, 0.14);
+    --shadow-modal: 0 24px 64px rgba(21, 24, 27, 0.2);
   }
 }
 
-/* Restored after being dropped: preflight is not imported, so nothing else
-   sets border-box, and without it every padded or bordered element grows by
-   its own chrome and the fixed-width layout drifts. Do not remove unless
-   preflight ever lands. */
+/* Preflight is not imported, so nothing else sets border-box, and without it
+   every padded or bordered element grows by its own chrome. */
 * {
   @apply box-border;
 }
@@ -322,36 +246,59 @@ body,
 }
 
 body {
-  @apply m-0 bg-ground *:text-ink font-sans text-sm leading-6;
+  @apply m-0 bg-ground text-ink font-sans text-sm;
 
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }
 
 :focus-visible {
-  @apply outline-2 outline-accent outline-offset-2 rounded-[3px];
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+/* A menu or a list holds focus so the arrow keys work, and marks the item
+   you are on with the hover fill. The ring would circle the whole box. */
+[role="menu"]:focus-visible,
+[role="listbox"]:focus-visible,
+[role="dialog"]:focus-visible {
+  outline: none;
 }
 
 ::selection {
-  @apply bg-accent-line text-ink;
+  background: var(--surface-hover);
+  color: var(--ink);
 }
 
-/* The surfaces the browser draws still carry the design: the caret in every
-   field is the product's green, and scrollbars take the hairline palette
-   instead of the platform chrome. Scrollbar color has no core utility, so it
-   stays plain CSS. */
 input,
 textarea {
-  @apply caret-accent;
+  caret-color: var(--ink);
 }
 
 a {
+  color: inherit;
   text-decoration: none;
 }
 
-p {
+/* A link inside a sentence is the one place an underline is allowed. */
+p a,
+.link {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+p,
+h1,
+h2,
+h3,
+dl,
+dd {
   margin: 0;
   padding: 0;
+}
+
+button {
+  font: inherit;
 }
 
 * {
@@ -359,7 +306,7 @@ p {
   scrollbar-width: thin;
 }
 
-/* ---------- shell ---------- */
+/* ---------- the shell ---------- */
 
 .shell {
   display: grid;
@@ -375,70 +322,45 @@ p {
   background: var(--surface);
   display: flex;
   flex-direction: column;
-  gap: 1px;
-  padding: 8px;
+  gap: 4px;
+  padding: 12px 8px;
   overflow-y: auto;
 }
 
+/* There is no logo. The name sits beside a lamp, and the lamp reports the
+   box: lit when anything on it is awake. */
 .rail-brand {
   display: flex;
   align-items: center;
-  gap: 9px;
-  padding: 4px 8px 10px;
+  gap: 8px;
+  height: var(--control-md);
+  padding: 0 8px;
+  margin-bottom: 4px;
   color: var(--ink);
-  text-decoration: none;
   font-weight: 600;
-  letter-spacing: -0.01em;
-}
-
-.rail-mark {
-  width: 20px;
-  height: 20px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--line-strong);
-  background: var(--surface-3);
-  display: grid;
-  place-items: center;
-  flex: none;
-}
-
-/* The mark is the product: a filled dot when anything is awake, hollow when
-   the whole box is asleep. */
-.rail-mark i {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--ink-3);
-  display: block;
-}
-
-.rail-mark.is-awake i {
-  background: var(--awake);
-  box-shadow:
-    0 0 0 3px var(--awake-dim),
-    0 0 14px 2px var(--glow-awake);
 }
 
 .rail-group {
-  margin-top: 9px;
+  margin-top: 8px;
 }
 
-/* The section header is the fold. One caret per group, not one per row: the
-   rail carries fourteen destinations and a project uses four of them, so what
-   folds usefully is Storage or Connect entire, never Databases on its own. */
+/* The section header is the fold: one caret per group, not one per row. */
 .rail-group-head {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   width: 100%;
-  padding: 2px 8px 4px;
+  height: var(--control-sm);
+  padding: 0 8px;
   border: 0;
+  border-radius: var(--radius-md);
   background: none;
-  font: inherit;
-  font-size: 10.5px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 16px;
+  font-weight: 500;
+  letter-spacing: 0.1em;
   text-transform: uppercase;
-  letter-spacing: 0.08em;
-  font-weight: 600;
   color: var(--ink-3);
   cursor: pointer;
   text-align: left;
@@ -452,15 +374,15 @@ p {
 .rail-group-head .caret {
   margin-left: auto;
   flex: none;
-  transition: transform 120ms ease;
+  transition: transform var(--fast);
 }
 
 .rail-group-head.is-open .caret {
   transform: rotate(90deg);
 }
 
-/* Hidden rather than unmounted, so the horizontal rail on a narrow screen can
-   show the items regardless of what was folded on a wide one. */
+/* Hidden, not unmounted, so the horizontal rail on a narrow screen can show
+   the items whatever was folded on a wide one. */
 .rail-items {
   display: flex;
   flex-direction: column;
@@ -471,70 +393,66 @@ p {
   display: none;
 }
 
-/* Overview sits above the first section with no label over it. */
 .rail-top {
-  margin-top: 6px;
+  margin-top: 8px;
 }
 
 .rail-link {
   display: flex;
   align-items: center;
-  gap: 9px;
-  padding: 4px 8px;
-  border-radius: var(--radius-sm);
+  gap: 8px;
+  width: 100%;
+  height: var(--control-md);
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: none;
   color: var(--ink-2);
-  text-decoration: none;
   font-size: 13px;
-  border: 1px solid transparent;
+  line-height: 20px;
+  text-align: left;
+  cursor: pointer;
   transition:
-    background 140ms ease,
-    color 140ms ease;
+    background var(--fast),
+    color var(--fast);
 }
 
 .rail-link:hover {
-  background: var(--surface-2);
+  background: var(--surface-hover);
   color: var(--ink);
 }
 
-/* Where you are is a neutral fact, not an accent moment: a deeper surface
-   step, full ink, a touch more weight, and the green confined to the icon.
-   The tinted pill with an edge bar is banned outright: it is the stock
-   AI-dashboard active state and it spends chroma on something that is not
-   action and not state. */
+/* Where you are is a neutral fact: a raised fill, an inset hairline, full
+   ink and more weight. No colour, because this is neither action nor state. */
 .rail-link[aria-current="page"] {
-  background: var(--surface-3);
+  background: var(--surface-raised);
+  box-shadow: inset 0 0 0 1px var(--line-strong);
   color: var(--ink);
   font-weight: 600;
 }
 
 .rail-link svg {
   flex: none;
-  opacity: 0.75;
-}
-
-.rail-link[aria-current="page"] svg {
-  opacity: 1;
-}
-
-.rail-link:hover svg {
-  opacity: 1;
 }
 
 .rail-link .count {
   margin-left: auto;
   color: var(--ink-3);
-  font-size: 12px;
+  font-family: var(--font-mono);
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
 }
 
-/* The section you are inside is not the current page (a resource under it is),
-   so it is marked as the trail rather than the destination. */
+.rail-link:hover .count {
+  color: var(--ink-2);
+}
+
+/* The section you are inside is not the current page (a resource under it
+   is), so it is marked as the trail and not the destination. */
 .rail-link.is-trail {
   color: var(--ink);
 }
 
-/* A row is a name and a trailing mark: the name owns the flexible middle and
-   truncates, the count or the badge keeps its size on the trailing edge. */
 .rail-name {
   flex: 1 1 auto;
   min-width: 0;
@@ -549,6 +467,16 @@ p {
   border-top: 1px solid var(--line);
 }
 
+.rail-who {
+  padding: 0 8px 4px;
+  color: var(--ink-2);
+  font-size: 12px;
+  line-height: 18px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* project switcher */
 .switcher {
   position: relative;
@@ -559,19 +487,21 @@ p {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px;
-  background: var(--surface-2);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
+  height: var(--control-md);
+  padding: 0 8px;
+  background: var(--ground);
+  border: 1px solid var(--line-control);
+  border-radius: var(--radius-md);
   color: var(--ink);
-  font: inherit;
-  font-size: 13.5px;
+  font-family: var(--font-mono);
+  font-size: 12px;
   cursor: pointer;
   text-align: left;
 }
 
 .switcher-btn:hover {
-  border-color: var(--line-strong);
+  border-color: var(--ink-2);
+  background: var(--ground);
 }
 
 .switcher-btn .name {
@@ -582,23 +512,23 @@ p {
 }
 
 .switcher-btn .chev {
-  color: var(--ink-3);
+  color: var(--ink-2);
   flex: none;
 }
 
 .switcher-menu {
   position: absolute;
-  z-index: 40;
-  top: calc(100% + 6px);
+  z-index: 30;
+  top: calc(100% + 4px);
   left: 0;
   right: 0;
-  background: color-mix(in srgb, var(--surface-2) 86%, transparent);
-  backdrop-filter: blur(20px);
-  -webkit-backdrop-filter: blur(20px);
+  display: flex;
+  flex-direction: column;
+  background: var(--surface-raised);
   border: 1px solid var(--line-strong);
-  border-radius: var(--radius);
+  border-radius: var(--radius-lg);
   box-shadow: var(--shadow-pop);
-  padding: 5px;
+  padding: 4px;
   max-height: 340px;
   overflow-y: auto;
 }
@@ -608,37 +538,33 @@ p {
   align-items: center;
   gap: 8px;
   width: 100%;
-  padding: 7px 8px;
+  height: var(--control-md);
+  flex: none;
+  padding: 0 8px;
   border: 0;
   background: none;
-  color: var(--ink-2);
-  font: inherit;
-  font-size: 13.5px;
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 12px;
   text-align: left;
   border-radius: var(--radius-sm);
   cursor: pointer;
 }
 
-.switcher-item {
-  transition:
-    background 140ms ease,
-    color 140ms ease;
-}
-
 .switcher-item:hover {
-  background: var(--surface-3);
-  color: var(--ink);
+  background: var(--surface-hover);
 }
 
 .switcher-item[aria-current="true"] {
-  color: var(--ink);
+  font-weight: 500;
+  box-shadow: inset 0 0 0 1px var(--line-strong);
 }
 
 /* ---------- main ---------- */
 
 /* min-width: 0 is load-bearing on a grid child: without it the column takes
-   its content's intrinsic width, a long connection string or a wide table
-   pushes the whole document sideways, and the rail scrolls out of frame. */
+   its content's intrinsic width, a long connection string pushes the whole
+   document sideways, and the rail scrolls out of frame. */
 .main {
   min-width: 0;
   display: flex;
@@ -656,173 +582,156 @@ p {
   border-bottom: 1px solid var(--line);
   display: flex;
   align-items: center;
-  background: color-mix(in srgb, var(--ground) 88%, transparent);
-  backdrop-filter: blur(8px);
+  background: var(--ground);
   position: sticky;
   top: 0;
-  z-index: 30;
+  z-index: 10;
 }
 
-/* One measure shared by the bar and the page beneath it, so the breadcrumb
-   sits exactly above the page title at every width and the content column
-   stays centred instead of hugging the rail on a wide display. */
+/* The column every page shares. Content is left aligned: the breadcrumb, the
+   title and the first column of every table start on one line. */
 .measure {
   width: 100%;
   max-width: 1180px;
-  margin-inline: auto;
   padding-inline: 24px;
   min-width: 0;
 }
 
-.crumbs {
-  font-size: 12.5px;
-}
-
-.topbar .measure,
-.topbar .bleed {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
-/* Full bleed pages get a bar that starts where their content starts. */
 .bleed {
   width: 100%;
   min-width: 0;
-  padding-inline: 14px;
+  padding-inline: 12px;
 }
 
 .crumbs {
   display: flex;
   align-items: center;
-  gap: 7px;
-  font-size: 13px;
-  color: var(--ink-3);
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--ink-2);
   min-width: 0;
 }
 
-.crumbs a {
-  color: var(--ink-2);
-  text-decoration: none;
-}
-
 .crumbs a:hover {
-  color: var(--accent);
+  color: var(--ink);
 }
 
 .crumbs .here {
   color: var(--ink);
+  font-weight: 500;
 }
 
-.page {
-  padding-block: 26px 64px;
-}
-
-/* The machine strip: mono, quiet, true. The dot cluster is the box's state
-   at a glance: filled-and-lit dots are awake services. */
-.machine {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  padding: 0 0 16px;
-  font-family: var(--font-mono);
-  font-size: 12px;
+.crumbs .chev {
   color: var(--ink-3);
 }
 
-.machine-host {
-  color: var(--ink-2);
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding-block: 24px 48px;
 }
 
-.machine-cluster {
-  display: inline-flex;
-  gap: 5px;
-  align-items: center;
-}
-
-.machine-cluster i {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  border: 1px solid var(--ink-3);
-  box-sizing: border-box;
-}
-
-.machine-cluster i.on {
-  background: var(--awake);
-  border: 0;
-  box-shadow: 0 0 8px 1px var(--glow-awake);
-}
-
-.machine-right {
-  margin-left: auto;
-}
-
+/* The page header: the title on the left, what you can do on the right, both
+   sitting on one baseline. */
 .page-head {
   display: flex;
-  align-items: flex-start;
-  gap: 16px;
-  margin-bottom: 22px;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
 }
 
-/* The display voice: one serif title per view, a register the interface
-   itself never uses. */
 .page-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   margin: 0;
-  font-family: var(--font-serif);
-  font-size: 30px;
+  font-size: 20px;
+  line-height: 28px;
   font-weight: 600;
-  letter-spacing: -0.012em;
+  letter-spacing: -0.01em;
 }
 
 .page-sub {
-  margin: 4px 0 0;
+  margin: 0;
   color: var(--ink-2);
-  font-size: 13.5px;
+  max-width: var(--measure);
 }
 
 .page-actions {
-  margin-left: auto;
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
   flex: none;
 }
 
 /* ---------- controls ---------- */
+
 .input,
 .select,
 .textarea {
   width: 100%;
-  padding: 7px 10px;
-  background: var(--surface-2);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
+  height: var(--control-md);
+  padding: 0 8px;
+  background: var(--ground);
+  border: 1px solid var(--line-control);
+  border-radius: var(--radius-md);
   color: var(--ink);
   font: inherit;
-  font-size: 13.5px;
 }
 
-.input::placeholder {
+.textarea {
+  height: auto;
+  padding: 6px 8px;
+}
+
+.input::placeholder,
+.textarea::placeholder {
   color: var(--ink-3);
 }
 
-.input:focus,
-.select:focus,
-.textarea:focus {
-  border-color: var(--accent-line);
+.input:hover,
+.select:hover,
+.textarea:hover {
+  border-color: var(--ink-2);
+}
+
+.input[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+
+.input.mono {
+  font-family: var(--font-mono);
+  font-size: 12px;
 }
 
 .field {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
+  min-width: 0;
 }
 
 .field label {
-  font-size: 12.5px;
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 500;
   color: var(--ink-2);
 }
 
+.field-hint {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+/* A search field drawn by hand in the workbench: the glass sits inside the
+   left edge of the same 28px input. */
 .search {
   position: relative;
   display: flex;
@@ -831,382 +740,344 @@ p {
 
 .search svg {
   position: absolute;
-  left: 9px;
+  left: 8px;
   color: var(--ink-3);
   pointer-events: none;
 }
 
 .search .input {
-  padding-left: 30px;
+  padding-left: 28px;
 }
 
-/* ---------- state, the one place colour lives ---------- */
+.select-sm {
+  width: auto;
+  height: var(--control-sm);
+  font-size: 12px;
+}
+
+.modal-body .field + .field {
+  margin-top: 12px;
+}
+
+/* Checkbox and radio: square and filled with ink when on. The radio is the
+   one circle in the system. */
+input[type="checkbox"],
+input[type="radio"] {
+  appearance: none;
+  -webkit-appearance: none;
+  margin: 0;
+  width: 14px;
+  height: 14px;
+  flex: none;
+  border: 1px solid var(--line-control);
+  border-radius: var(--radius-sm);
+  background: var(--ground);
+  position: relative;
+  cursor: pointer;
+}
+
+input[type="radio"] {
+  border-radius: 50%;
+}
+
+input[type="checkbox"]:checked,
+input[type="radio"]:checked {
+  background: var(--action);
+  border-color: var(--action);
+}
+
+input[type="checkbox"]:checked::after {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 1px;
+  width: 4px;
+  height: 8px;
+  border-right: 2px solid var(--on-action);
+  border-bottom: 2px solid var(--on-action);
+  transform: rotate(45deg);
+}
+
+input[type="radio"]:checked::after {
+  content: "";
+  position: absolute;
+  inset: 3px;
+  border-radius: 50%;
+  background: var(--on-action);
+}
+
+input[type="checkbox"]:disabled,
+input[type="radio"]:disabled {
+  border-color: var(--line);
+  cursor: not-allowed;
+}
+
+kbd {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 14px;
+  padding: 0 4px;
+  margin-left: 4px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  color: var(--ink-2);
+}
+
+/* On the primary button the key takes the button's own text colour. */
+.on-action kbd {
+  border-color: currentColor;
+  color: inherit;
+}
+
+/* ---------- state, the one place colour lives ----------
+   The lamp is a 6px square, first in every row. Shape carries the state as
+   well as colour: filled is awake, blinking is waking, hollow is asleep,
+   dashed is not deployed, and a square turned 45 degrees has failed. The
+   word beside it says the same thing in mono capitals. */
 
 .state {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  font-size: 12.5px;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 16px;
+  font-weight: 500;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
   color: var(--ink-2);
   white-space: nowrap;
 }
 
-.dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
+.lamp {
+  width: 6px;
+  height: 6px;
   flex: none;
+  border: 1px solid var(--ink-3);
+  border-radius: var(--radius-xs);
+  background: transparent;
 }
 
-.state-awake .dot {
+.state-awake {
+  color: var(--awake);
+}
+
+.state-awake .lamp {
   background: var(--awake);
-  box-shadow:
-    0 0 0 3px var(--awake-dim),
-    0 0 12px 2px var(--glow-awake);
+  border-color: var(--awake);
+  box-shadow: 0 0 0 2px var(--awake-wash);
 }
 
-/* Sleeping is a hollow ring in plain neutral. It is not a warning and it is
-   not an error: it is the product working. */
-.state-sleeping .dot {
-  background: transparent;
-  border: 1.5px solid var(--ink-3);
+/* Sleeping is hollow and neutral. It is not a warning: it is the product
+   working, so it must look calm. */
+.state-sleeping .lamp {
+  border-color: var(--ink-3);
 }
 
-/* Undeployed is resting like sleeping, but it is a different fact: the record
-   exists and no code has ever arrived. A dashed ring is the outline of a thing
-   not there yet. Shape carries the difference, not colour: still no chroma. */
-.state-undeployed .dot {
-  width: 8px;
-  height: 8px;
-  background: transparent;
-  border: 1.5px dashed var(--ink-3);
-  box-sizing: border-box;
+/* Not deployed is resting too, and a different fact: the record exists and
+   no code has arrived. A dashed edge is the outline of a thing not there. */
+.state-undeployed .lamp {
+  border-style: dashed;
 }
 
-.state-waking .dot {
+.state-waking {
+  color: var(--waking);
+}
+
+.state-waking .lamp {
   background: var(--waking);
-  box-shadow:
-    0 0 0 3px var(--waking-dim),
-    0 0 12px 2px var(--glow-waking);
-  animation: pulse 1.1s ease-in-out infinite;
-}
-
-.state-failed .dot {
-  background: var(--danger);
-  box-shadow: 0 0 0 3px var(--danger-dim);
+  border-color: var(--waking);
+  animation: blink var(--blink) ease-in-out infinite alternate;
 }
 
 .state-failed {
   color: var(--danger);
 }
 
-@keyframes pulse {
-  0%,
-  100% {
+.state-failed .lamp {
+  background: var(--danger);
+  border-color: var(--danger);
+  transform: rotate(45deg);
+}
+
+@keyframes blink {
+  from {
+    opacity: 0.3;
+  }
+
+  to {
     opacity: 1;
   }
-
-  50% {
-    opacity: 0.35;
-  }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .state-waking .dot {
-    animation: none;
-  }
+/* ---------- panels ---------- */
 
-  a.card:hover {
-    transform: none;
-  }
-}
-
-/* ---------- cards ---------- */
-
-.card {
-  background:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.025), transparent 42%),
-    var(--surface);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  box-shadow: var(--shadow-card);
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  transition:
-    border-color 160ms ease,
-    background 160ms ease,
-    transform 160ms ease,
-    box-shadow 160ms ease;
-}
-
-a.card {
-  text-decoration: none;
-  color: inherit;
-}
-
-/* The green edge is the action half of the green rule; the 2px rise is the
-   card answering the cursor. Motion this small still reads as life. */
-a.card:hover {
-  border-color: var(--accent-line);
-  transform: translateY(-2px);
-  box-shadow: var(--shadow-lift);
-}
-
-/* The night map: an awake card is a machine with its light on. The edge
-   light and ambient glow are state, not action: they never invite a press,
-   and the word next to the dot still does the telling. */
-.card.is-awake {
-  border-color: rgba(78, 212, 146, 0.28);
-  box-shadow:
-    inset 0 1px 0 rgba(78, 212, 146, 0.18),
-    0 0 36px rgba(78, 212, 146, 0.06);
-}
-
-a.card.is-awake:hover {
-  border-color: var(--accent-line);
-  box-shadow:
-    inset 0 1px 0 rgba(78, 212, 146, 0.2),
-    var(--shadow-lift),
-    0 0 44px rgba(78, 212, 146, 0.1);
-}
-
-.card-body {
-  padding: 14px 15px;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  flex: 1;
-  min-width: 0;
-}
-
-.card-title {
-  font-size: 14.5px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.card-meta {
-  color: var(--ink-3);
-  font-size: 12.5px;
-  font-variant-numeric: tabular-nums;
-}
-
-.card-foot {
-  border-top: 1px solid var(--line);
-  padding: 9px 15px;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-height: 38px;
-}
-
-.section-title {
-  font-size: 11px;
-  text-transform: uppercase;
-  letter-spacing: 0.07em;
-  color: var(--ink-3);
-  font-weight: 600;
-  margin: 0 0 10px;
-}
-
-/* ---------- project dashboard ---------- */
-
-/* The strip a hosted product fills with billable units. Everything here is
-   read off the machine at request time, which is why there are five figures
-   and not fifteen: these are the ones that exist. */
-.stats {
+.panel {
   background: var(--surface);
   border: 1px solid var(--line);
-  border-radius: var(--radius);
-  padding: 15px 16px 13px;
-  margin-bottom: 16px;
-}
-
-.stat-row {
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 16px;
-}
-
-.stat {
+  border-radius: var(--radius-lg);
   min-width: 0;
 }
 
-.stat-label {
-  font-size: 10.5px;
-  text-transform: uppercase;
-  letter-spacing: 0.07em;
-  color: var(--ink-3);
-  font-weight: 600;
-  margin-bottom: 5px;
-}
-
-/* The display step, the same size as the page title. A figure row is a
-   different register from a heading, not a louder one, and the system's type
-   range tops out here on purpose. */
-.stat-value {
-  font-size: 21px;
-  font-weight: 600;
-  letter-spacing: -0.02em;
-  font-variant-numeric: tabular-nums;
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-}
-
-/* Awake is the only figure that is green, and only when it is not zero. A
-   dashboard where every number is coloured has no way left to say "this one". */
-.stat-value.is-live {
-  color: var(--accent);
-}
-
-.stat-unit {
-  font-size: 12.5px;
-  font-weight: 400;
-  color: var(--ink-3);
-  letter-spacing: 0;
-}
-
-.stats-note {
-  margin: 14px 0 0;
-  padding-top: 11px;
-  border-top: 1px solid var(--line);
-  color: var(--ink-3);
-  font-size: 12px;
-  line-height: 1.5;
-}
-
-/* ---------- jewel tiles ----------
-   One dark slate ground for all five (owner's call): the hue speaks only
-   through the border, the glow and the label. Serif numerals in plain ink.
-   Decorative only: state never lives here, and Connections shows that a
-   tile is allowed to be quiet. */
-
-.tiles {
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 12px;
-}
-
-.tile {
-  border-radius: var(--radius);
-  padding: 15px 17px 13px;
-  border: 1px solid var(--line);
-  background:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.02), transparent 45%),
-    var(--surface);
-  min-width: 0;
-}
-
-.tile-label {
-  font-size: 10.5px;
-  letter-spacing: 0.09em;
-  text-transform: uppercase;
-  font-weight: 600;
+.panel-head {
   display: flex;
   align-items: center;
-  gap: 7px;
-  color: var(--ink-2);
+  gap: 12px;
+  min-height: 40px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
 }
 
-.tile-label i {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: currentColor;
+.panel-title {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 16px;
+  font-weight: 500;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+
+.panel-note {
+  margin-left: auto;
+  color: var(--ink-2);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.panel-body {
+  padding: 12px;
+}
+
+.panel-foot {
+  margin: 12px 0 0;
+  color: var(--ink-2);
+  font-size: 12px;
+  line-height: 18px;
+  max-width: var(--measure);
+}
+
+/* The one destructive thing a panel offers, set apart by a rule. */
+.panel-danger {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.danger-title {
+  font-weight: 600;
+}
+
+.danger-note {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.panel-danger > :last-child {
+  margin-left: auto;
   flex: none;
 }
 
-.tile-value {
-  font-family: var(--font-serif);
-  font-size: 28px;
-  font-weight: 600;
+/* ---------- readouts ----------
+   Figures read off the machine, side by side in one strip. No tiles, no
+   colour: a number is in mono and its label is above it. */
+
+.readouts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+
+.readout {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 8px 12px;
+  border-right: 1px solid var(--line);
+}
+
+.readout:last-child {
+  border-right: 0;
+}
+
+.readout-label {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 16px;
+  font-weight: 500;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+
+.readout-value {
+  font-family: var(--font-mono);
+  font-size: 18px;
+  line-height: 24px;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
-  margin-top: 6px;
-  letter-spacing: -0.01em;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.tile-value .of {
-  font-family: var(--font-sans);
-  font-size: 13px;
-  color: var(--ink-3);
-  font-weight: 400;
-  letter-spacing: 0;
+.readout-value .of {
   margin-left: 6px;
-}
-
-.tile-sage {
-  border-color: rgba(151, 216, 176, 0.28);
-  box-shadow:
-    0 8px 30px rgba(151, 216, 176, 0.1),
-    0 1px 3px rgba(0, 0, 0, 0.3);
-}
-
-.tile-sage .tile-label {
-  color: var(--sage);
-}
-
-.tile-iris {
-  border-color: rgba(182, 172, 245, 0.3);
-  box-shadow:
-    0 8px 30px rgba(182, 172, 245, 0.11),
-    0 1px 3px rgba(0, 0, 0, 0.3);
-}
-
-.tile-iris .tile-label {
-  color: var(--iris);
-}
-
-.tile-honey {
-  border-color: rgba(227, 184, 120, 0.28);
-  box-shadow:
-    0 8px 30px rgba(227, 184, 120, 0.1),
-    0 1px 3px rgba(0, 0, 0, 0.3);
-}
-
-.tile-honey .tile-label {
-  color: var(--honey-t);
-}
-
-.tile-rose {
-  border-color: rgba(233, 163, 171, 0.28);
-  box-shadow:
-    0 8px 30px rgba(233, 163, 171, 0.1),
-    0 1px 3px rgba(0, 0, 0, 0.3);
-}
-
-.tile-rose .tile-label {
-  color: var(--rose);
-}
-
-.tile-plain {
-  box-shadow: var(--shadow-card);
-}
-
-.tiles-note {
-  margin: 12px 0 16px;
-  color: var(--ink-3);
   font-size: 12px;
-  line-height: 1.5;
+  font-weight: 400;
+  color: var(--ink-2);
 }
 
-@media (max-width: 900px) {
-  .tiles {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
+/* The machine strip: the box in one line of mono. */
+.machine {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 16px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--ink-2);
 }
 
-/* Chart left, the things you act on right, the way Neon ranks them. */
+.machine-host {
+  color: var(--ink);
+}
+
+.machine-cluster {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+}
+
+.machine-cluster i {
+  width: 6px;
+  height: 6px;
+  border: 1px solid var(--ink-3);
+  border-radius: var(--radius-xs);
+}
+
+.machine-cluster i.on {
+  background: var(--awake);
+  border-color: var(--awake);
+}
+
+.machine-right {
+  margin-left: auto;
+}
+
+/* ---------- the project page ---------- */
+
 .dash {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 340px;
+  grid-template-columns: minmax(0, 1fr) 360px;
   gap: 16px;
   align-items: start;
 }
@@ -1218,11 +1089,10 @@ a.card.is-awake:hover {
   min-width: 0;
 }
 
-.panel-foot {
-  margin: 12px 0 0;
-  color: var(--ink-3);
-  font-size: 12px;
-  line-height: 1.5;
+@media (max-width: 1040px) {
+  .dash {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .chart {
@@ -1231,6 +1101,7 @@ a.card.is-awake:hover {
 
 .chart-axis {
   fill: var(--ink-3);
+  font-family: var(--font-mono);
   font-size: 10px;
   font-variant-numeric: tabular-nums;
 }
@@ -1245,268 +1116,135 @@ a.card.is-awake:hover {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 10.5px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 16px;
+  font-weight: 500;
+  letter-spacing: 0.1em;
   text-transform: uppercase;
-  letter-spacing: 0.06em;
   color: var(--ink-3);
 }
 
 .legend-hatch {
   width: 14px;
-  height: 9px;
+  height: 8px;
   border: 1px solid var(--line-strong);
-  border-radius: var(--radius-bar);
-  background: repeating-linear-gradient(
-    45deg,
-    var(--line-strong) 0 1.5px,
-    transparent 1.5px 5px
-  );
+  border-radius: var(--radius-xs);
+  background: var(--surface-hover);
 }
 
+/* Connections only exist on a database that is awake, so the line is drawn
+   in the awake colour: it is state, measured. */
 .legend-line {
   width: 14px;
   height: 2px;
-  background: var(--accent);
-  border-radius: var(--radius-bar);
+  background: var(--awake);
 }
 
+/* A service in the project: one row, the lamp first. */
 .db-list {
   display: flex;
   flex-direction: column;
 }
 
 .db-row {
-  padding: 11px 0;
-  border-bottom: 1px solid var(--line);
   display: flex;
   flex-direction: column;
-  gap: 6px;
-}
-
-.db-row:first-child {
-  padding-top: 0;
+  border-bottom: 1px solid var(--line);
 }
 
 .db-row:last-child {
   border-bottom: 0;
-  padding-bottom: 0;
 }
 
 .db-row-main {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
+  min-height: var(--row);
+  padding: 0 12px;
+}
+
+.db-row-main:hover {
+  background: var(--surface-hover);
 }
 
 .db-name {
-  font-size: 13.5px;
-  font-weight: 600;
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 500;
   color: var(--ink);
-  text-decoration: none;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  min-width: 0;
 }
 
 .db-name:hover {
-  color: var(--accent);
-}
-
-.db-row-main > .state {
-  margin-left: auto;
-  flex: none;
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 .db-row-meta {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
-  color: var(--ink-3);
-  font-size: 12px;
+  gap: 4px 12px;
+  padding: 0 12px 8px 26px;
+  color: var(--ink-2);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
   font-variant-numeric: tabular-nums;
 }
 
-/* A settings list, not a table: two columns, the value carrying the weight. */
+.db-row > .notice {
+  margin: 0 12px 8px;
+}
+
+/* Key and value: the label in mono capitals, the reading beside it. */
 .kv {
-  display: flex;
+  display: grid;
+  grid-template-columns: 132px minmax(0, 1fr);
   align-items: baseline;
   gap: 12px;
-  padding: 8px 0;
+  padding: 6px 12px;
   border-bottom: 1px solid var(--line);
-  font-size: 12.5px;
+}
+
+.kv:last-of-type {
+  border-bottom: 0;
 }
 
 .kv-label {
-  color: var(--ink-2);
-  flex: none;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 20px;
+  font-weight: 500;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--ink-3);
 }
 
 .kv-value {
-  margin-left: auto;
   color: var(--ink);
-  text-align: right;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 20px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   min-width: 0;
 }
 
-.panel-danger {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-top: 14px;
-  padding-top: 14px;
-  border-top: 1px solid var(--line);
-}
-
-.danger-title {
-  font-size: 12.5px;
-  font-weight: 600;
-}
-
-.danger-note {
-  margin: 3px 0 0;
-  color: var(--ink-3);
-  font-size: 12px;
-  line-height: 1.45;
-}
-
-.panel-danger > :last-child {
-  margin-left: auto;
-  flex: none;
-}
-
-.select-sm {
-  width: auto;
-  padding: 3px 7px;
-  font-size: 12px;
-}
-
-.field-hint {
-  margin: 0;
-  color: var(--ink-3);
-  font-size: 12px;
-  line-height: 1.45;
-}
-
-.modal-body .field + .field {
-  margin-top: 14px;
-}
-
-@media (max-width: 1040px) {
-  .dash {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-@media (max-width: 720px) {
-  .stat-row {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-/* ---------- capacity panel: the honest local answer to a plan quota ---------- */
-
-.panel {
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  padding: 15px;
-}
-
-.panel-head {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  margin-bottom: 12px;
-}
-
-.panel-title {
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.panel-note {
-  color: var(--ink-3);
-  font-size: 12px;
-  margin-left: auto;
-}
-
-.meter-row {
-  padding: 9px 0;
-  border-bottom: 1px solid var(--line);
-}
-
-.meter-row:last-child {
-  border-bottom: 0;
-  padding-bottom: 0;
-}
-
-.meter-head {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  font-size: 12.5px;
-}
-
-.meter-label {
-  color: var(--ink-2);
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  font-size: 10.5px;
-  font-weight: 600;
-}
-
-.meter-value {
-  margin-left: auto;
-  font-variant-numeric: tabular-nums;
-  color: var(--ink);
-}
-
-.meter-value .of {
-  color: var(--ink-3);
-}
-
-.meter-track {
-  height: 4px;
-  border-radius: var(--radius-bar);
-  background: var(--surface-3);
-  margin-top: 7px;
-  overflow: hidden;
-}
-
-.meter-fill {
-  height: 100%;
-  background: var(--ink-3);
-  border-radius: var(--radius-bar);
-}
-
-.meter-fill.is-awake {
-  background: var(--awake);
-}
-
-/* Cards left, the machine's own capacity right. The panel is narrow on
-   purpose: it answers "can I make another one" and then gets out of the way. */
-.projects-layout {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 268px;
-  gap: 16px;
-  align-items: start;
-}
-
 .capacity {
   position: sticky;
-  top: calc(var(--topbar) + 20px);
+  top: calc(var(--topbar) + 16px);
 }
 
 @media (max-width: 1040px) {
-  .projects-layout {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
   .capacity {
     position: static;
     order: -1;
@@ -1515,21 +1253,25 @@ a.card.is-awake:hover {
 
 .segmented {
   display: inline-flex;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-control);
+  border-radius: var(--radius-md);
   overflow: hidden;
   flex: none;
 }
 
 .segment {
-  padding: 6px 11px;
+  height: 26px;
+  padding: 0 12px;
   font: inherit;
-  font-size: 12.5px;
-  background: var(--surface-2);
+  font-weight: 500;
+  background: var(--surface-raised);
   color: var(--ink-2);
   border: 0;
-  border-right: 1px solid var(--line);
+  border-right: 1px solid var(--line-control);
   cursor: pointer;
+  transition:
+    background var(--fast),
+    color var(--fast);
 }
 
 .segment:last-child {
@@ -1538,58 +1280,85 @@ a.card.is-awake:hover {
 
 .segment:hover {
   color: var(--ink);
+  background: var(--surface-hover);
 }
 
-.segment {
-  transition:
-    background 140ms ease,
-    color 140ms ease;
-}
-
-/* Pressed cannot bold: a segment that gains weight gains width and the whole
-   control jitters. The fill and a hairline do the work instead. */
+/* Pressed cannot bold: a segment that gains weight gains width and the
+   whole control jitters. The ink fill does the work. */
 .segment[aria-pressed="true"] {
-  background: var(--surface-3);
-  color: var(--ink);
-  box-shadow: inset 0 0 0 1px var(--line-strong);
+  background: var(--action);
+  color: var(--on-action);
 }
 
 /* ---------- tables ---------- */
 
-.table-wrap {
+table.data {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+table.data th,
+.data-table th {
+  text-align: left;
+  padding: 6px 10px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 16px;
+  font-weight: 500;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+  border-bottom: 1px solid var(--line-strong);
+  background: var(--surface);
+  position: sticky;
+  top: 0;
+  white-space: nowrap;
+}
+
+table.data td,
+.data-table td {
+  height: var(--row);
+  padding: 0 10px;
+  border-bottom: 1px solid var(--line);
+  vertical-align: middle;
+}
+
+table.data tr:last-child td,
+.data-table tr:last-child td {
+  border-bottom: 0;
+}
+
+table.data tbody tr:hover td,
+.data-table tbody tr:hover td {
+  background: var(--surface-hover);
+}
+
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.table-scroll {
   border: 1px solid var(--line);
-  border-radius: var(--radius);
+  border-radius: var(--radius-lg);
   overflow: auto;
   background: var(--surface);
+  max-height: 62vh;
 }
 
-table.data {
-  @apply w-full border-collapse text-[13px];
-}
-
-table.data th {
-  @apply text-left font-semibold text-[11px] uppercase tracking-[0.06em] text-ink-3 px-3 py-[9px] border-b border-line bg-surface-2 sticky top-0 whitespace-nowrap;
-}
-
-table.data td {
-  @apply px-3 py-[9px] border-b border-line align-top;
-}
-
-table.data tr:last-child td {
-  @apply border-b-0;
-}
-
-table.data tbody tr:hover {
-  @apply bg-surface-2;
-}
-
-table.data td.num {
-  @apply text-right tabular-nums font-mono;
-}
-
-.null {
+.null,
+.cell-null {
   color: var(--ink-3);
-  font-style: italic;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+tr:hover .null,
+tr:hover .cell-null,
+tr:hover .dim {
+  color: var(--ink-2);
 }
 
 /* An editable cell has to look editable or the feature does not exist. */
@@ -1599,24 +1368,23 @@ table.data td.num {
 }
 
 .editable:hover {
-  box-shadow: inset 0 0 0 1px var(--line-strong);
-  background: var(--surface-2);
+  box-shadow: inset 0 0 0 1px var(--line-control);
 }
 
-/* The editor fills the cell exactly rather than sitting inside it as a second
-   rounded box: a nested input inside a bordered cell reads as two controls. */
+/* The editor fills the cell exactly: a nested input inside a bordered cell
+   reads as two controls. */
 .cell-input {
   position: absolute;
   inset: 0;
   width: 100%;
   border: 0;
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus);
   outline-offset: -2px;
-  background: var(--surface-2);
+  background: var(--ground);
   color: var(--ink);
   font-family: var(--font-mono);
-  font-size: 12.5px;
-  padding: 6px 10px;
+  font-size: 12px;
+  padding: 0 10px;
   border-radius: 0;
 }
 
@@ -1626,9 +1394,9 @@ table.data td.num {
   left: -1px;
   z-index: 20;
   width: min(680px, 60vw);
-  background: var(--surface);
-  border: 1px solid var(--accent);
-  border-radius: var(--radius-sm);
+  background: var(--surface-raised);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-lg);
   box-shadow: var(--shadow-pop);
   display: flex;
   flex-direction: column;
@@ -1642,9 +1410,9 @@ table.data td.num {
   background: none;
   color: var(--ink);
   font-family: var(--font-mono);
-  font-size: 12.5px;
-  line-height: 1.6;
-  padding: 10px 12px;
+  font-size: 12px;
+  line-height: 20px;
+  padding: 8px 12px;
   white-space: pre-wrap;
 }
 
@@ -1656,20 +1424,8 @@ table.data td.num {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 10px;
+  padding: 8px 12px;
   border-top: 1px solid var(--line);
-  background: var(--surface-2);
-  border-radius: 0 0 var(--radius-sm) var(--radius-sm);
-}
-
-kbd {
-  @apply font-mono text-[10.5px] border border-line-strong rounded-[3px] px-1 py-0 ml-1 text-ink-3 bg-surface-3;
-}
-
-.btn-primary kbd {
-  border-color: var(--on-accent-line);
-  color: var(--accent-ink);
-  background: var(--on-accent-fill);
 }
 
 /* A cell holding an open editor must not clip it. */
@@ -1679,24 +1435,43 @@ kbd {
   z-index: 20;
 }
 
-/* ---------- misc ---------- */
+/* A single cell must not be able to set the table's width: one column of
+   200 character json would push the rest out of reach. The full value stays
+   available through the cell's title. */
+.cell-value {
+  @apply block max-w-80 overflow-hidden text-ellipsis whitespace-nowrap;
+}
+
+.data-table td,
+table.data td {
+  @apply max-w-80;
+}
+
+.data-table th,
+table.data th {
+  @apply max-w-80 overflow-hidden text-ellipsis;
+}
+
+/* ---------- small things ---------- */
 
 .mono {
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
 
 .connstring {
   display: flex;
   align-items: center;
   gap: 8px;
-  background: var(--surface-3);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  padding: 6px 8px;
+  min-height: var(--control-md);
+  padding: 0 4px 0 8px;
+  background: var(--ground);
+  border: 1px solid var(--line-control);
+  border-radius: var(--radius-md);
   font-family: var(--font-mono);
   font-size: 12px;
-  color: var(--ink-2);
+  color: var(--ink);
   min-width: 0;
 }
 
@@ -1707,87 +1482,67 @@ kbd {
   flex: 1;
 }
 
+/* An empty state is a title, one sentence and one action, left aligned. No
+   drawing. */
 .empty {
-  border: 1px dashed var(--line-strong);
-  border-radius: var(--radius);
-  padding: 44px 24px;
-  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 24px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
   color: var(--ink-2);
 }
 
 .empty h3 {
-  margin: 0 0 6px;
-  font-family: var(--font-serif);
-  font-size: 18px;
-  color: var(--ink);
+  margin: 0;
+  font-size: 15px;
+  line-height: 22px;
   font-weight: 600;
+  color: var(--ink);
 }
 
 .empty p {
-  margin: 0 auto;
-  max-width: 42ch;
-  font-size: 13.5px;
+  margin: 0;
+  max-width: var(--measure);
 }
 
-/* The spot drawing above an empty state's heading: dim ink, never chroma.
-   The drawing carries the warmth so the words can stay plain. */
-.empty-art {
-  color: var(--ink-3);
-  margin-bottom: 14px;
-}
-
+/* A notice sits in the page. There are no toasts. Text on a wash is ink. */
 .notice {
+  padding: 8px 12px;
+  background: var(--surface);
   border: 1px solid var(--line-strong);
-  border-radius: var(--radius-sm);
-  padding: 10px 12px;
-  font-size: 13px;
-  color: var(--ink-2);
+  border-radius: var(--radius-lg);
+  color: var(--ink);
 }
 
 .notice-danger {
   border-color: var(--danger);
-  background: var(--danger-dim);
-  color: var(--danger);
+  background: var(--danger-wash);
 }
 
-.notice-waking {
-  border-color: var(--waking);
-  background: var(--waking-dim);
-  color: var(--waking);
-}
-
+/* Something is in flight: a lamp-sized square that blinks. */
 .spinner {
-  width: 13px;
-  height: 13px;
-  border: 2px solid var(--line-strong);
-  border-top-color: var(--ink-2);
-  border-radius: 50%;
-  animation: spin 0.7s linear infinite;
+  width: 6px;
+  height: 6px;
+  background: currentColor;
+  border-radius: var(--radius-xs);
+  animation: blink var(--blink) ease-in-out infinite alternate;
   flex: none;
-}
-
-@keyframes spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .spinner {
-    animation-duration: 2.4s;
-  }
 }
 
 .row {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
 }
 
 .stack {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
 }
 
 .dim {
@@ -1806,22 +1561,54 @@ kbd {
   border: 0;
 }
 
-/* ---------- views carried over from the first build ----------
-   Tables, Sql and Schema keep their own structural classes. They are mapped
-   onto the new tokens here rather than rewritten, so the whole surface shares
-   one system without touching working query and paging logic. */
+.error-text {
+  color: var(--danger);
+  font-size: 12px;
+  line-height: 18px;
+}
 
-.btn-small {
-  padding: 4px 8px;
-  font-size: 12.5px;
+.hint-text {
+  color: var(--ink-2);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.key-tag,
+.fk-tag,
+.schema-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  margin-left: 6px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-2);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  white-space: nowrap;
+}
+
+.schema-tag {
+  margin-left: 0;
+}
+
+.dot-failed {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-xs);
+  background: var(--danger);
+  transform: rotate(45deg);
+  flex: none;
 }
 
 /* ---------- the workbench ----------
-   A row browser is not a document, so it does not sit in the reading measure
-   with air around it. It takes the whole viewport below the topbar: the table
-   index owns a fixed column, the grid owns the rest and scrolls inside itself,
-   and the header row stays put. Only the tab strip keeps the shared measure,
-   so the tabs still line up with the breadcrumb above them. */
+   A row browser is not a document. It takes the whole viewport under the
+   topbar: the table index owns a fixed column, the grid owns the rest and
+   scrolls inside itself, and the header row stays put. */
 
 .workbench {
   flex: none;
@@ -1832,56 +1619,53 @@ kbd {
   overflow: hidden;
 }
 
-/* The database and its three views. Active is the same neutral treatment the
-   rail uses for where you are: a deeper surface step, full ink, more weight,
-   and no chroma spent on something that is neither action nor state. */
 .wb-head {
   flex: none;
   display: flex;
-  align-items: center;
-  gap: 14px;
-  padding: 0 14px;
-  height: 42px;
+  align-items: stretch;
+  gap: 16px;
+  padding: 0 12px;
+  height: 40px;
 }
 
 .wb-head-name {
-  color: var(--ink);
-  font-weight: 600;
-  font-size: 13.5px;
-}
-
-.wb-tabs {
   display: flex;
   align-items: center;
-  gap: 2px;
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+/* Tabs: an ink underline marks where you are. No fill, no colour. */
+.wb-tabs {
+  display: flex;
+  align-items: stretch;
+  gap: 16px;
 }
 
 .wb-tab {
-  padding: 5px 10px;
-  border-radius: var(--radius-sm);
+  display: flex;
+  align-items: center;
+  border-bottom: 2px solid transparent;
   color: var(--ink-2);
-  text-decoration: none;
-  font-size: 13px;
-  transition:
-    background 140ms ease,
-    color 140ms ease;
+  transition: color var(--fast);
 }
 
 .wb-tab:hover {
-  background: var(--surface-2);
   color: var(--ink);
 }
 
 .wb-tab[aria-current="page"] {
-  background: var(--surface-3);
   color: var(--ink);
   font-weight: 600;
+  border-bottom-color: var(--action);
 }
 
 .workbench-body {
   flex: 1;
   display: grid;
-  grid-template-columns: 252px minmax(0, 1fr);
+  grid-template-columns: 240px minmax(0, 1fr);
   min-height: 0;
   border-top: 1px solid var(--line);
 }
@@ -1896,26 +1680,32 @@ kbd {
 
 .wb-side-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 8px;
-  padding: 14px 14px 10px;
+  min-height: 40px;
+  padding: 0 12px;
 }
 
 .wb-side-title {
-  font-size: 15px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 16px;
+  font-weight: 500;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--ink-3);
 }
 
 .wb-side-count {
   margin-left: auto;
-  color: var(--ink-3);
-  font-size: 12px;
+  color: var(--ink-2);
+  font-family: var(--font-mono);
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
 }
 
 .wb-side-search {
-  padding: 0 12px 10px;
+  padding: 0 8px 8px;
 }
 
 .wb-side-list {
@@ -1929,42 +1719,35 @@ kbd {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 6px 8px;
+  height: var(--control-md);
+  padding: 0 8px;
   border: 0;
   background: none;
   cursor: pointer;
   color: var(--ink-2);
   font-family: var(--font-mono);
-  font-size: 12.5px;
-  border-radius: var(--radius-sm);
+  font-size: 12px;
+  border-radius: var(--radius-md);
   text-align: left;
   transition:
-    background 140ms ease,
-    color 140ms ease;
+    background var(--fast),
+    color var(--fast);
 }
 
 .wb-table:hover {
-  background: var(--surface-2);
+  background: var(--surface-hover);
   color: var(--ink);
 }
 
 .wb-table.active {
-  background: var(--surface-3);
+  background: var(--surface-raised);
+  box-shadow: inset 0 0 0 1px var(--line-strong);
   color: var(--ink);
-  font-weight: 600;
-}
-
-.wb-table.active svg {
-  color: var(--accent);
+  font-weight: 500;
 }
 
 .wb-table svg {
   flex: none;
-  opacity: 0.7;
-}
-
-.wb-table.active svg {
-  opacity: 1;
 }
 
 .wb-table-name {
@@ -1975,9 +1758,13 @@ kbd {
 
 .wb-table-note {
   margin-left: auto;
-  font-size: 10.5px;
+  font-size: 10px;
   color: var(--ink-3);
   flex: none;
+}
+
+.wb-table:hover .wb-table-note {
+  color: var(--ink-2);
 }
 
 .wb-main {
@@ -1985,8 +1772,8 @@ kbd {
   flex-direction: column;
   min-height: 0;
   min-width: 0;
-  padding: 10px 12px 12px;
-  gap: 10px;
+  padding: 8px 12px 12px;
+  gap: 8px;
 }
 
 /* The grid takes whatever height is left and scrolls inside itself, so the
@@ -1996,18 +1783,12 @@ kbd {
   max-height: none;
   min-height: 0;
   overflow: auto;
-  border-radius: var(--radius);
 }
 
 .wb-main .grid-table thead th {
   position: sticky;
   top: 0;
   z-index: 2;
-}
-
-.wb-main .grid-bar {
-  flex: none;
-  padding-bottom: 12px;
 }
 
 @media (max-width: 860px) {
@@ -2022,7 +1803,6 @@ kbd {
   }
 }
 
-/* One toolbar rather than a full width filter bar stacked on a pager. */
 .grid-toolbar {
   display: flex;
   align-items: center;
@@ -2033,7 +1813,7 @@ kbd {
 .grid-filter {
   max-width: 340px;
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: 12px;
 }
 
 .grid-toolbar-right {
@@ -2043,10 +1823,7 @@ kbd {
   gap: 12px;
 }
 
-/* ---------- the sql editor ----------
-   Editor on top, a status strip that says what the database is actually
-   doing, results below. Both panes scroll inside themselves so the frame
-   never moves. */
+/* ---------- the sql editor ---------- */
 
 .editor-pane {
   flex: 0 0 auto;
@@ -2057,21 +1834,21 @@ kbd {
 
 .sql-editor {
   width: 100%;
+  min-height: 150px;
   resize: none;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--surface);
+  border: 1px solid var(--line-control);
+  border-radius: var(--radius-lg);
+  background: var(--ground);
   color: var(--ink);
   font-family: var(--font-mono);
-  font-size: 13px;
-  line-height: 1.65;
-  padding: 12px 14px;
+  font-size: 12px;
+  line-height: 20px;
+  padding: 8px 12px;
   tab-size: 2;
 }
 
-.sql-editor:focus {
-  outline: none;
-  border-color: var(--accent-line);
+.sql-editor:hover {
+  border-color: var(--ink-2);
 }
 
 .editor-bar {
@@ -2079,7 +1856,6 @@ kbd {
   align-items: center;
   gap: 12px;
   flex: none;
-  font-size: 12.5px;
 }
 
 .result-pane {
@@ -2098,62 +1874,25 @@ kbd {
 }
 
 .result-summary {
-  font-size: 12.5px;
   color: var(--ink-2);
   font-family: var(--font-mono);
+  font-size: 11px;
   flex: none;
 }
 
 .result-idle {
   flex: 1;
-  display: grid;
-  place-items: center;
-  color: var(--ink-3);
-  font-size: 13px;
-  border: 1px dashed var(--line);
-  border-radius: var(--radius);
-}
-
-.result-idle > div {
-  text-align: center;
-}
-
-/* Saved queries and history: the query itself is the label, because a name
-   you chose three weeks ago tells you less than the first line of the sql. */
-.q-item {
   display: flex;
-  align-items: stretch;
-}
-
-.q-open {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 7px 8px;
-  border: 0;
-  background: none;
-  cursor: pointer;
-  border-radius: var(--radius-sm);
-  text-align: left;
+  align-items: flex-start;
+  padding: 24px;
   color: var(--ink-2);
-  font: inherit;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
 }
 
-.q-open {
-  transition:
-    background 140ms ease,
-    color 140ms ease;
-}
-
-.q-open:hover {
-  background: var(--surface-2);
-  color: var(--ink);
-}
-
+/* Saved queries and history: the query itself is the label. */
 .q-name {
-  font-size: 13px;
   color: var(--ink);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2163,7 +1902,7 @@ kbd {
 .q-sql {
   font-family: var(--font-mono);
   font-size: 11px;
-  color: var(--ink-3);
+  color: var(--ink-2);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2178,51 +1917,39 @@ kbd {
 }
 
 .q-time {
+  font-family: var(--font-mono);
   font-size: 11px;
-  color: var(--ink-3);
-}
-
-/* ---------- the data grid ----------
-   A row browser is not a content table: it is a grid, and it earns vertical
-   rules because a value has to be attributable to a column at a glance across
-   fifteen of them. The header carries the column's type, because the type is
-   how you know whether a value is text that looks like a number. Everything
-   is monospace, since the content is data rather than prose and alignment is
-   worth more than warmth here. Deliberately absent: filter, sort and column
-   pickers. Those are controls Studio has not built, and a grid that shows
-   them would be advertising a capability that does not exist. */
-
-.grid-bar {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 0 2px 8px;
-  font-size: 12.5px;
   color: var(--ink-2);
 }
 
+/* ---------- the data grid ----------
+   A row browser earns vertical rules, because a value has to be attributable
+   to a column at a glance across fifteen of them. Everything is mono: the
+   content is data, and alignment is worth more than warmth here. */
+
 .grid-range {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-2);
   font-variant-numeric: tabular-nums;
 }
 
 .grid-timing {
   font-family: var(--font-mono);
-  font-size: 12px;
-  color: var(--ink-3);
+  font-size: 11px;
+  color: var(--ink-2);
 }
 
 .grid-nav {
   margin-left: auto;
   display: flex;
-  gap: 6px;
+  gap: 8px;
 }
 
 .grid-table {
   font-family: var(--font-mono);
-  font-size: 12.5px;
-  /* Take the width the columns actually need and let the container scroll.
-     width: 100% squeezed fifteen columns into the viewport, so there was
-     never anything to scroll horizontally. */
+  font-size: 12px;
+  /* Take the width the columns need and let the container scroll. */
   width: max-content;
   min-width: 100%;
 }
@@ -2237,231 +1964,39 @@ kbd {
   border-right: 0;
 }
 
+/* A column name is the database's own word, so it is not set in capitals. */
 .grid-table th {
   text-transform: none;
   letter-spacing: 0;
-  font-size: 12px;
-  padding: 7px 10px;
-}
-
-.grid-table td {
-  padding: 6px 10px;
+  font-size: 11px;
 }
 
 .col-name {
-  color: var(--ink-2);
-  font-weight: 600;
+  color: var(--ink);
+  font-weight: 500;
 }
 
-/* The type is reference, not a label: same line, dimmer, never competing with
-   the name it qualifies. */
 .col-type {
   color: var(--ink-3);
   font-weight: 400;
-  margin-left: 7px;
-  font-size: 11px;
-}
-
-.data-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 13px;
-}
-
-.data-table th {
-  text-align: left;
-  font-weight: 600;
-  font-size: 11px;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--ink-3);
-  padding: 9px 12px;
-  border-bottom: 1px solid var(--line);
-  background: var(--surface-2);
-  position: sticky;
-  top: 0;
-  white-space: nowrap;
-}
-
-.data-table td {
-  padding: 9px 12px;
-  border-bottom: 1px solid var(--line);
-  vertical-align: top;
-}
-
-.data-table tr:last-child td {
-  border-bottom: 0;
-}
-
-.data-table tbody tr:hover {
-  background: var(--surface-2);
-}
-
-.table-scroll {
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  overflow: auto;
-  background: var(--surface);
-  max-height: 62vh;
-}
-
-.cell-null {
-  color: var(--ink-3);
-  font-size: 11px;
-  letter-spacing: 0.04em;
-}
-
-/* A single cell must not be able to set the table's width. Verified against a
-   15 column table holding 200 character json blobs: without this one column
-   grew past 1500px and the rest were pushed out of reach. The full value stays
-   available through the cell's title. */
-.cell-value {
-  @apply block max-w-80 overflow-hidden text-ellipsis whitespace-nowrap;
-}
-
-.data-table td,
-table.data td {
-  @apply max-w-80;
-}
-
-/* Long identifiers should not push the header row wider than the body. */
-.data-table th,
-table.data th {
-  @apply max-w-80 overflow-hidden text-ellipsis;
-}
-
-.error-text {
-  color: var(--danger);
-  font-size: 13px;
-}
-
-.hint-text {
-  color: var(--ink-3);
-  font-size: 13px;
-}
-
-.key-tag,
-.fk-tag {
-  display: inline-block;
-  font-size: 10.5px;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  border: 1px solid var(--line-strong);
-  border-radius: 3px;
-  padding: 1px 5px;
-  margin-left: 6px;
-  color: var(--ink-3);
-}
-
-/* The workspace: a narrow index beside the thing you are working on. Used by
-   Tables (table list beside rows) and Sql (snippets and history beside the
-   editor). It is a two column grid, not a stack: the index has to stay
-   visible while you work, which is the whole reason it is an index. */
-.sql-editor-shell {
-  display: grid;
-  grid-template-columns: 216px minmax(0, 1fr);
-  gap: 14px;
-  align-items: start;
-}
-
-@media (max-width: 860px) {
-  .sql-editor-shell {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-.sql-editor {
-  width: 100%;
-  min-height: 190px;
-  resize: vertical;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  color: var(--ink);
-  font-family: var(--font-mono);
-  font-size: 13px;
-  line-height: 1.6;
-  padding: 12px;
-  tab-size: 2;
-}
-
-.sql-editor:focus {
-  border-color: var(--accent-line);
-}
-
-.side-index {
-  position: sticky;
-  top: calc(var(--topbar) + 18px);
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-@media (max-width: 860px) {
-  .side-index {
-    position: static;
-  }
-}
-
-.side-list {
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--surface);
-  overflow: hidden auto;
-}
-
-/* Bounded together rather than each, so two lists cannot exceed the viewport
-   and strand the bottom of the second one out of reach. */
-.side-index {
-  max-height: calc(100vh - var(--topbar) - 48px);
-  overflow-y: auto;
-}
-
-.side-list-title {
-  font-size: 10.5px;
-  text-transform: uppercase;
-  letter-spacing: 0.07em;
-  color: var(--ink-3);
-  padding: 9px 12px;
-  border-bottom: 1px solid var(--line);
-  font-weight: 600;
-  position: sticky;
-  top: 0;
-  background: var(--surface-2);
-  z-index: 1;
+  margin-left: 8px;
 }
 
 .side-list-empty {
-  padding: 12px;
-  color: var(--ink-3);
-  font-size: 12.5px;
-}
-
-/* A row that carries its own delete affordance. The delete is a real button
-   rather than a click handler swallowed inside the row, so it is reachable by
-   keyboard and announces what it removes. */
-.side-list-row {
-  display: flex;
-  align-items: stretch;
-  border-bottom: 1px solid var(--line);
-}
-
-.side-list-row:last-child {
-  border-bottom: 0;
-}
-
-.side-list-row .side-list-item {
-  border-bottom: 0;
-  flex: 1;
-  min-width: 0;
+  padding: 8px;
+  color: var(--ink-2);
+  font-size: 12px;
+  line-height: 18px;
 }
 
 .side-list-remove {
   flex: none;
-  padding: 0 10px;
+  width: var(--control-sm);
+  height: var(--control-sm);
   background: none;
   border: 0;
-  color: var(--ink-3);
+  border-radius: var(--radius-md);
+  color: var(--ink-2);
   cursor: pointer;
   display: grid;
   place-items: center;
@@ -2469,137 +2004,33 @@ table.data th {
 
 .side-list-remove:hover {
   color: var(--danger);
-  background: var(--danger-dim);
-}
-
-.dot-failed {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--danger);
-  flex: none;
-}
-
-/* The results of a query are the point of the page, so they get room and a
-   header that says what came back rather than making you count rows. */
-.result-head {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
-  font-size: 12.5px;
-  color: var(--ink-2);
-  padding: 2px 0 8px;
-}
-
-.result-count {
-  font-variant-numeric: tabular-nums;
-  color: var(--ink);
-}
-
-.result-timing {
-  margin-left: auto;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  color: var(--ink-3);
-}
-
-.side-list-item {
-  display: block;
-  padding: 7px 12px;
-  color: var(--ink-2);
-  text-decoration: none;
-  font-size: 13px;
-  border-bottom: 1px solid var(--line);
-}
-
-.side-list-item:last-child {
-  border-bottom: 0;
-}
-
-.side-list-item {
-  transition:
-    background 140ms ease,
-    color 140ms ease;
-}
-
-.side-list-item:hover {
-  background: var(--surface-2);
-  color: var(--ink);
-}
-
-.side-list-item[aria-current="page"],
-.side-list-item.active {
-  background: var(--surface-3);
-  color: var(--ink);
-  font-weight: 600;
-}
-
-.side-list-item {
-  width: 100%;
-  text-align: left;
-  font-family: inherit;
-  font-size: 13px;
-  background: none;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.side-list-item.mono {
-  font-family: var(--font-mono);
-  font-size: 12.5px;
-}
-
-.side-list-item > span:first-child {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.side-list-item .hint-text {
-  margin-left: auto;
-  flex: none;
-  font-size: 11px;
+  background: var(--surface-hover);
 }
 
 /* ---------- schema ----------
-   The selected table rendered as the statements that would create it.
-   Postgres prints these strings itself (format_type, pg_get_constraintdef,
-   indexdef), so the page shows the server's own words. Rank is carried by ink
-   weight rather than by syntax colour: green already means action and state
-   here, and a third meaning would cost more than the readability it buys. */
+   The selected table as the statements that would create it, in the
+   server's own words. Rank is carried by ink weight, not syntax colour:
+   colour here means state, and a second meaning would cost more than it
+   buys. */
 
 .schema-bar {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex: none;
-  font-size: 12.5px;
 }
 
 .schema-name {
   font-family: var(--font-mono);
-  font-size: 13px;
-  font-weight: 600;
+  font-size: 12px;
+  font-weight: 500;
   color: var(--ink);
-}
-
-.schema-tag {
-  font-size: 10.5px;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  font-weight: 600;
-  color: var(--ink-3);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-bar);
-  padding: 1px 5px;
 }
 
 .schema-bar-right {
   margin-left: auto;
   display: flex;
-  gap: 6px;
+  gap: 8px;
 }
 
 .schema-body {
@@ -2610,49 +2041,53 @@ table.data th {
 }
 
 .ddl-section + .ddl-section {
-  margin-top: 18px;
+  margin-top: 16px;
 }
 
 .ddl-head {
   display: flex;
   align-items: baseline;
   gap: 8px;
-  margin-bottom: 7px;
+  margin-bottom: 8px;
 }
 
 .ddl-title {
-  font-size: 10.5px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 16px;
+  font-weight: 500;
+  letter-spacing: 0.1em;
   text-transform: uppercase;
-  letter-spacing: 0.07em;
   color: var(--ink-3);
-  font-weight: 600;
 }
 
 .ddl-count {
-  color: var(--ink-3);
+  color: var(--ink-2);
+  font-family: var(--font-mono);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
 }
 
 .ddl-block {
   border: 1px solid var(--line);
-  border-radius: var(--radius);
+  border-radius: var(--radius-lg);
   background: var(--surface);
   overflow: hidden;
 }
 
-/* One statement per row, wrapping rather than truncating: a constraint you
-   cannot read the end of is a constraint you have to go elsewhere to check. */
+/* One statement per row, wrapping: a constraint you cannot read the end of
+   is one you have to go elsewhere to check. */
 .ddl-line {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   flex-wrap: wrap;
-  gap: 0 6px;
-  padding: 8px 12px;
+  gap: 0 8px;
+  min-height: var(--row);
+  padding: 4px 12px;
   border-bottom: 1px solid var(--line);
   font-family: var(--font-mono);
-  font-size: 12.5px;
-  line-height: 1.6;
+  font-size: 12px;
+  line-height: 20px;
   overflow-wrap: anywhere;
 }
 
@@ -2661,24 +2096,26 @@ table.data th {
 }
 
 .ddl-line:hover {
-  background: var(--surface-2);
+  background: var(--surface-hover);
 }
 
 .ddl-name {
   color: var(--ink);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .ddl-type {
   color: var(--ink-2);
 }
 
-.ddl-mod {
+.ddl-mod,
+.ddl-kw {
   color: var(--ink-3);
 }
 
-.ddl-kw {
-  color: var(--ink-3);
+.ddl-line:hover .ddl-mod,
+.ddl-line:hover .ddl-kw {
+  color: var(--ink-2);
 }
 
 .ddl-line .key-tag,
@@ -2686,137 +2123,102 @@ table.data th {
   margin-left: auto;
 }
 
-.pager {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-top: 12px;
-  font-size: 13px;
-  color: var(--ink-2);
-}
-
 /* ---------- waking: the interaction the whole product rests on ----------
-   A query against a sleeping database takes about a second. The failure mode
-   is not the wait, it is an unexplained wait: a bare spinner says something is
-   broken, so this names the database, says plainly what is happening, and runs
-   a clock that only counts up. Amber rather than green, because this is a
-   transition and not a resting state. */
+   A query against a sleeping database takes about a second. The failure is
+   not the wait, it is an unexplained wait, so this names the database, says
+   what is happening, and runs a clock that only counts up. On a calm screen
+   this bar and the blinking lamp are the only things that move. */
 
 .waking-banner {
   position: relative;
   overflow: hidden;
   display: flex;
   align-items: center;
-  gap: 11px;
-  padding: 11px 14px;
+  gap: 12px;
+  padding: 8px 12px;
   border: 1px solid var(--waking);
-  /* The wash fades left to right: warmest beside the dot doing the talking,
-     quiet by the time it reaches the clock. */
-  background: linear-gradient(
-    90deg,
-    var(--waking-dim),
-    color-mix(in srgb, var(--waking-dim) 40%, transparent)
-  );
-  border-radius: var(--radius-sm);
+  background: var(--waking-wash);
+  border-radius: var(--radius-lg);
   color: var(--ink);
-  font-size: 13px;
 }
 
 .waking-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
+  width: 6px;
+  height: 6px;
   flex: none;
+  border-radius: var(--radius-xs);
   background: var(--waking);
-  box-shadow: 0 0 0 3px var(--waking-dim);
-  animation: pulse 1.1s ease-in-out infinite;
+  animation: blink var(--blink) ease-in-out infinite alternate;
 }
 
 .waking-text {
   display: flex;
   flex-direction: column;
-  gap: 1px;
   min-width: 0;
 }
 
 .waking-text strong {
-  font-weight: 600;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 500;
 }
 
 .waking-detail {
   color: var(--ink-2);
-  font-size: 12.5px;
+  font-size: 12px;
+  line-height: 18px;
 }
 
 /* Tabular figures so the clock does not jitter as it counts. */
 .waking-elapsed {
   margin-left: auto;
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
-  color: var(--waking);
+  color: var(--ink);
   flex: none;
 }
 
-/* Already running and merely slow: quieter, and it says something different,
-   because claiming a wake that is not happening would be a lie. */
+/* Already running and merely slow: quieter, and it says something else,
+   because claiming a wake that is not happening would be untrue. */
 .waking-banner-subtle {
   border-color: var(--line-strong);
-  background: var(--surface-2);
+  background: var(--surface);
 }
 
 .waking-banner-subtle .waking-dot {
-  background: var(--ink-3);
-  box-shadow: none;
-}
-
-.waking-banner-subtle .waking-elapsed {
-  color: var(--ink-2);
+  background: var(--ink-2);
 }
 
 .waking-banner-failed {
   border-color: var(--danger);
-  background: var(--danger-dim);
+  background: var(--danger-wash);
 }
 
 .waking-banner-failed .waking-dot {
   background: var(--danger);
-  box-shadow: none;
+  transform: rotate(45deg);
   animation: none;
 }
 
-.waking-banner-failed .waking-elapsed {
-  color: var(--danger);
-}
-
-/* The one authored moment: while something wakes, a honey light sweeps the
-   banner's top edge. Gone under reduced motion, and the words and clock
-   carry everything without it. Subtle and failed banners say something
-   different, so they do not sweep. */
 .waking-banner::after {
   content: "";
   position: absolute;
-  top: 0;
   left: 0;
-  height: 1px;
-  width: 100%;
-  background: linear-gradient(
-    90deg,
-    transparent,
-    rgba(233, 180, 92, 0.7),
-    transparent
-  );
-  animation: wake-sweep 2.4s ease-in-out infinite;
+  bottom: 0;
+  height: 2px;
+  width: 40%;
+  background: var(--waking);
+  animation: sweep 1.1s linear infinite;
 }
 
-@keyframes wake-sweep {
-  0% {
+@keyframes sweep {
+  from {
     transform: translateX(-100%);
   }
 
-  60%,
-  100% {
-    transform: translateX(100%);
+  to {
+    transform: translateX(250%);
   }
 }
 
@@ -2825,24 +2227,13 @@ table.data th {
   display: none;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .waking-dot {
-    animation: none;
-  }
-
-  .waking-banner::after {
-    display: none;
-  }
-}
-
 /* ---------- modals: every form lives in one ---------- */
 
 .modal-scrim {
   position: fixed;
   inset: 0;
-  z-index: 60;
+  z-index: 40;
   background: var(--scrim);
-  backdrop-filter: blur(2px);
   display: grid;
   place-items: center;
   padding: 24px;
@@ -2851,19 +2242,12 @@ table.data th {
 
 .modal {
   width: 100%;
-  max-width: 440px;
-  /* Glass: only things above the page get it (the modal and the switcher
-     menu). color-mix keeps 88% opacity so a browser without backdrop-filter
-     still renders a legible solid. */
-  background:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.03), transparent 40%),
-    color-mix(in srgb, var(--surface) 88%, transparent);
-  backdrop-filter: blur(24px);
-  -webkit-backdrop-filter: blur(24px);
+  max-width: var(--modal-width);
+  background: var(--surface-raised);
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-pop);
-  animation: modal-in 140ms ease-out;
+  box-shadow: var(--shadow-modal);
+  animation: modal-in var(--base) ease-out;
 }
 
 @keyframes modal-in {
@@ -2878,43 +2262,32 @@ table.data th {
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .modal {
-    animation: none;
-  }
-}
-
 .modal-head {
-  padding: 16px 18px 0;
+  padding: 16px 16px 4px;
 }
 
 .modal-title {
   margin: 0;
-  font-family: var(--font-serif);
-  font-size: 18px;
+  font-size: 15px;
+  line-height: 22px;
   font-weight: 600;
-  letter-spacing: -0.01em;
 }
 
 .modal-desc {
-  margin: 5px 0 0;
+  margin: 4px 0 0;
   color: var(--ink-2);
-  font-size: 13px;
-  line-height: 1.5;
 }
 
 .modal-body {
-  padding: 14px 18px 16px;
+  padding: 8px 16px 16px;
 }
 
 .modal-foot {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
-  padding: 12px 18px;
+  padding: 12px 16px;
   border-top: 1px solid var(--line);
-  background: var(--surface-2);
-  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
 }
 
 @media (max-width: 560px) {
@@ -2927,106 +2300,76 @@ table.data th {
     max-width: none;
     border-radius: var(--radius-lg) var(--radius-lg) 0 0;
   }
-
-  .modal-foot {
-    border-radius: 0;
-  }
 }
 
-/* ---------- login ---------- */
+/* ---------- the door ----------
+   Sign in is a panel on the ground, left aligned inside itself: the name
+   beside a lit lamp, then the form. */
 
-/* The door: a nocturne composition. A breathing radial of the product's own
-   green behind a single glowing mark; the one place the product gets to be
-   quiet and confident. */
 .login-wrap {
   min-height: 100vh;
   display: grid;
   place-items: center;
-  background:
-    radial-gradient(
-      ellipse 640px 420px at 50% 38%,
-      rgba(78, 212, 146, 0.05),
-      transparent
-    ),
-    var(--ground);
+  padding: 24px;
+  background: var(--ground);
 }
 
 .login-card {
   width: 100%;
-  max-width: 340px;
+  max-width: 360px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
 }
 
 .login-brand {
   display: flex;
   flex-direction: column;
-  align-items: center;
-  text-align: center;
-  gap: 14px;
-  margin-bottom: 26px;
-}
-
-/* The rail mark at door size. The dot glows green here on purpose: the door
-   shows the product alive; the rail mark reports the truth once inside. */
-.login-mark {
-  width: 44px;
-  height: 44px;
-  border-radius: var(--radius);
-  border: 1px solid var(--line-strong);
-  background:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.05), transparent),
-    var(--surface-2);
-  display: grid;
-  place-items: center;
-  flex: none;
-}
-
-.login-mark i {
-  width: 9px;
-  height: 9px;
-  border-radius: 50%;
-  display: block;
-  background: var(--awake);
-  box-shadow:
-    0 0 0 4px var(--awake-dim),
-    0 0 22px 4px var(--glow-awake);
-  animation: mark-breathe 3.2s ease-in-out infinite;
-}
-
-@keyframes mark-breathe {
-  0%,
-  100% {
-    box-shadow:
-      0 0 0 4px var(--awake-dim),
-      0 0 22px 4px var(--glow-awake);
-  }
-
-  50% {
-    box-shadow:
-      0 0 0 4px var(--awake-dim),
-      0 0 32px 8px var(--glow-awake);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .login-mark i {
-    animation: none;
-  }
+  gap: 4px;
 }
 
 .login-title {
-  font-family: var(--font-serif);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 20px;
+  line-height: 28px;
   font-weight: 600;
-  font-size: 28px;
   letter-spacing: -0.01em;
 }
 
 .login-sub {
   color: var(--ink-2);
-  font-size: 13.5px;
-  margin-top: 3px;
 }
 
-/* ---------- responsive ---------- */
+.login-panel {
+  padding: 16px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+}
+
+.login-note {
+  color: var(--ink-2);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+/* ---------- motion ----------
+   Hover, press, a menu or a modal arriving, and waking. Nothing else moves,
+   and with reduced motion on nothing moves at all: the word "Waking" and the
+   clock still say everything. */
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+/* ---------- narrow screens ---------- */
 
 @media (max-width: 900px) {
   .shell {
@@ -3041,7 +2384,12 @@ table.data th {
     overflow-x: auto;
     border-right: 0;
     border-bottom: 1px solid var(--line);
-    gap: 6px;
+    gap: 8px;
+    padding: 8px;
+  }
+
+  .rail-brand {
+    margin-bottom: 0;
   }
 
   .rail-group,
@@ -3051,10 +2399,11 @@ table.data th {
     border: 0;
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 8px;
   }
 
-  .rail-group-head {
+  .rail-group-head,
+  .rail-who {
     display: none;
   }
 
@@ -3063,18 +2412,23 @@ table.data th {
     display: flex;
     flex-direction: row;
     align-items: center;
-    gap: 6px;
+    gap: 4px;
   }
 
   .rail-link {
+    width: auto;
     white-space: nowrap;
+  }
+
+  .rail-top {
+    margin-top: 0;
   }
 
   .switcher {
     min-width: 180px;
   }
 
-  .page {
-    padding: 18px 14px 48px;
+  .measure {
+    padding-inline: 16px;
   }
 }

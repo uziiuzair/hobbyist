@@ -1,9 +1,9 @@
 # Bundled faces
 
-Fraunces (display), IBM Plex Sans (interface), JetBrains Mono (data). Latin
-woff2 subsets from the @fontsource packages, licenses alongside (all OFL).
+Archivo (sentences) at 400, 500 and 600, and Martian Mono (readings) at 400
+and 500. Latin woff2 subsets from the @fontsource packages, version 5.3.0,
+licenses alongside (both OFL).
 
-Bundled, not system, because Nocturne's voice needs a display serif, and the
-constraint was never "system fonts": it was offline. These files ship in the
-repo and load via local @font-face; nothing is fetched at runtime. See
-docs/superpowers/specs/2026-08-14-studio-nocturne-design.md.
+Bundled, not fetched, because the box may have no internet. These files ship
+in the repo and load via local @font-face in `../theme.css`; nothing is
+requested at runtime. Which face is used where is in `../../DESIGN.md`.
