@@ -30,5 +30,5 @@ holds pointers, never data.
   upstreams on other nodes. That is the front door, filed under `proxy/`.
 - **Placement logic.** The operator places and Hobby obeys (ADR 0024 decision
   5). A scheduler proposal needs its own ADR first.
-- **Per-person accounts.** The index reserves room (`people/`). The design
-  needs its own ADR.
+- **Per-person accounts.** ADR 0026 decides them, and identity data never goes
+  into the index (ADR 0024, amendment of 2026-12-07).

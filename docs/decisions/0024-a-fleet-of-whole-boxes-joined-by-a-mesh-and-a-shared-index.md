@@ -134,7 +134,7 @@ exactly as today. The index holds no data, so leaving needs nothing from it.
 - **Plugins, identity, mail, drive,** and the widened scope Uzair set on
   2026-11-18. The new root `CLAUDE.md` and the ADR that supersedes 0007 come
   after the first three steps have a shape.
-- **Per-person accounts.** Room is reserved, nothing is built.
+- **Per-person accounts.** ADR 0026 decides them. See the amendment below.
 
 ## Alternatives rejected
 
@@ -194,3 +194,40 @@ exactly as today. The index holds no data, so leaving needs nothing from it.
 - **Reopen decision 5** if operators repeatedly ask for placement to happen
   on its own. Automatic placement can sit on top of operator placement. The
   reverse is not true.
+
+## Amendment, 2026-12-07: who is asking follows ADR 0026
+
+Written while this ADR is still PROPOSED. ADR 0026 (accepted 2026-12-02, on
+PR #231, not yet on `main`) gives a box accounts and one org, stored by
+Better Auth in `$HOBBY_HOME/identity.db`, with roles and per-project
+permissions read on every request. Decision 7 above was written before it,
+and is changed as follows.
+
+- **A person is an ADR 0026 account, not an operator token.** The spec's
+  plan to publish operator token hashes to the index (`tokens/`) and to
+  reserve `people/` is withdrawn. The index stays what decision 4 says:
+  nodes, names, owners and terms. No identity data goes into etcd.
+- **A fleet has one org, and its accounts live on one node, the identity
+  node.** A fleet joins boxes that already serve one organisation, so a
+  second org on a joining box is refused at join, the way a clashing project
+  name is. The identity node is the one whose `identity.db` the fleet uses.
+  It is the first node by default.
+- **The other nodes verify a person through the identity node.** A forwarded
+  change carries the person's credential, and the owner checks it, and the
+  person's role and project permissions, with the identity node over the
+  fleet listener. The proposed mechanism is the OpenID Connect provider ADR
+  0026 already builds: other nodes verify signed tokens against the identity
+  node's published keys. How long a permission check may be cached, against
+  ADR 0026's "taking it away is immediate", is an open question in the spec.
+- **Node credentials are unchanged.** A node credential alone still changes
+  nothing (decision 7).
+- **The box owner stays local.** Under ADR 0026 a caller on the unix socket
+  is the box owner, of that box. That is never forwarded to another node.
+  Acting on another node's project needs a signed-in person, which is ADR
+  0026's Phase E (the CLI signing in as a person). Until Phase E ships, a
+  change to another node's project is made on that node.
+- **Losing the identity node** stops network sign-in fleet-wide, until it
+  returns. Every node's unix socket and every node's own projects keep
+  working. Moving identity to a node that is not a single point of failure
+  belongs with the multi-node Postgres design, since `identity.db` is the
+  same problem as any stateful resource.

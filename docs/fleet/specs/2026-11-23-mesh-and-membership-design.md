@@ -347,3 +347,39 @@ on. Leaving the fleet first is never required.
 4. **Fleet name in the connection string.** Should `shop` on node B be
    reachable as `shop.node-b` before the front door design lands, or does
    every connection string stay pointed at its own node's address until then?
+
+## Amendment, 2026-12-07: identity follows ADR 0026
+
+ADR 0024's amendment of the same date applies here. Concretely:
+
+- **F3.** The `tokens/` and `people/` keys are removed from the index. The
+  index holds `fleet`, `nodes/`, `members/`, `names/` and
+  `projects/<id>/owner` only. The `fleet` record gains `identityNode`, set by
+  `fleet init` to the first node.
+- **F1, joining.** `hobby fleet join` also refuses when the joining box has
+  its own org (ADR 0026) and the fleet already has one. A solo box joining an
+  org fleet becomes part of that org.
+- **F4, the fleet listener.** The "node credential plus an operator token"
+  case becomes "node credential plus a person's credential". The owner
+  verifies the person against the identity node, using the OpenID Connect
+  provider from ADR 0026, then applies that person's role and project
+  permissions exactly as a local request would. Legacy operator tokens
+  (ADR 0018) are box-owner credentials for their own box and are never
+  forwarded.
+- **F4, the unix socket.** The refusal message becomes: `shop is on node-b.
+  Sign in as a person to act on other nodes, or run this on node-b.`
+  Forwarding from the CLI waits for ADR 0026's Phase E. Index reads
+  (`hobby fleet status`, `hobby projects`) need no forwarding and are not
+  affected.
+- **Security.** Replace the operator token hashes bullet: no identity data is
+  stored in etcd. The identity node is a single point of failure for network
+  sign-in, not for serving.
+- **Open questions, added:**
+  5. **Caching a permission check.** ADR 0026 reads roles on every request so
+     that removing access is immediate. Across nodes that is a call to the
+     identity node per forwarded request. Is a cache of a few seconds
+     acceptable, or must every forwarded change ask?
+  6. **Where identity lives long term.** `identity.db` on one node is the
+     same problem as any stateful resource. Should it move to the
+     multi-node Postgres design's first covered resource, or stay on one
+     node with a documented restore?
