@@ -9,7 +9,6 @@ import { WakingBanner } from "../components/WakingBanner.js";
 import { Modal } from "../components/Modal.js";
 import { Workbench } from "../components/Workbench.js";
 import { State } from "../components/State.js";
-import { SpotTerminal } from "../components/Spot.js";
 import {
   loadHistory,
   loadSnippets,
@@ -163,24 +162,22 @@ export function Sql({
               role="group"
               aria-label="Show saved or history"
             >
-              <Button
+              <button
                 type="button"
-                variant="ghost"
-                size="small"
+                className="segment"
                 aria-pressed={pane === "saved"}
                 onClick={() => setPane("saved")}
               >
                 Saved
-              </Button>
-              <Button
+              </button>
+              <button
                 type="button"
-                variant="ghost"
-                size="small"
+                className="segment"
                 aria-pressed={pane === "history"}
                 onClick={() => setPane("history")}
               >
                 History
-              </Button>
+              </button>
             </div>
           </div>
           <div className="wb-side-list">
@@ -189,24 +186,19 @@ export function Sql({
                 <div className="side-list-empty">Nothing saved yet</div>
               ) : (
                 snippets.map((snippet) => (
-                  <div key={snippet.id} className="flex w-full">
-                    <Button
+                  <div key={snippet.id} className="flex w-full items-center gap-1">
+                    <button
                       type="button"
-                      variant="ghost"
-                      className="grow flex items-center justify-between flex-row gap-12 max-w-50"
+                      className="wb-table min-w-0 grow"
                       onClick={() => loadIntoEditor(snippet.sql)}
+                      title={snippet.sql}
                     >
-                      <span className="q-name shrink-0">{snippet.name}</span>
-                      <span className="q-sql">
-                        {snippet.sql.replace(/\s+/g, " ").slice(0, 52)}
-                      </span>
-                    </Button>
+                      <span className="q-name font-sans text-sm">{snippet.name}</span>
+                    </button>
 
-                    <Button
+                    <button
                       type="button"
-                      variant="ghost"
-                      size="small"
-                      className="side-list-remove shrink-0"
+                      className="side-list-remove"
                       aria-label={`Delete snippet ${snippet.name}`}
                       onClick={() => handleDeleteSnippet(snippet.id)}
                     >
@@ -224,7 +216,7 @@ export function Sql({
                           strokeLinecap="round"
                         />
                       </svg>
-                    </Button>
+                    </button>
                   </div>
                 ))
               )
@@ -232,22 +224,21 @@ export function Sql({
               <div className="side-list-empty">No queries run yet</div>
             ) : (
               history.map((entry) => (
-                <Button
+                <button
                   type="button"
-                  variant="ghost"
                   key={entry.id}
-                  className="w-full flex items-center justify-between flex-row"
+                  className="wb-table"
                   onClick={() => loadIntoEditor(entry.sql)}
                   title={entry.sql}
                 >
-                  <span className="q-sql q-sql-lead truncate w-36">
-                    {!entry.ok && (
-                      <span className="dot-failed" aria-label="Failed" />
-                    )}
+                  {!entry.ok && (
+                    <span className="dot-failed" aria-label="Failed" />
+                  )}
+                  <span className="wb-table-name">
                     {entry.sql.replace(/\s+/g, " ").slice(0, 52)}
                   </span>
-                  <span className="q-time">{formatSince(entry.ranAt)}</span>
-                </Button>
+                  <span className="wb-table-note">{formatSince(entry.ranAt)}</span>
+                </button>
               ))
             )}
           </div>
@@ -312,7 +303,6 @@ export function Sql({
         {queryError === null && result === null && (
           <div className="result-idle">
             <div>
-              <SpotTerminal />
               <p style={{ margin: 0 }}>
                 Results appear here once you run something.
               </p>

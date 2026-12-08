@@ -14,6 +14,7 @@
 // here starts that proxy, see the task report for why that split is
 // deliberate.
 
+import type { Identity } from '@hobby.sh/identity'
 import {
   createDockerRuntime,
   createKindRegistry,
@@ -88,6 +89,13 @@ export interface DaemonContext {
   // deterministic null with no binary executed, or set a fake. Returns the
   // box's MagicDNS name when a tailnet is up, null otherwise.
   detectTailnet?: () => Promise<string | null>
+  // Accounts, sessions and the org (ADR 0026), when this box has them.
+  // Undefined on every box that never created an admin, which is every
+  // install before Phase B and stays the default: such a box behaves exactly
+  // as it always has. The daemon opens it at start when identity.db exists,
+  // and on the box's first `hobby auth admin create`. Mutable because that
+  // second moment is after the context was built.
+  identity?: Identity
   // The clock the wake refusal reads (buildWake below): when a failed wake
   // happened, and whether its retry time has passed. A test seam of the same
   // kind as probeFactory, so the backoff schedule is tested by moving a

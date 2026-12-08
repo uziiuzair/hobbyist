@@ -219,7 +219,12 @@ export interface SnapshotManifest {
   snapshotId: string
   createdAt: string
   clone: CloneMechanism
-  project: { name: string; sleepAfterSeconds: number | null }
+  // `id` is the project's id when the snapshot was taken. A snapshot is
+  // filed under its project's name and outlives the project, and a name can
+  // be reused, so the name alone must not decide whose snapshot this is: a
+  // person limited to some projects is matched on the id. Absent on
+  // snapshots taken before 2026-12-04, which then belong to nobody's list.
+  project: { id?: string; name: string; sleepAfterSeconds: number | null }
   resources: SnapshotResourceEntry[]
   verification: SnapshotVerification
 }
@@ -300,7 +305,7 @@ export async function takeSnapshot(
       snapshotId: id,
       createdAt: new Date(nowMs).toISOString(),
       clone,
-      project: { name: project.name, sleepAfterSeconds: project.sleepAfterSeconds },
+      project: { id: project.id, name: project.name, sleepAfterSeconds: project.sleepAfterSeconds },
       resources: ctx.store.listResources(project.id).map((resource) => ({
         id: resource.id,
         kind: resource.kind,
@@ -552,7 +557,7 @@ export async function takeOnlineSnapshot(
       snapshotId: id,
       createdAt: new Date(nowMs).toISOString(),
       clone,
-      project: { name: project.name, sleepAfterSeconds: project.sleepAfterSeconds },
+      project: { id: project.id, name: project.name, sleepAfterSeconds: project.sleepAfterSeconds },
       resources: entries,
       verification: { status: 'unverified', at: null, detail: null },
     }

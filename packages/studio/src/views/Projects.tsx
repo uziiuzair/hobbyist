@@ -10,22 +10,20 @@ import { useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import * as api from "../api.js";
 import { navigate } from "../lib/router.js";
-import { formatSince, readStats } from "../lib/format.js";
+import { formatBytes, formatSince, readStats } from "../lib/format.js";
 import { describeError } from "../lib/errors.js";
 import {
   createProjectWithDefaults,
   DEFAULT_POSTGRES_NAME,
 } from "../lib/createProject.js";
-import { State, summarise } from "../components/State.js";
+import { State, stateClass, summarise } from "../components/State.js";
 import { MachineStrip } from "../components/MachineStrip.js";
 import { Modal } from "../components/Modal.js";
 import type { RailProject } from "../components/Shell.js";
-import { Wrapper } from "../components/reusable/wrapper.js";
+import { Page } from "../components/reusable/page.js";
 import { Search } from "../components/reusable/search.js";
-import {
-  AlertTriangleIcon,
-  CodeSquareIcon,
-} from "../components/reusable/icons.js";
+import { Table } from "../components/reusable/table.js";
+import type { Column } from "../components/reusable/table.js";
 import { Button } from "../components/reusable/button.js";
 
 interface Props {
@@ -35,6 +33,12 @@ interface Props {
 }
 
 type Filter = "all" | "awake" | "sleeping";
+
+const FILTERS: Array<{ value: Filter; label: string }> = [
+  { value: "all", label: "All" },
+  { value: "awake", label: "Awake" },
+  { value: "sleeping", label: "Asleep" },
+];
 
 // The home page shows what the API returns and nothing it does not: the
 // project list, the machine strip (awake count, databases, free disk, all
@@ -71,116 +75,154 @@ export function Projects({ rows, freeBytes, onChanged }: Props) {
     };
   }, [rows]);
 
-  return (
-    <Wrapper>
-      <div className="flex flex-col gap-6 py-12">
-        <section className="text-center">
-          <h1>What's on the agenda?</h1>
-        </section>
+  const columns: Column<RailProject>[] = [
+    {
+      // The lamp leads the row, so the column of them down the left edge
+      // shows the whole box at a glance.
+      key: "name",
+      header: "Project",
+      cell: (row) => {
+        const summary = summarise(row.resources.map((r) => r.state));
+        return (
+          <span className="flex items-center gap-2">
+            <State state={summary.state} label={summary.label} hideLabel />
+            <span className="mono font-medium">{row.project.name}</span>
+          </span>
+        );
+      },
+    },
+    {
+      key: "state",
+      header: "State",
+      cell: (row) => {
+        const summary = summarise(row.resources.map((r) => r.state));
+        return (
+          <span className={`state ${stateClass(summary.state)}`}>
+            {summary.label}
+          </span>
+        );
+      },
+    },
+    {
+      key: "services",
+      header: "Services",
+      className: "font-mono text-data tabular-nums text-right",
+      cell: (row) => row.resources.length,
+    },
+    {
+      key: "size",
+      header: "On disk",
+      className: "font-mono text-data tabular-nums text-right",
+      cell: (row) =>
+        formatBytes(
+          row.resources.reduce(
+            (sum, r) => sum + (readStats(r).sizeBytes ?? 0),
+            0,
+          ),
+        ),
+    },
+    {
+      key: "active",
+      header: "Last active",
+      className: "font-mono text-data tabular-nums text-right",
+      cell: (row) =>
+        formatSince(
+          row.resources
+            .map((r) => readStats(r).lastActiveAt ?? null)
+            .filter((v): v is string => v !== null)
+            .sort()
+            .pop(),
+        ),
+    },
+  ];
 
-        <section>
+  return (
+    <>
+      <Page
+        title="Projects"
+        description={
           <MachineStrip
             awake={totals.awake}
             total={totals.databases}
             freeBytes={freeBytes}
           />
-
-          {/* The create control lives beside the search, always, so a second
-              project is one click away whether the list has one project in
-              it or fifty (issue #122: it used to exist only in the empty
-              state, and the no-match state's copy of it did nothing). */}
-          <div className="flex items-center gap-3">
-            <Search
-              placeholder="Search projects"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              aria-label="Search projects"
-            />
-            <Button
-              type="button"
-              variant="primary"
-              className="shrink-0"
-              onClick={() => setCreating(true)}
-            >
+        }
+        actions={
+          // The create control is always here, so a second project is one
+          // click away whether the list holds one project or fifty.
+          <Button
+            type="button"
+            variant="primary"
+            onClick={() => setCreating(true)}
+          >
+            New project
+          </Button>
+        }
+      >
+        {rows.length === 0 ? (
+          <div className="empty">
+            <h3>No projects</h3>
+            <p>
+              A project holds your databases and apps. Everything in it sleeps
+              when nothing is using it.
+            </p>
+            <Button type="button" onClick={() => setCreating(true)}>
               New project
             </Button>
           </div>
-        </section>
-
-        <section className="grid grid-cols-3 gap-x-4 gap-y-0">
-          {rows.length === 0 ? (
-            <div className="flex items-center flex-col col-span-3 gap-3">
-              <p>You currently do not have any projects</p>
-              <Button type="button" onClick={() => setCreating(true)}>
-                Create a Project
-              </Button>
-            </div>
-          ) : visible.length === 0 ? (
-            <div className="flex items-center flex-col col-span-3 gap-3">
-              <p>
-                No projects match
-                {query.trim().length > 0 ? ` "${query.trim()}"` : ""}
-              </p>
-              <Button
-                type="button"
-                variant="ghost"
-                onClick={() => {
-                  setQuery("");
-                  setFilter("all");
-                }}
-              >
-                Clear search
-              </Button>
-            </div>
-          ) : (
-            <>
-              {visible.map((row) => {
-                const stats = row.resources.map((r) => readStats(r));
-                const summary = summarise(row.resources.map((r) => r.state));
-                const lastActive = stats
-                  .map((s) => s.lastActiveAt ?? null)
-                  .filter((v): v is string => v !== null)
-                  .sort()
-                  .pop();
-
-                return (
-                  <div
-                    key={row.project.id}
-                    className="border-b border-line py-0.5"
+        ) : (
+          <>
+            <div className="flex items-center gap-2">
+              <div className="w-full max-w-80">
+                <Search
+                  placeholder="Search projects"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  aria-label="Search projects"
+                />
+              </div>
+              <div className="segmented" role="group" aria-label="Show">
+                {FILTERS.map((entry) => (
+                  <button
+                    key={entry.value}
+                    type="button"
+                    className="segment"
+                    aria-pressed={filter === entry.value}
+                    onClick={() => setFilter(entry.value)}
                   >
-                    <a
-                      href={`#/projects/${encodeURIComponent(row.project.name)}`}
-                      className="flex items-center justify-between text-ink py-3.5 px-4 transition-all duration-300 hover:bg-surface-2 rounded-md"
-                    >
-                      <div className="flex items-center gap-2.5">
-                        <CodeSquareIcon className="size-4 text-rose" />
-                        <div>
-                          <p>{row.project.name}</p>
-                          <p className="text-xs text-ink-3">
-                            {formatSince(lastActive)}
-                          </p>
-                        </div>
-                      </div>
+                    {entry.label}
+                  </button>
+                ))}
+              </div>
+            </div>
 
-                      <div className="flex items-center gap-2">
-                        {summary.state == "failed" ? (
-                          <AlertTriangleIcon className="size-4 text-danger" />
-                        ) : (
-                          <State
-                            state={summary.state}
-                            label={summary.label}
-                            hideLabel
-                          />
-                        )}
-                      </div>
-                    </a>
-                  </div>
-                );
-              })}
-            </>
-          )}
-        </section>
-      </div>
+            {visible.length === 0 ? (
+              <div className="empty">
+                <h3>No projects match</h3>
+                <p>Nothing here fits that search and filter.</p>
+                <Button
+                  type="button"
+                  onClick={() => {
+                    setQuery("");
+                    setFilter("all");
+                  }}
+                >
+                  Clear search
+                </Button>
+              </div>
+            ) : (
+              <Table
+                columns={columns}
+                rows={visible}
+                rowKey={(row) => row.project.id}
+                rowHref={(row) =>
+                  `#/projects/${encodeURIComponent(row.project.name)}`
+                }
+              />
+            )}
+          </>
+        )}
+      </Page>
 
       {creating && (
         <NewProjectModal
@@ -192,7 +234,7 @@ export function Projects({ rows, freeBytes, onChanged }: Props) {
           }}
         />
       )}
-    </Wrapper>
+    </>
   );
 }
 
@@ -274,16 +316,13 @@ function NewProjectModal({
             autoComplete="off"
             onChange={(e) => setName(e.target.value)}
           />
-          <p
-            className="dim"
-            style={{ margin: 0, fontSize: 12.5, lineHeight: 1.45 }}
-          >
+          <p className="field-hint">
             Lowercase letters, numbers and dashes. This becomes the database
             name in your connection string.
           </p>
         </div>
         <div className="field">
-          <label className="flex items-center gap-2">
+          <label className="text-ink flex cursor-pointer items-center gap-2 text-sm font-normal">
             <input
               type="checkbox"
               checked={empty}

@@ -17,6 +17,8 @@
 // a sleep-policy decision the project page already owns.
 
 import type { Project, Resource } from '@hobby.sh/core'
+import { ApiError } from '../api.js'
+import { describeError } from './errors.js'
 
 // The CLI's DEFAULT_POSTGRES_NAME (packages/core/src/names.ts). Spelled out
 // rather than imported because the Studio bundle takes only types from
@@ -27,6 +29,7 @@ export interface ProjectCreator {
   createProject(name: string): Promise<{ project: Project }>
   createResource(projectName: string, name: string): Promise<{ resource: Resource }>
   deleteProject(name: string, opts?: { force?: boolean }): Promise<{ deleted: true }>
+  getProject(name: string): Promise<{ project: Project }>
 }
 
 export interface CreateProjectOptions {
@@ -47,18 +50,31 @@ export async function createProjectWithDefaults(
   } catch (err) {
     // Only ever rolls back a project this call created: createProject would
     // have failed with name_taken if it already existed, so there is no path
-    // here that deletes someone's existing work. The original failure is the
-    // one worth reporting, so a failed rollback is attached to it rather
-    // than replacing it.
+    // here that deletes someone's existing work.
     try {
       await api.deleteProject(project.name)
-    } catch (cleanupErr) {
-      const detail = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)
-      const original = err instanceof Error ? err.message : String(err)
+    } catch {
+      // A delete that answers with an error has not necessarily failed. The
+      // daemon removes the project record first and then reports any
+      // container or network step that did not run
+      // (packages/cli/src/daemon/routes.ts, deleteProjectRoute), which is
+      // every step on a box where Docker is missing. So ask whether the
+      // project is still there before saying it is.
+      if (await isGone(api, project.name)) throw err
+      const original = err instanceof Error ? describeError(err, err.message) : String(err)
       throw new Error(
-        `${original}. The project ${project.name} could not be rolled back (${detail}); remove it with hobby rm ${project.name}`,
+        `${original}. The project ${project.name} was created without its database. Delete the project, then try again.`,
       )
     }
     throw err
+  }
+}
+
+async function isGone(api: ProjectCreator, name: string): Promise<boolean> {
+  try {
+    await api.getProject(name)
+    return false
+  } catch (err) {
+    return err instanceof ApiError && err.code === 'project_not_found'
   }
 }

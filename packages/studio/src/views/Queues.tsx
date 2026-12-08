@@ -51,7 +51,7 @@ export function Queues({ projectName }: { projectName: string }) {
   }, [projectName, refresh]);
 
   const columns: Column<api.QueueEntry>[] = [
-    { key: "name", header: "Name", cell: (row) => row.resource.name },
+    { key: "name", header: "Name", className: "font-mono text-data font-medium", cell: (row) => row.resource.name },
     {
       key: "state",
       header: "State",
@@ -60,7 +60,7 @@ export function Queues({ projectName }: { projectName: string }) {
     {
       key: "depth",
       header: "Depth",
-      className: "tabular-nums",
+      className: "font-mono text-data tabular-nums text-right",
       cell: (row) => row.depth,
     },
     {
@@ -68,7 +68,7 @@ export function Queues({ projectName }: { projectName: string }) {
       // The number that decides whether a backlog is a queue doing its job or
       // a consumer that never woke.
       header: "Oldest message",
-      className: "tabular-nums",
+      className: "font-mono text-data tabular-nums text-right",
       cell: (row) => formatAge(row.oldestMessageAgeSeconds),
     },
     {

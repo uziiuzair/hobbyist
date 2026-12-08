@@ -10,7 +10,7 @@ import {
   formatSince,
   readStats,
 } from "../lib/format.js";
-import { State } from "../components/State.js";
+import { State, stateClass, stateLabel } from "../components/State.js";
 import { Modal } from "../components/Modal.js";
 import { ActivityChart } from "../components/ActivityChart.js";
 import type { Sample } from "../components/ActivityChart.js";
@@ -147,7 +147,7 @@ export function Project({
   if (resources === null || project === null) {
     return (
       <div className="page measure">
-        <span className="dim">Loading</span>
+        <span className="text-ink-2">Loading</span>
       </div>
     );
   }
@@ -225,11 +225,11 @@ export function Project({
           </div>
 
           {selected === undefined ? (
-            <p className="dim" style={{ margin: 0, fontSize: 13 }}>
+            <p className="panel-body text-ink-2">
               Nothing to chart until this project has a database.
             </p>
           ) : (
-            <>
+            <div className="panel-body">
               <ActivityChart
                 samples={samples[selected.id] ?? []}
                 windowMs={WINDOW_MS}
@@ -239,7 +239,7 @@ export function Project({
                 and kept nowhere else. Nothing writes a metrics history to your
                 disk, so closing this tab starts the chart over.
               </p>
-            </>
+            </div>
           )}
         </section>
 
@@ -258,8 +258,9 @@ export function Project({
             </div>
 
             {resources.length === 0 ? (
-              <p className="dim" style={{ margin: 0, fontSize: 13 }}>
-                A project with no database has nothing to connect to yet.
+              <p className="panel-body text-ink-2">
+                This project has no database. Add one to get a connection
+                string.
               </p>
             ) : (
               <div className="db-list">
@@ -374,23 +375,18 @@ function StatStrip({
     free === null ? ["--", undefined] : splitBytes(free.freeBytes);
   return (
     <>
-      <div className="tiles">
-        <Tile hue="sage" label="Services" value={String(totals.databases)} />
-        <Tile
-          hue="iris"
+      <div className="readouts">
+        <Readout label="Services" value={String(totals.databases)} />
+        <Readout
           label="Awake"
           value={String(totals.awake)}
           of={`of ${totals.databases}`}
         />
-        <Tile hue="honey" label="Data on disk" value={disk} of={diskUnit} />
-        <Tile
-          hue="plain"
-          label="Connections"
-          value={String(totals.connections)}
-        />
-        <Tile hue="rose" label="Disk free" value={freeVal} of={freeUnit} />
+        <Readout label="Data on disk" value={disk} of={diskUnit} />
+        <Readout label="Connections" value={String(totals.connections)} />
+        <Readout label="Disk free" value={freeVal} of={freeUnit} />
       </div>
-      <p className="tiles-note">
+      <p className="hint-text">
         Read from this machine, right now. Size comes from a running database; a
         sleeping one reports the last figure the daemon saw, because waking it
         to answer would defeat the point.
@@ -399,43 +395,31 @@ function StatStrip({
   );
 }
 
-// formatBytes renders "132 MB"; the tile sets the figure in the display face
-// and the unit in the quiet one, so the string splits at its only space.
+// formatBytes renders "132 MB"; a readout sets the figure large and the unit
+// small beside it, so the string splits at its only space.
 function splitBytes(bytes: number): [string, string | undefined] {
   const parts = formatBytes(bytes).split(" ");
   return [parts[0] ?? "--", parts[1]];
 }
 
-// Written out as whole literals so the class audit can see every one.
-const TILE_CLASS = {
-  sage: "tile tile-sage",
-  iris: "tile tile-iris",
-  honey: "tile tile-honey",
-  rose: "tile tile-rose",
-  plain: "tile tile-plain",
-} as const;
-
-function Tile({
-  hue,
+// One figure read off the machine: its label in mono capitals above it. No
+// colour, because a count is not a state.
+function Readout({
   label,
   value,
   of,
 }: {
-  hue: keyof typeof TILE_CLASS;
   label: string;
   value: string;
   of?: string;
 }) {
   return (
-    <div className={TILE_CLASS[hue]}>
-      <div className="tile-label">
-        <i aria-hidden="true" />
-        {label}
-      </div>
-      <div className="tile-value">
+    <div className="readout">
+      <span className="readout-label">{label}</span>
+      <span className="readout-value">
         {value}
         {of !== undefined && <span className="of">{of}</span>}
-      </div>
+      </span>
     </div>
   );
 }
@@ -495,10 +479,30 @@ function DatabaseRow({
   return (
     <div className="db-row">
       <div className="db-row-main">
+        {/* The lamp leads, then the name, then the word for the state. */}
+        <State state={resource.state} hideLabel />
         <a className="db-name" href={`${base}/tables`}>
           {resource.name}
         </a>
-        <State state={resource.state} />
+        <span className={`state ${stateClass(resource.state)}`}>
+          {stateLabel(resource.state)}
+        </span>
+        {/* No wake control on an undeployed record: there is no code to
+            start, and a button that cannot succeed promises something that
+            is not there. Compared as string because 'undeployed' joins
+            core's ResourceState with the record-before-code work
+            (docs/superpowers/specs/2026-08-13-record-before-code-design.md);
+            Studio renders it correctly either way. */}
+        {(resource.state as string) !== "undeployed" && (
+          <Button
+            size="small"
+            onClick={() => act(resource.state === "running" ? "sleep" : "wake")}
+            disabled={busy !== null}
+          >
+            {busy !== null && <span className="spinner" />}
+            {resource.state === "running" ? "Sleep" : "Wake"}
+          </Button>
+        )}
       </div>
 
       <div className="db-row-meta">
@@ -508,24 +512,6 @@ function DatabaseRow({
           {(stats.connectionCount ?? 0) === 1 ? "" : "s"}
         </span>
         <span>Last active {formatSince(stats.lastActiveAt)}</span>
-        {/* No wake affordance on an undeployed record: there is no code to
-            start, and a button that cannot succeed advertises a capability
-            that does not exist. Compared as string because 'undeployed'
-            joins core's ResourceState with the record-before-code work
-            (docs/superpowers/specs/2026-08-13-record-before-code-design.md);
-            Studio renders it correctly either way. */}
-        {(resource.state as string) !== "undeployed" && (
-          <Button
-            size="small"
-            variant="ghost"
-            style={{ marginLeft: "auto" }}
-            onClick={() => act(resource.state === "running" ? "sleep" : "wake")}
-            disabled={busy !== null}
-          >
-            {busy !== null && <span className="spinner" />}
-            {resource.state === "running" ? "Sleep" : "Wake"}
-          </Button>
-        )}
       </div>
 
       {actionError !== null && (
@@ -669,7 +655,7 @@ function DestroyProject({
               </Button>
               <Button
                 size="small"
-                variant="danger"
+                variant="danger-solid"
                 disabled={typed !== name || busy}
                 onClick={destroy}
               >

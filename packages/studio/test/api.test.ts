@@ -208,3 +208,167 @@ test('a network failure (fetch throws) becomes code unreachable', async () => {
     }
   )
 })
+
+// --- accounts (ADR 0026) ----------------------------------------------------
+
+test('signIn posts the email and password to /identity/sign-in/email', async () => {
+  const calls = installFakeFetch(() => jsonResponse(200, { ok: true }))
+  await api.signIn('ada@acme.test', 'a long enough password')
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0]?.url, '/identity/sign-in/email')
+  assert.equal(calls[0]?.method, 'POST')
+  assert.deepEqual(calls[0]?.body, { email: 'ada@acme.test', password: 'a long enough password' })
+})
+
+test('a wrong account password belongs to the form, and does not end the session view', async () => {
+  let dropped = 0
+  const off = api.onUnauthorized(() => {
+    dropped += 1
+  })
+  installFakeFetch(() => jsonResponse(401, { error: { code: 'unauthorized', message: 'invalid credentials' } }))
+  await assert.rejects(api.signIn('ada@acme.test', 'wrong wrong wrong'), (err: unknown) => err instanceof api.ApiError && err.message === 'invalid credentials')
+  off()
+  assert.equal(dropped, 0)
+})
+
+test('session passes through who is signed in, when the daemon says', async () => {
+  installFakeFetch(() => jsonResponse(200, { authenticated: true, who: { kind: 'account', name: 'Ada Admin', email: 'ada@acme.test', isAdmin: true, role: 'admin' }, org: { name: 'Acme' } }))
+  const result = await api.session()
+  assert.deepEqual(result.who, { kind: 'account', name: 'Ada Admin', email: 'ada@acme.test', isAdmin: true, role: 'admin' })
+})
+
+test('describeWho says who is signed in, in words', () => {
+  assert.equal(api.describeWho(undefined), null)
+  assert.equal(api.describeWho({ kind: 'box-owner' }), 'Signed in with the box password')
+  assert.equal(api.describeWho({ kind: 'account', name: 'Ada Admin', email: 'ada@acme.test', isAdmin: true, role: 'admin' }), 'Ada Admin')
+  assert.equal(api.describeWho({ kind: 'account', name: '', email: 'ada@acme.test', isAdmin: true, role: 'admin' }), 'ada@acme.test')
+})
+
+// --- people (ADR 0026, Phase C) ---------------------------------------------
+
+test('the people calls use the routes the daemon documents', async () => {
+  const calls = installFakeFetch(() => jsonResponse(200, { people: [], link: { url: 'x', expiresAt: 'y' }, ok: true }))
+  await api.listPeople()
+  await api.addPerson('Dana Reyes', 'dana@acme.test')
+  await api.setPersonAdmin('p 1', true)
+  await api.setPersonCliAccess('p 1', false)
+  await api.resetPersonPassword('p 1')
+  await api.removePerson('p 1')
+  await api.setPasswordFromLink('tok', 'a long enough password')
+  assert.deepEqual(
+    calls.map((c) => [c.method, c.url, c.body]),
+    [
+      ['GET', '/v1/people', undefined],
+      ['POST', '/v1/people', { name: 'Dana Reyes', email: 'dana@acme.test' }],
+      ['POST', '/v1/people/p%201/admin', { admin: true }],
+      ['POST', '/v1/people/p%201/cli-access', { enabled: false }],
+      ['POST', '/v1/people/p%201/reset-password', {}],
+      ['DELETE', '/v1/people/p%201', undefined],
+      ['POST', '/identity/set-password', { token: 'tok', password: 'a long enough password' }],
+    ]
+  )
+})
+
+test('a refused set-password link belongs to that page, and does not end a session view', async () => {
+  let dropped = 0
+  const off = api.onUnauthorized(() => {
+    dropped += 1
+  })
+  installFakeFetch(() => jsonResponse(401, { error: { code: 'unauthorized', message: 'this link is not valid' } }))
+  await assert.rejects(api.setPasswordFromLink('tok', 'a long enough password'))
+  off()
+  assert.equal(dropped, 0)
+})
+
+test('landingFor sends each kind of person to the right place', () => {
+  assert.equal(api.landingFor(undefined), 'studio', 'a box with no accounts is Studio, as always')
+  assert.equal(api.landingFor({ kind: 'box-owner' }), 'studio')
+  assert.equal(api.landingFor({ kind: 'account', name: 'A', email: 'a@x', isAdmin: true, role: 'admin' }), 'studio')
+  assert.equal(api.landingFor({ kind: 'account', name: 'S', email: 's@x', isAdmin: false, role: 'developer' }), 'studio')
+  assert.equal(api.landingFor({ kind: 'account', name: 'D', email: 'd@x', isAdmin: false, role: 'member' }), 'member')
+  assert.equal(api.landingFor({ kind: 'account', name: 'N', email: 'n@x', isAdmin: false, role: null }), 'member')
+})
+
+test('mayManagePeople is true for the box owner and admins on a box with accounts, and nobody else', () => {
+  assert.equal(api.mayManagePeople(undefined), false, 'a box with no accounts has no People screen')
+  assert.equal(api.mayManagePeople({ kind: 'box-owner' }), true)
+  assert.equal(api.mayManagePeople({ kind: 'account', name: 'A', email: 'a@x', isAdmin: true, role: 'admin' }), true)
+  assert.equal(api.mayManagePeople({ kind: 'account', name: 'S', email: 's@x', isAdmin: false, role: 'developer' }), false)
+})
+
+test('the access calls use the routes the daemon documents', async () => {
+  const calls = installFakeFetch(() => jsonResponse(200, { changes: [], permissions: [] }))
+  const assignment = api.defaultsFor('viewer')
+  await api.getPersonAccess('p 1')
+  await api.setPersonAccess('p 1', assignment)
+  await api.previewAccess(assignment)
+  await api.myAccess()
+  await api.listAccessChanges()
+  assert.deepEqual(
+    calls.map((c) => [c.method, c.url, c.body]),
+    [
+      ['GET', '/v1/people/p%201/access', undefined],
+      ['POST', '/v1/people/p%201/access', assignment],
+      ['POST', '/v1/people/access/preview', assignment],
+      ['GET', '/v1/access', undefined],
+      ['GET', '/v1/people/changes', undefined],
+    ]
+  )
+})
+
+test('defaultsFor starts a developer as today\'s developer, a viewer reading everything, and a member with nothing', () => {
+  assert.deepEqual(api.defaultsFor('developer'), { role: 'developer', projects: 'all', secrets: true, runsCode: true, createProjects: true })
+  assert.deepEqual(api.defaultsFor('viewer'), { role: 'viewer', projects: 'all', secrets: false, runsCode: false, createProjects: false })
+  assert.deepEqual(api.defaultsFor('member'), { role: 'member', projects: [], secrets: false, runsCode: false, createProjects: false })
+})
+
+test('isTrustedWithTheBox is true for an admin and for a developer with either switch on, and for nobody else', () => {
+  const dev = api.defaultsFor('developer')
+  assert.equal(api.isTrustedWithTheBox({ role: 'admin', assignment: null }), true)
+  assert.equal(api.isTrustedWithTheBox({ role: 'developer', assignment: dev }), true)
+  assert.equal(api.isTrustedWithTheBox({ role: 'developer', assignment: { ...dev, secrets: false } }), true)
+  assert.equal(api.isTrustedWithTheBox({ role: 'developer', assignment: { ...dev, secrets: false, runsCode: false } }), false)
+  assert.equal(api.isTrustedWithTheBox({ role: 'viewer', assignment: api.defaultsFor('viewer') }), false)
+  assert.equal(api.isTrustedWithTheBox({ role: 'member', assignment: api.defaultsFor('member') }), false)
+})
+
+test('a viewer lands in Studio', () => {
+  assert.equal(api.landingFor({ kind: 'account', name: 'V', email: 'v@x', isAdmin: false, role: 'viewer' }), 'studio')
+})
+
+test('describeChange says a row of the record as a sentence', () => {
+  const row = { at: '', by: '', byName: 'Ada', about: '', aboutName: 'Sam', before: '', after: '' }
+  assert.equal(api.describeChange({ ...row, what: 'added' }), 'Ada added Sam')
+  assert.equal(api.describeChange({ ...row, what: 'removed' }), 'Ada removed Sam')
+  assert.equal(api.describeChange({ ...row, what: 'password-reset' }), "Ada reset Sam's password")
+  assert.equal(api.describeChange({ ...row, what: 'admin', after: 'Everything' }), 'Ada made Sam an admin')
+  assert.equal(api.describeChange({ ...row, what: 'admin', after: 'No Studio access' }), 'Ada unmade Sam as an admin')
+  assert.equal(api.describeChange({ ...row, what: 'access' }), "Ada changed Sam's access")
+})
+
+// Found by using it: on a box with no hostname configured the daemon builds
+// links on http://127.0.0.1, which is no use to a person on another machine.
+// The admin's own browser is, by definition, on an address that reaches the
+// box, so the page shows the link on that.
+test('linkOnThisOrigin moves a one-time link onto the address the admin is using', () => {
+  assert.equal(
+    api.linkOnThisOrigin('http://127.0.0.1:7432/#/set-password/tok_en-1', 'https://hobby.acme.test'),
+    'https://hobby.acme.test/#/set-password/tok_en-1'
+  )
+  assert.equal(
+    api.linkOnThisOrigin('https://hobby.acme.test/#/set-password/tok', 'https://hobby.acme.test'),
+    'https://hobby.acme.test/#/set-password/tok'
+  )
+})
+
+test('linkOnThisOrigin leaves alone anything that is not a set-password link', () => {
+  assert.equal(api.linkOnThisOrigin('not a url', 'https://hobby.acme.test'), 'not a url')
+  assert.equal(api.linkOnThisOrigin('https://evil.test/#/elsewhere/tok', 'https://hobby.acme.test'), 'https://evil.test/#/elsewhere/tok')
+})
+
+test('mayManageAdmins is true only for an admin signed in with their own account', () => {
+  assert.equal(api.mayManageAdmins(undefined), false)
+  assert.equal(api.mayManageAdmins({ kind: 'box-owner' }), false, 'the box password cannot mint an admin over the network')
+  assert.equal(api.mayManageAdmins({ kind: 'account', name: 'A', email: 'a@x', isAdmin: true, role: 'admin' }), true)
+  assert.equal(api.mayManageAdmins({ kind: 'account', name: 'S', email: 's@x', isAdmin: false, role: 'developer' }), false)
+})

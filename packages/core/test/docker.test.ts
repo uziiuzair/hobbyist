@@ -46,8 +46,10 @@ function sampleSpec(): ContainerSpec {
 
 test('ensureCreated issues docker create with the exact expected argv when absent', async () => {
   const calls: RecordedCall[] = []
-  const exec: ExecFn = async (cmd, args) => {
+  let createEnv: Record<string, string> | undefined
+  const exec: ExecFn = async (cmd, args, opts) => {
     calls.push({ cmd, args })
+    if (args[0] === 'create') createEnv = opts?.env
     if (args[0] === 'inspect') {
       throw notFoundError('Error: No such object: hobby-blog-primary')
     }
@@ -72,8 +74,11 @@ test('ensureCreated issues docker create with the exact expected argv when absen
       'create',
       '--name',
       'hobby-blog-primary',
+      // By name only. The value travels in the docker client's environment
+      // (asserted below), never on argv, where `ps` would show the superuser
+      // password to every local user.
       '-e',
-      'POSTGRES_PASSWORD=secret',
+      'POSTGRES_PASSWORD',
       // With an explicit loopback bind address, never a bare
       // "15432:5432": that shorthand means 0.0.0.0 and publishes the
       // database on every interface, reachable by anyone who can route to
@@ -90,6 +95,35 @@ test('ensureCreated issues docker create with the exact expected argv when absen
       'postgres:18-alpine',
     ],
   })
+  assert.deepEqual(createEnv, { POSTGRES_PASSWORD: 'secret' })
+  assert.ok(!calls.some((call) => call.args.some((arg) => arg.includes('secret'))), 'no secret on any argv')
+})
+
+test('a container variable the docker client reads for itself stays on argv', async () => {
+  let createArgs: string[] = []
+  let createEnv: Record<string, string> | undefined
+  const exec: ExecFn = async (_cmd, args, opts) => {
+    if (args[0] === 'inspect') {
+      throw notFoundError('Error: No such object: hobby-blog-primary')
+    }
+    if (args[0] === 'create') {
+      createArgs = args
+      createEnv = opts?.env
+    }
+    return { stdout: '[{}]\n', stderr: '' }
+  }
+
+  const runtime = createDockerRuntime(exec)
+  await runtime.ensureCreated({
+    ...sampleSpec(),
+    env: { PATH: '/app/bin', DOCKER_HOST: 'tcp://elsewhere:2375', API_KEY: 'k' },
+  })
+
+  // Putting these in the client's environment would repoint the client.
+  assert.ok(createArgs.includes('PATH=/app/bin'))
+  assert.ok(createArgs.includes('DOCKER_HOST=tcp://elsewhere:2375'))
+  assert.ok(createArgs.includes('API_KEY') && !createArgs.includes('API_KEY=k'))
+  assert.deepEqual(createEnv, { API_KEY: 'k' })
 })
 
 test('ensureCreated publishes every port on loopback unless the spec names an address', async () => {
@@ -732,4 +766,159 @@ test('ensureCreated passes spec.command after the image, one argv entry each, an
     'shared_buffers=256MB',
   ])
   assert.equal(creates[1]!.at(-1), 'postgres:18-alpine')
+})
+
+// Freeze and thaw. The messages docker returns below were read off a real
+// daemon (Docker 29.4.0, 2026-12-02), not written from memory.
+
+const CONTAINER_ID = '9a5f81a0106dad504b11de0540a850acaf31056035189ebdc97072929e49ab26'
+
+test('inspect reports a paused container as running and paused', async () => {
+  const exec: ExecFn = async () => ({
+    stdout: JSON.stringify([{ State: { Status: 'paused', Running: true, Paused: true, ExitCode: 0 } }]),
+    stderr: '',
+  })
+  const status = await createDockerRuntime(exec).inspect('hobby-blog-web')
+  assert.deepEqual(status, { exists: true, running: true, paused: true, exitCode: 0 })
+})
+
+test('freeze pauses, then reclaims from the first image already on the box, never pulling', async () => {
+  const calls: RecordedCall[] = []
+  const exec: ExecFn = async (cmd, args) => {
+    calls.push({ cmd, args })
+    if (args[0] === 'image') {
+      if (args.at(-1) === 'postgres:18-alpine') throw notFoundError('Error response from daemon: No such image: postgres:18-alpine')
+      return { stdout: 'sha256:abc\n', stderr: '' }
+    }
+    if (args[0] === 'inspect') return { stdout: `${CONTAINER_ID}\n`, stderr: '' }
+    if (args[0] === 'run') return { stdout: 'hobby-reclaim 147746816 1609728\n', stderr: '' }
+    return { stdout: '', stderr: '' }
+  }
+  const result = await createDockerRuntime(exec).freeze!('hobby-blog-web', {
+    reclaimImages: ['postgres:18-alpine', 'hobby/blog-web:1'],
+  })
+
+  assert.deepEqual(calls[0]?.args, ['pause', 'hobby-blog-web'])
+  const run = calls.find((c) => c.args[0] === 'run')!.args
+  assert.deepEqual(run.slice(0, 12), [
+    'run',
+    '--rm',
+    '--pull',
+    'never',
+    '--privileged',
+    '--cgroupns=host',
+    '--network',
+    'none',
+    '-v',
+    '/sys/fs/cgroup:/sys/fs/cgroup',
+    '--entrypoint',
+    'sh',
+  ])
+  assert.equal(run[12], 'hobby/blog-web:1', 'the image that is on the box, not the one that is not')
+  assert.equal(run.at(-1), CONTAINER_ID, 'the container id is an argument, never part of the script')
+  assert.equal(result.reclaimed, true)
+  assert.match(result.detail ?? '', /147746816 bytes resident before, 1609728 after/)
+})
+
+test('freeze with no reclaim image on the box still freezes, and says the memory stayed', async () => {
+  const calls: RecordedCall[] = []
+  const exec: ExecFn = async (cmd, args) => {
+    calls.push({ cmd, args })
+    if (args[0] === 'image') throw notFoundError('Error response from daemon: No such image')
+    return { stdout: '', stderr: '' }
+  }
+  const result = await createDockerRuntime(exec).freeze!('hobby-blog-web', { reclaimImages: ['postgres:18-alpine'] })
+
+  assert.deepEqual(calls[0]?.args, ['pause', 'hobby-blog-web'])
+  assert.equal(calls.some((c) => c.args[0] === 'run'), false)
+  assert.deepEqual(result, { reclaimed: false, detail: 'no reclaim image is present on this box' })
+})
+
+test('a reclaim that fails does not fail the freeze', async () => {
+  const exec: ExecFn = async (_cmd, args) => {
+    if (args[0] === 'image') return { stdout: 'sha256:abc\n', stderr: '' }
+    if (args[0] === 'inspect') return { stdout: `${CONTAINER_ID}\n`, stderr: '' }
+    if (args[0] === 'run') throw notFoundError('docker: Error response from daemon: privileged mode is not allowed')
+    return { stdout: '', stderr: '' }
+  }
+  const result = await createDockerRuntime(exec).freeze!('hobby-blog-web', { reclaimImages: ['postgres:18-alpine'] })
+
+  assert.equal(result.reclaimed, false)
+  assert.match(result.detail ?? '', /privileged mode is not allowed/)
+})
+
+test('a host with no memory.reclaim is reported, not treated as reclaimed', async () => {
+  const exec: ExecFn = async (_cmd, args) => {
+    if (args[0] === 'image') return { stdout: 'sha256:abc\n', stderr: '' }
+    if (args[0] === 'inspect') return { stdout: `${CONTAINER_ID}\n`, stderr: '' }
+    if (args[0] === 'run') return { stdout: 'hobby-reclaim unsupported\n', stderr: '' }
+    return { stdout: '', stderr: '' }
+  }
+  const result = await createDockerRuntime(exec).freeze!('hobby-blog-web', { reclaimImages: ['postgres:18-alpine'] })
+
+  assert.equal(result.reclaimed, false)
+  assert.match(result.detail ?? '', /no memory\.reclaim/)
+})
+
+test('freezing an already frozen container is a success, and one that cannot be paused is not', async () => {
+  const already: ExecFn = async (_cmd, args) => {
+    if (args[0] === 'pause') throw notFoundError(`Error response from daemon: Container ${CONTAINER_ID} is already paused`)
+    return { stdout: '', stderr: '' }
+  }
+  assert.equal((await createDockerRuntime(already).freeze!('hobby-blog-web')).reclaimed, false)
+
+  const stopped: ExecFn = async () => {
+    throw notFoundError(`Error response from daemon: Container ${CONTAINER_ID} is not running`)
+  }
+  await assert.rejects(createDockerRuntime(stopped).freeze!('hobby-blog-web'), /docker pause failed/)
+})
+
+test('thaw unpauses, treats a container that is not paused as thawed, and refuses one that is not running', async () => {
+  const calls: RecordedCall[] = []
+  const ok: ExecFn = async (cmd, args) => {
+    calls.push({ cmd, args })
+    return { stdout: '', stderr: '' }
+  }
+  await createDockerRuntime(ok).thaw!('hobby-blog-web')
+  assert.deepEqual(calls.map((c) => c.args), [['unpause', 'hobby-blog-web']])
+
+  const notPaused = (running: boolean): ExecFn => async (_cmd, args) => {
+    if (args[0] === 'unpause') throw notFoundError(`Error response from daemon: Container ${CONTAINER_ID} is not paused`)
+    return { stdout: JSON.stringify([{ State: { Running: running, Paused: false, ExitCode: 0 } }]), stderr: '' }
+  }
+  await createDockerRuntime(notPaused(true)).thaw!('hobby-blog-web')
+  await assert.rejects(createDockerRuntime(notPaused(false)).thaw!('hobby-blog-web'), /docker unpause failed/)
+})
+
+test('remove stops a paused container and removes it again, since docker refuses to remove one', async () => {
+  const calls: RecordedCall[] = []
+  let refused = false
+  const exec: ExecFn = async (cmd, args) => {
+    calls.push({ cmd, args })
+    if (args[0] === 'rm' && !refused) {
+      refused = true
+      throw notFoundError(
+        'Error response from daemon: cannot remove container "hobby-blog-web": container is paused and must be unpaused first'
+      )
+    }
+    return { stdout: '', stderr: '' }
+  }
+  await createDockerRuntime(exec).remove('hobby-blog-web')
+
+  assert.deepEqual(calls.map((c) => c.args), [
+    ['rm', 'hobby-blog-web'],
+    ['stop', '-t', '10', 'hobby-blog-web'],
+    ['rm', 'hobby-blog-web'],
+  ])
+})
+
+test('the fake runtime refuses to start a frozen container, as docker does', async () => {
+  const runtime = createFakeRuntime()
+  await runtime.ensureCreated(sampleSpec())
+  await runtime.start('hobby-blog-primary')
+  await runtime.freeze('hobby-blog-primary')
+
+  await assert.rejects(runtime.start('hobby-blog-primary'), /docker start failed/)
+  await runtime.thaw('hobby-blog-primary')
+  assert.deepEqual(await runtime.inspect('hobby-blog-primary'), { exists: true, running: true, paused: false, exitCode: null })
 })

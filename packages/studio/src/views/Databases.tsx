@@ -29,6 +29,8 @@ export function Databases({ projectName }: { projectName: string }) {
     {
       key: "name",
       header: "Name",
+      // A name the box gave is a reading, so it is set in mono.
+      className: "font-mono text-data font-medium",
       cell: (row) => row.name,
     },
     {
@@ -39,13 +41,13 @@ export function Databases({ projectName }: { projectName: string }) {
     {
       key: "size",
       header: "Size",
-      className: "tabular-nums",
+      className: "font-mono text-data tabular-nums text-right",
       cell: (row) => formatBytes(readStats(row).sizeBytes),
     },
     {
       key: "connections",
       header: "Connections",
-      className: "tabular-nums",
+      className: "font-mono text-data tabular-nums text-right",
       // A sleeping database has no server to count against, which is a
       // different fact from zero clients being attached to a running one.
       cell: (row) =>

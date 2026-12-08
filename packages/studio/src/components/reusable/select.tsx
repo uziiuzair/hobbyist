@@ -100,25 +100,24 @@ export const Select = <T,>(props: SelectProps<T>) => {
           // Select Sizing. Mirrors theme.css's own .select and .select-sm:
           // a full width form field, or an auto width control in a toolbar.
           size == "small"
-            ? "w-auto py-1 px-2 text-xs gap-1.5"
-            : "w-full py-2 px-3 text-sm gap-2",
+            ? "w-auto h-6 px-2 text-xs gap-1.5"
+            : "w-full h-7 px-2 text-sm gap-2",
 
           // Select Surface
           invalid
-            ? "border-danger bg-surface-2 text-ink"
-            : "border-line-strong bg-surface-2 text-ink hover:bg-surface-3",
+            ? "border-danger bg-ground text-ink"
+            : "border-line-control bg-ground text-ink hover:border-ink-2",
 
-          // Select Open and Focus. The accent line is the same signal every
-          // other focused control in theme.css uses, so a focused select does
-          // not invent a second one.
-          "data-open:border-accent-line focus:border-accent-line focus:outline-none",
+          // Select Open. The focus ring is the global one, so an open
+          // select only needs to hold its hovered edge.
+          "data-open:border-ink-2",
 
           // Select Defaults. `group` is load-bearing: the chevron rotates off
           // the trigger's own data-open, and without it the arrow never turns.
-          "group inline-flex items-center justify-between rounded-sm border",
+          "group inline-flex items-center justify-between rounded-control border",
           "font-sans cursor-pointer whitespace-nowrap text-left",
-          "data-disabled:opacity-50 data-disabled:cursor-not-allowed",
-          "transition-all ease-in",
+          "data-disabled:border-line data-disabled:text-ink-3 data-disabled:cursor-not-allowed",
+          "transition-colors duration-[120ms]",
 
           // Extended CSS
           className,
@@ -133,7 +132,7 @@ export const Select = <T,>(props: SelectProps<T>) => {
 
         <ChevronDownIcon
           className={cn(
-            "shrink-0 text-ink-3 transition-transform ease-in",
+            "shrink-0 text-ink-2 transition-transform duration-[120ms]",
             "group-data-open:rotate-180",
             size == "small" ? "size-3.5" : "size-4",
           )}
@@ -144,20 +143,14 @@ export const Select = <T,>(props: SelectProps<T>) => {
         transition
         anchor={`bottom ${align}`}
         className={cn(
-          // Select Menu. The same floating treatment .switcher-menu already
-          // uses, so the two popovers in the interface are one thing seen
-          // twice: translucent surface over blur, the stronger line, and the
-          // pop shadow, which has its own light theme value.
-          "z-40 w-(--button-width) min-w-40 max-h-[340px] overflow-y-auto",
-          "rounded-card border border-line-strong bg-surface-2/90 p-1",
-          "backdrop-blur-[20px] shadow-[var(--shadow-pop)]",
-          "[--anchor-gap:6px] focus:outline-none",
+          // Select Menu. Every menu in the interface is this one thing:
+          // a raised surface, the stronger line, and the pop shadow.
+          "z-30 w-(--button-width) min-w-40 max-h-[340px] overflow-y-auto",
+          "rounded-panel border border-line-strong bg-surface-raised p-1",
+          "shadow-pop [--anchor-gap:4px] focus:outline-none",
 
-          // Select Menu Motion. Scale and fade from the trigger it belongs
-          // to, so the list reads as opening out of the control rather than
-          // arriving from nowhere.
-          "origin-top transition duration-100 ease-out",
-          "data-closed:scale-95 data-closed:opacity-0",
+          // Select Menu Motion. A fade, and nothing else.
+          "transition duration-[180ms] ease-out data-closed:opacity-0",
 
           // Extended CSS
           optionsClassName,
@@ -169,14 +162,14 @@ export const Select = <T,>(props: SelectProps<T>) => {
             value={option.value}
             disabled={option.disabled}
             className={cn(
-              "group flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5",
-              "cursor-pointer text-sm text-ink-2 select-none",
+              "group flex min-h-7 w-full items-center gap-2 rounded-mark px-2 py-1",
+              "cursor-pointer text-sm text-ink select-none",
               // Focus is keyboard and pointer both, which is why the hover
               // tint is bound to data-focus rather than :hover: arrowing down
               // the list has to look like moving through it.
-              "data-focus:bg-surface-3 data-focus:text-ink",
-              "data-selected:text-ink",
-              "data-disabled:opacity-50 data-disabled:cursor-not-allowed",
+              "data-focus:bg-surface-hover",
+              "data-selected:font-semibold",
+              "data-disabled:text-ink-3 data-disabled:cursor-not-allowed",
             )}
           >
             {option.icon}
@@ -184,7 +177,7 @@ export const Select = <T,>(props: SelectProps<T>) => {
             <span className="flex min-w-0 flex-col">
               <span className="truncate">{option.label}</span>
               {option.description !== undefined && (
-                <span className="truncate text-xs text-ink-3">
+                <span className="truncate text-xs text-ink-2">
                   {option.description}
                 </span>
               )}
@@ -195,7 +188,7 @@ export const Select = <T,>(props: SelectProps<T>) => {
                 moves down the list. */}
             <CheckIcon
               aria-hidden="true"
-              className="ml-auto size-4 shrink-0 text-accent opacity-0 group-data-selected:opacity-100"
+              className="ml-auto size-4 shrink-0 text-ink opacity-0 group-data-selected:opacity-100"
             />
           </ListboxOption>
         ))}

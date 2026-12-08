@@ -121,7 +121,26 @@ import { removeStrayAppContainer } from '@hobby.sh/app'
 import type { Resource, ResourceState } from '@hobby.sh/core'
 import type { DaemonContext } from './context.js'
 
-export type ObservedBucket = 'missing' | 'stopped' | 'booting' | 'ready'
+// `frozen` is a fifth observation, added with freeze and thaw (stopApp,
+// packages/app/src/app.ts): the container is paused. Docker reports it as
+// running, so without its own bucket a frozen app would be probed, found
+// `booting` or `ready`, and relabeled `starting` or `running` on every daemon
+// start, which is a sleeping app shown as awake and never slept again, since
+// freezing a frozen container changes nothing. It is the same claim
+// `sleeping` makes, "not serving, cheap to wake", so:
+//
+//   recorded                               | frozen
+//   ---------------------------------------|---------
+//   sleeping, stopping, running, starting  | sleeping
+//   creating, failed                       | failed
+//
+// `running` and `starting` map to `sleeping` because both are a daemon that
+// died beside a freeze or a thaw: just after pausing and before writing
+// `sleeping`, or just before unpausing. Either way the container is asleep
+// now and the next wake thaws it. `creating` and `failed` stay failed: a
+// paused container was never proven to serve in the first, and something
+// already went wrong in the second.
+export type ObservedBucket = 'missing' | 'stopped' | 'frozen' | 'booting' | 'ready'
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
@@ -136,6 +155,7 @@ export function correctedState(recorded: ResourceState, bucket: ObservedBucket):
   if (bucket === 'ready') return 'running'
   if (bucket === 'booting') return 'starting'
   if (bucket === 'missing') return 'failed'
+  if (bucket === 'frozen') return recorded === 'creating' || recorded === 'failed' ? 'failed' : 'sleeping'
   return recorded === 'sleeping' || recorded === 'stopping' ? 'sleeping' : 'failed'
 }
 
@@ -274,6 +294,11 @@ export async function reconcile(ctx: DaemonContext, opts: ReconcileOptions = {})
       bucket = 'missing'
     } else if (!status.running) {
       bucket = 'stopped'
+    } else if (status.paused === true) {
+      // Before the probe, not after: a frozen app's published port still
+      // accepts a connection (docker's port proxy holds it), so the probe
+      // would call it ready.
+      bucket = 'frozen'
     } else {
       bucket = (await isReady(resource)) ? 'ready' : 'booting'
     }
