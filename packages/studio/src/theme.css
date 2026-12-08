@@ -588,11 +588,14 @@ button {
   z-index: 10;
 }
 
-/* The column every page shares. Content is left aligned: the breadcrumb, the
-   title and the first column of every table start on one line. */
+/* The column every page shares, the same one reusable/wrapper.tsx draws.
+   It sits in the middle of the space beside the rail. Content inside it is
+   left aligned: the breadcrumb, the title and the first column of every
+   table start on one line. */
 .measure {
   width: 100%;
   max-width: 1180px;
+  margin-inline: auto;
   padding-inline: 24px;
   min-width: 0;
 }
