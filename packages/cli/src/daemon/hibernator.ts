@@ -5,7 +5,7 @@
 // one pg_stat_activity guard, calling stopPostgres, lives in startHibernator,
 // the only place in this file that touches real time or a real resource.
 
-import { createStopSignal, guardFor, type ActivityGuardResult, type Resource, type ResourceState } from '@hobby.sh/core'
+import { DEFAULT_FREEZE_STOP_AFTER_SECONDS, createStopSignal, guardFor, type ActivityGuardResult, type Resource, type ResourceState } from '@hobby.sh/core'
 import { boundDatabase, isProjectHeld, type DaemonContext } from './context.js'
 
 export interface ShouldSleepInput {
@@ -114,6 +114,81 @@ function defaultSleepFor(ms: number): Promise<void> {
     // never reaches that exit.
     timer.unref?.()
   })
+}
+
+// The second stage of sleep. A kind whose sleep is not a full stop (today
+// only `app`, which sleeps frozen) declares deepSleep, and a resource of that
+// kind that has been asleep for freezeStopAfterSeconds has it called, once.
+// What that releases is the kind's business; for an app it is the frozen
+// process and its open sockets, which is what lets the app's database sleep.
+//
+// `asleepSince` is this daemon's own memory of when it first saw each such
+// resource asleep, and is the only clock here: the store records no time of
+// sleep. So a daemon restart starts every frozen app's hour again. That errs
+// toward staying frozen longer, never toward stopping early. An entry is
+// `done` once deepSleep has been called, so each sleep costs one runtime
+// round trip, not one per tick, and is dropped when the resource leaves
+// `sleeping`.
+//
+// Exported and handed its clock and its map so the whole thing is testable
+// with no timer.
+export interface AsleepEntry {
+  since: number
+  done: boolean
+}
+
+export async function stopLongFrozen(
+  ctx: DaemonContext,
+  nowMs: number,
+  asleepSince: Map<string, AsleepEntry>
+): Promise<void> {
+  const threshold =
+    ctx.config.freezeStopAfterSeconds === undefined ? DEFAULT_FREEZE_STOP_AFTER_SECONDS : ctx.config.freezeStopAfterSeconds
+  const seen = new Set<string>()
+  for (const resource of ctx.store.listResources()) {
+    if (resource.state !== 'sleeping') {
+      continue
+    }
+    const handler = ctx.kinds.get(resource.kind)
+    if (handler.deepSleep === undefined) {
+      continue
+    }
+    seen.add(resource.id)
+    let entry = asleepSince.get(resource.id)
+    if (entry === undefined) {
+      entry = { since: nowMs, done: false }
+      asleepSince.set(resource.id, entry)
+    }
+    if (threshold === null || entry.done || nowMs - entry.since < threshold * 1000) {
+      continue
+    }
+    // The same two reasons tick gives for leaving a resource alone: a
+    // released project is not hobby's, and an operation holding the project
+    // is stopping and starting these containers itself. Neither marks the
+    // entry done, so the next tick tries again.
+    const project = ctx.store.getProject(resource.projectId)
+    if (project?.releasedAt != null || isProjectHeld(ctx, resource.projectId)) {
+      continue
+    }
+    entry.done = true
+    const label = `${project?.name ?? resource.projectId}/${resource.name}`
+    try {
+      if (await handler.deepSleep(ctx, resource)) {
+        console.error(
+          `hibernator: ${label} (${resource.kind}) stopped after ${Math.floor((nowMs - entry.since) / 1000)}s frozen (threshold ${threshold}s); its next wake is a cold start`
+        )
+      }
+    } catch (err) {
+      // Not retried. It is still frozen and still wakes; a stop that fails
+      // every ten seconds for a day is worse than one that failed once.
+      console.error(`hibernator: failed to stop frozen ${label}: ${errorMessage(err)}`)
+    }
+  }
+  for (const id of asleepSince.keys()) {
+    if (!seen.has(id)) {
+      asleepSince.delete(id)
+    }
+  }
 }
 
 // One pass over every resource this daemon knows about. Cheap, in-memory
@@ -272,6 +347,8 @@ export function startHibernator(ctx: DaemonContext, opts: StartHibernatorOptions
     opts.checkActiveQuery ??
     ((resource: Resource): Promise<ActivityGuardResult> => guardFor(ctx.kinds, ctx, resource))
 
+  const asleepSince = new Map<string, AsleepEntry>()
+
   let stopped = false
   // One promise per wait, not one .then() per wait on a promise that stays
   // pending for the life of the daemon. See core's stop-signal.ts.
@@ -304,7 +381,17 @@ export function startHibernator(ctx: DaemonContext, opts: StartHibernatorOptions
       // the next interval should still get a chance to try again. Caught
       // inside the tracked promise itself, not in a try/catch around the
       // await below, so stop()'s await of currentTick also never rejects.
-      currentTick = tick(ctx, now, guard).catch((err: unknown) => {
+      currentTick = (async (): Promise<void> => {
+        // First, and with its own catch: stopping what has been frozen too
+        // long must not be skipped because a sleep decision threw, nor the
+        // other way round.
+        try {
+          await stopLongFrozen(ctx, now(), asleepSince)
+        } catch (err) {
+          console.error(`hibernator: stopping long frozen resources failed: ${errorMessage(err)}`)
+        }
+        await tick(ctx, now, guard)
+      })().catch((err: unknown) => {
         console.error(`hibernator: tick failed: ${errorMessage(err)}`)
       })
       await currentTick

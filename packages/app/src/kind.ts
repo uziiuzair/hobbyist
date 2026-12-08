@@ -3,7 +3,7 @@
 // daemon gains a kind without learning anything about containers.
 
 import type { AppResource, ResourceKindHandler } from '@hobby.sh/core'
-import { destroyApp, probeApp, startApp, stopApp, type AppDeps } from './app.js'
+import { deepSleepApp, destroyApp, probeApp, startApp, stopApp, type AppDeps } from './app.js'
 
 export const appKindHandler: ResourceKindHandler<AppResource> = {
   kind: 'app',
@@ -22,6 +22,11 @@ export const appKindHandler: ResourceKindHandler<AppResource> = {
 
   probe(deps: AppDeps, resource: AppResource): Promise<boolean> {
     return probeApp(deps, resource)
+  },
+
+  // An app sleeps frozen, so it has something left to release.
+  deepSleep(deps: AppDeps, resource: AppResource): Promise<boolean> {
+    return deepSleepApp(deps, resource)
   },
 
   // Deliberately no guard. An HTTP server with no in-flight request has
