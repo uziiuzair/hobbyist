@@ -154,8 +154,12 @@ because the box may have no internet.
   24px. Panels are 16px apart. Panel padding is 12px.
 - A page is: breadcrumbs, the page header, an optional readout strip, then
   panels. In that order, every time.
-- Content is left aligned. Nothing is centred except a modal on the screen,
-  the sign-in panel and the coming soon notice.
+- The page column is 1180px at most and sits in the middle of the space
+  beside the rail, breadcrumbs included, so a wide screen has an even margin
+  on both sides (Uzair, 2026-12-08: a column pinned left "reads as a 2000s
+  website"). The workbench is the exception and runs edge to edge.
+- Inside the column, content is left aligned. No text is centred except in
+  a modal on the screen, the sign-in panel and the coming soon notice.
 - Under 900px the rail becomes one row across the top that scrolls sideways,
   with its group headings hidden. A wide table scrolls inside its panel. The
   page never scrolls sideways.
