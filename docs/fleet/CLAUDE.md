@@ -6,6 +6,12 @@ argues for the folder and is awaiting approval. The design is
 `specs/2026-11-23-mesh-and-membership-design.md`, and the evidence it rests on
 is `research/2026-11-23-mesh-and-membership-prior-art.md`.
 
+| File | What |
+|---|---|
+| `specs/2026-11-23-mesh-and-membership-design.md` | The design, including the F0 gate |
+| `research/2026-11-23-mesh-and-membership-prior-art.md` | Prior art and the evidence behind the choices |
+| `research/2026-12-09-f0-local-results.md` | F0 checks run locally in Docker, per claim, with what the spec must change. Scripts in `scripts/fleet-f0/` |
+
 ## The one thing this capability is for
 
 **Letting whole Hobbyist boxes find each other and agree on who owns what.**
