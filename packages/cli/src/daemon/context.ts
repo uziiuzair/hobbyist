@@ -73,6 +73,11 @@ export interface DaemonContext {
   // listening. reconcile.ts reads the same field for its own readiness
   // probe. Production never sets it and gets pgProbe, a real connection.
   probeFactory?: (config: PostgresConfig) => () => Promise<ProbeOutcome>
+  // The same kind of seam for PgDeps.isHostPortFree: a daemon-level test
+  // whose stand-in Postgres already listens on the host port before the
+  // fake container starts would otherwise read as "another process holds
+  // the port" (issue #56). Production never sets it.
+  isHostPortFree?: (port: number) => Promise<boolean>
   // Set by startDaemon once the queue endpoint is listening, so that creating
   // a project can bind that project's bridge gateway immediately rather than
   // leaving it until the next daemon restart. Optional because a test builds a

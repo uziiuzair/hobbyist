@@ -33,9 +33,10 @@ export interface PgDeps {
   runtime: ComputeRuntime
   paths: Paths
   config: HobbyConfig
-  // Whether a host port is free, asked after a failed start to tell "another
-  // process holds this port" from "not ready yet". Optional; tests inject
-  // an answer, production uses core's isHostPortFree.
+  // Whether a host port is free, asked before a start (a port another
+  // process holds fails the wake at once, issue #56) and after a failed one
+  // to tell "another process holds this port" from "not ready yet".
+  // Optional; tests inject an answer, production uses core's isHostPortFree.
   isHostPortFree?: (port: number) => Promise<boolean>
   // Where "this resource just became usable / stopped being usable" is
   // reported. Optional so a caller building a PgDeps from just
@@ -473,8 +474,39 @@ async function stopAfterFailedStart(deps: PgDeps, config: PostgresConfig): Promi
   return free ? '' : `; host port ${config.hostPort} is held by another process, free it and try again`
 }
 
+// Whether some other process holds the resource's host port before this
+// start (issue #56). Asked first because it is the cheap answer: one bind and
+// close on loopback. Only a held port pays for `inspect`, since a container
+// that is already running holds its own port through docker, and that is not
+// a fault. An inspect that fails proves nothing either way, so it reads as
+// not held and the wake goes ahead exactly as it did before this check.
+//
+// Why before the start rather than only after a failed one
+// (stopAfterFailedStart): with the port held, the readiness probe reaches the
+// other process, which hangs up or answers nonsense, and a hang-up looks the
+// same as docker's published port before postgres listens inside (the #9
+// amendment in docs/proxy/CLAUDE.md). So the probe cannot tell, and the wake
+// waited out the whole wakeTimeoutMs before the client heard anything.
+async function hostPortHeldByAnother(deps: PgDeps, config: PostgresConfig): Promise<boolean> {
+  if (await (deps.isHostPortFree ?? isHostPortFree)(config.hostPort)) {
+    return false
+  }
+  const status = await deps.runtime.inspect(config.containerName).catch(() => null)
+  return status !== null && !status.running
+}
+
 export async function startPostgres(deps: PgDeps, resource: PostgresResource): Promise<void> {
   deps.store.setResourceState(resource.id, 'starting')
+
+  if (await hostPortHeldByAnother(deps, resource.config)) {
+    deps.store.setResourceState(resource.id, 'failed')
+    const label = `${deps.store.getProject(resource.projectId)?.name ?? resource.projectId}/${resource.name}`
+    throw new HobbyError(
+      'wake_failed',
+      `postgres ${label} cannot start: host port ${resource.config.hostPort} is held by another process`,
+      'free it, then `hobby wake` retries it (`lsof -i :' + String(resource.config.hostPort) + '` names the process)'
+    )
+  }
 
   // A `starting` (or, in stopPostgres below, `stopping`) state that outlives
   // the operation that set it is a lie the reconcile and hibernation tasks
