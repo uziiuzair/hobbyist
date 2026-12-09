@@ -1,14 +1,19 @@
 # 0024. A fleet of whole boxes, joined by a mesh and a shared index
 
 Status: PROPOSED
-Date:   2026-11-23
+Date:   2026-11-23, revised 2026-12-09 after review on PR #230
+
+This ADR lands after PR #231. It depends on ADR 0025 (Hobbyist is the
+infrastructure a business runs on, which supersedes ADR 0007) and ADR 0026
+(accounts and one org, with Better Auth in the daemon), both accepted by
+Uzair on 2026-12-02 and both on #231. ADR 0025 hands the question of running
+on more than one node to this ADR.
 
 ## Context
 
-The root `CLAUDE.md` lists "**Kubernetes, clustering, multi-node anything.**
-One box." as out of scope (line 125), and ADR 0007 kept that line binding
-("Each still needs an ADR to reopen", lines 62-65). This is the ADR that
-reopens part of it.
+The root `CLAUDE.md` keeps clustering out of scope, and on #231 it says
+running on more than one node "is a separate question owned by Fahed, in ADR
+0024 (PR #230)". This is that ADR, and it decides only the first step.
 
 The demand is real daily use, which is the bar the out-of-scope list sets.
 Hobbyist runs in production for a design partner whose projects cannot go
@@ -18,12 +23,12 @@ is the box itself.
 
 ADR 0023 (PROPOSED, #225) tried to answer that with a standby pair. The
 review on 2026-11-18 found it could split brain under a partition, and
-changed the target from a pair to a fleet. The review also set an order:
-mesh and membership first, then multi-node Postgres on top of it, then the
-front door, then plugins. This ADR is the first of those, and only the first.
+changed the target from a pair to a fleet. It set an order: mesh and
+membership first, then multi-node Postgres on top of it, then the front door,
+then products. This ADR is the first of those, and only the first.
 
-What a fleet needs before it can hold a standby, a read copy or a second
-front door is two things the code does not have today:
+Before a fleet can hold a standby, a read copy or a second front door, it
+needs two things the code does not have:
 
 - **A private network between boxes.** Today Hobbyist only *notices* a
   Tailscale network (`packages/cli/src/daemon/tailnet.ts`: "Hobbyist never
@@ -34,8 +39,7 @@ front door is two things the code does not have today:
   is one SQLite file per daemon with a single writer
   (`packages/core/src/store.ts`, "Safe today because the daemon is
   single-process"). Two boxes each holding their own file cannot agree on
-  anything, and the code says plainly that concurrent writers would need a
-  real transaction.
+  anything.
 
 The prior art is filed at
 `docs/fleet/research/2026-11-23-mesh-and-membership-prior-art.md`.
@@ -47,81 +51,119 @@ the fleet only adds a shared index.** Each node keeps its own daemon, its own
 SQLite store as the single writer of its own resources, its own proxy, Caddy
 and data directories. Nothing about a project's data leaves the node that
 holds it because of this ADR. Take the fleet away and every node is a normal
-single box again. This is what keeps promise 1 ("you can always leave") and
-promise 2 ("it runs on one box") true: one box stays the default, a fleet is
-opt-in, and a box that never joins one runs no new process at all.
+single box again. One box stays the default, a fleet is opt-in, and a box
+that never joins one runs no new process.
 
-**2. The mesh is a Tailscale-protocol network, coordinated by Headscale.**
-Headscale (BSD-3) with the official Tailscale client (BSD-3) gives NAT
-traversal with relay fallback, pre-auth keys that map onto a join token, and
-a mesh that keeps working while the coordination server is down. Two modes:
+**2. Every fleet has an authority: a small box that holds no projects.** It
+runs the mesh coordinator (Headscale), holds the fleet's signing keys, and is
+the first etcd voter. It is the box `hobby fleet init` runs on, it must have a
+public address and a DNS name the operator controls, and it runs the daemon in
+authority mode: no proxy, no Caddy and no containers. Headscale and etcd run as
+pinned, checksum-verified binaries the daemon supervises, on the authority and
+on data nodes alike. Putting these on a box with no projects means the box
+whose loss stops joins and signing is never also a box whose projects are
+down. Its state is one folder, exported after every membership change and
+every hour, encrypted to a recovery key whose private half the operator keeps
+on no box in the fleet, and copied to every data node. A new box under the same DNS name
+restores it.
 
-- **Hobby runs Headscale** on the node that creates the fleet, as a managed
-  sidecar, the way Caddy is (ADR 0009). This is the default.
-- **Bring your own tailnet**, Headscale or Tailscale's hosted service, which
-  is what `proxyHost: "tailnet"` (ADR 0017) already assumes.
+**3. The mesh is a Tailscale-protocol network, coordinated by Headscale on
+the authority.** Headscale (BSD-3) with the official Tailscale client
+(BSD-3) gives NAT traversal with relay fallback, pre-auth keys that map onto
+a join token, and a mesh that keeps working while the coordinator is down.
+`tailscaled` runs on the host in kernel mode, so Postgres, the proxy and the
+daemon can bind to the mesh address. The operator installs it, through
+`install.sh --fleet`. The daemon runs `tailscale up` once and then only reads
+its status, and never installs anything.
 
-The Tailscale client (`tailscaled`) runs on the host in kernel mode, so
-Postgres, the proxy and the daemon can bind to the mesh address. This
-reverses `tailnet.ts`'s "never manages tailscaled" for fleet nodes only: a
-node that joins a fleet has its `tailscaled` brought up by `hobby fleet
-join`. A box that is not in a fleet is untouched.
+**4. Shared truth lives in etcd, the number of voters is always odd, and a
+vote needs a direct path.** etcd (Apache-2.0) has the primitives needed: a
+linearizable store, leases, watches, transactions that compare on revision,
+and per-user permissions on key ranges. A fleet has one voter (the authority
+alone), three or five, never two or four. A node joins as a non-voter. Two
+data nodes are promoted together, taking the fleet from one voter to three in
+one step of a few seconds, and a voter that leaves is replaced, or the count
+drops to the next odd number. A data node is promoted only with a direct mesh
+path, not a relayed one, to every other voter, so the majority never depends
+on the authority's relay. Voters get peer certificates from a separate CA, so
+nothing but a voter can speak etcd's consensus protocol.
 
-**3. Shared truth lives in etcd, run as a managed sidecar, with three voting
-members.** etcd (Apache-2.0) has exactly the primitives needed: a
-linearizable store, leases, watches, and transactions that compare on
-revision. The first three nodes are voting members and later nodes are
-clients, up to five voters at most. Members talk only over the mesh, with
-TLS from a fleet CA on top.
+**5. The index holds pointers, never data, and nothing in it grants access
+unless the authority signed it.** Who is in the fleet, which certificates are
+revoked, where the voters are and which key the identity node signs with live
+in one **fleet document**, signed with the fleet CA key, with an epoch that
+only goes up. Every node verifies it against the CA it pinned at join, keeps
+the highest epoch it has seen, and ignores anything lower, unsigned or
+deleted. Beside it, etcd holds:
 
-**A fleet needs three voters.** Two boxes plus a **witness**, a small
-third box that runs the mesh client, one etcd member and a daemon holding no
-resources, is the smallest fleet. A two-node fleet without a witness is
-refused, because a two-member etcd loses its majority when either member
-goes, and then nothing can be changed safely.
+- under each node's own prefix: its liveness record (bound to a lease) and
+  the projects it owns, with a term for each
+- fleet-wide project names
 
-**4. The index holds pointers, never data.** etcd holds, and only holds:
+Invites are kept on the authority's own disk, never in etcd.
 
-- the fleet's identity and its CA fingerprint
-- each node's record (name, mesh address, version, role), bound to a lease
-  so a node that stops renewing it drops out of the live set
-- each project name, reserved fleet-wide by create-if-absent
-- each project's owner and a **term**: `{node, term}`
+A non-voting node's etcd user can write only its own prefix and the names.
+A voter takes part in consensus and can write anything into etcd, so a voter
+is trusted with the index's contents, and can corrupt or freeze it. It is not
+trusted with access, because access comes only from the fleet document. The
+term is a number per project that only goes up. Nothing reads it yet. It
+exists now so that multi-node Postgres starts from a record that can already
+fence an old owner.
 
-The term is a number that only goes up, changed only by a transaction that
-compares the previous value. Nothing reads a term yet. It exists now so that
-the multi-node Postgres ADR, which will move ownership between nodes, starts
-from a record that can already fence an old owner.
-
-**5. One project, one owner node, placed by the operator.** `hobby new shop
+**6. One project, one owner node, placed by the operator.** `hobby new shop
 --on node-b` places it. Nothing moves on its own and there is no scheduler.
 The operator places and Hobby obeys, confirmed on 2026-11-23. Moving a
 project between nodes is not in this ADR. It needs the replication that the
 multi-node Postgres ADR designs.
 
-**6. Any node answers for the fleet.** The CLI, Studio and MCP can talk to
-any node. Reads of the index are served from etcd. A change to a project is
-forwarded by the receiving daemon to the owner's daemon over the mesh. So the
-daemon API stays the only control surface, and CLI and MCP parity holds.
+**7. A fleet serves one org, and people are ADR 0026 accounts.** ADR 0026
+gives a box one org or none. A fleet extends that to one org or none per
+fleet. The org's accounts stay in the `identity.db` of the box that had the
+org, which becomes the fleet's identity node. A joining box that brings a
+second org is refused. No identity data is written to the index.
 
-**7. Nodes get their own credential, with a scope.** A node talks to another
-node with a **node credential**, which can call only the fleet endpoints a
-node needs, never the full operator API. This reverses ADR 0018's "There are
-no scopes" for node-to-node traffic only. It answers the review's point that
-a pairing token was full control. Operator tokens are unchanged. People
-inside one organisation, each with their own credential, is the meaning of
-multi-tenancy confirmed on 2026-11-23. It is not built here, and the index
-reserves room for it.
+**8. A person acts on another node through a one-use assertion, never by
+handing over their credential.** The same holds for fleet actions such as
+inviting or removing a node, whose audience is the authority. The credential is the personal token of ADR
+0026's Phase E (the CLI signing in as a person). When a person asks node R to
+change a project owned by node O:
 
-**8. A partition never stops a node serving what it owns.** With one owner
-per project, nothing else can take a project over without an operator act,
-so a node that loses the etcd majority keeps serving its projects and
-refuses only changes to the index (creating, placing or deleting a
-project). This rule is deliberately weaker than what multi-node Postgres
-will need, where an owner that loses its lease must stop, and that ADR
-replaces it for the projects it covers.
+- R sends the person's token to the identity node, with the project and the
+  action. The identity node checks the token, the person's role and their
+  project permissions, live, exactly as ADR 0026 does for a local request.
+- If allowed, the identity node returns a signed assertion naming the person,
+  the action, the project, the owner node O as its only audience, a digest of
+  the request, and an expiry of 30 seconds. It can be used once.
+- R forwards the request and the assertion to O. O checks the signature, that
+  it is the audience, the digest, the expiry and that the assertion is
+  unused, then acts.
 
-**9. Eject is per node.** `hobby eject` on a node gives that node's projects
+The person's token only ever goes to the box they chose to talk to and to the
+identity node. A node that falsely claimed to own a project would receive an
+assertion that works only at itself, for that one request. Removing a person
+takes effect on the next request, since every forwarded change is checked
+live. Nothing is cached.
+
+**9. Node identities are assigned by the authority, and removal revokes
+them.** A joining box proves itself with a one-time invite secret. The
+authority, and only the authority, issues invites and signs certificates. It
+names the node `node-<uuid>`, never reused, and ignores any name the box asks
+for. A node's certificate lets it write its own records and names and read
+the rest, and nothing more: it can never change another node's project or
+create an invite. Removing a node revokes its certificate in a new fleet
+document, deletes its etcd user and deletes it from Headscale, before anything
+else. Leaving does the same once the node has removed its own records. A removed node that comes back cannot reach the index or the
+mesh.
+
+**10. A partition never stops a node serving what it owns.** With one owner
+per project, nothing else can take a project over without an operator act. A
+node that loses the etcd majority keeps serving its projects, and refuses
+only changes to the index: creating, placing or deleting a project. This
+rule is deliberately weaker than what multi-node Postgres will need, where an
+owner that loses its lease must stop. That ADR replaces this rule for the
+projects it covers.
+
+**11. Eject is per node.** `hobby eject` on a node gives that node's projects
 exactly as today. The index holds no data, so leaving needs nothing from it.
 `hobby fleet leave` returns a node to a single box with its projects intact.
 
@@ -129,105 +171,103 @@ exactly as today. The index holds no data, so leaving needs nothing from it.
 
 - **Standbys, read copies, failover.** The multi-node Postgres ADR, which is
   ADR 0023 reworked on top of this one.
-- **Getting public traffic to a live node.** The front door ADR (DNS, floating
-  IP, Caddy upstreams on other nodes, shared certificates).
-- **Plugins, identity, mail, drive,** and the widened scope Uzair set on
-  2026-11-18. The new root `CLAUDE.md` and the ADR that supersedes 0007 come
-  after the first three steps have a shape.
-- **Per-person accounts.** ADR 0026 decides them. See the amendment below.
+- **Getting public traffic to a live node,** and reaching a project by a
+  fleet-wide name. That is the front door ADR. Until then a project is reached
+  at its own node's address, and `hobby connect` says which node that is.
+- **Studio across nodes.** People sign in to Studio on the identity node. A
+  Studio on another node keeps the box owner's password only.
+- **Running the identity node on more than one box.** `identity.db` stays on
+  one node, with a written restore.
 
 ## Alternatives rejected
 
+- **Headscale and the signing key on the first data node.** That box would
+  take mesh joins, signing and its own projects down together, which is what
+  the review found on 2026-12-07.
+- **Letting any node invite or sign.** A node without the signing key could
+  not finish a join, and a compromised node could invite boxes of its own.
+  Found in the review on 2026-12-07 and in a second review on 2026-12-09.
+- **Trusting etcd's permissions alone.** A voter can write anything through
+  consensus, so access has to come from something a voter cannot forge.
+- **Forwarding the person's token to the owner node.** A node that lied about
+  owning a project would collect real credentials. Found in the same review.
+- **Signed identity tokens checked without asking anyone.** They stay valid
+  until they expire, so removing a person would not be immediate, which ADR
+  0026 requires.
 - **Raft embedded in the daemon.** No production-grade Raft exists in
-  TypeScript. Owning a consensus implementation, its fsync, snapshots and
-  membership changes is a project of its own.
+  TypeScript. Owning a consensus implementation is a project of its own.
 - **Postgres as the shared store.** Circular: the store that decides who owns
   Postgres would itself need Postgres failover.
-- **rqlite.** MIT and easy from TypeScript, but no leases and no watches, so
-  liveness would be built on timestamps and clocks. The fallback if etcd
-  proves too heavy to operate.
+- **rqlite.** MIT and easy from TypeScript, but no leases, no watches and no
+  per-user key permissions. The fallback if etcd proves too heavy to operate.
 - **Consul.** BSL 1.1 since August 2023, and far more surface than needed.
 - **Gossip (SWIM, Serf).** Gives "who seems up", which can disagree under a
   partition. etcd leases already give liveness at two to ten nodes.
-- **NetBird.** The runner-up. Its server parts are AGPLv3 since v0.53.0, and
-  it has more components and an identity-provider-centred setup.
+- **NetBird.** The runner-up. Its server parts are AGPLv3 since v0.53.0, with
+  more components and an identity-provider-centred setup.
 - **Plain WireGuard managed by the daemon.** No NAT traversal, so home boxes
-  could only reach public ones. Rebuilding hole punching and relays is what
-  Headscale already is.
+  could only reach public ones.
 - **ZeroTier, Netmaker.** Licence: ZeroTier's controller is source-available
   since 1.16, and Netmaker's `ee` module is still SSPL.
 - **Kubernetes or k3s.** The thing the project exists to not require.
-- **A two-node fleet with no witness.** Either etcd loses its majority with
-  either node, or one node holds all the truth and the fleet is a single
-  point of failure with extra steps.
 
 ## Consequences accepted
 
-- **Two new sidecars on every fleet node,** `tailscaled` and an etcd member,
-  plus Headscale on one node. Their footprint on a 1 GB VPS is not measured
-  yet. The spec's first step is measuring it.
-- **etcd is sensitive to slow disks and slow links.** Cheap VPS disks and
-  relayed links cause leader elections. Timeouts need tuning, and the spec
-  has to show it stays stable on the boxes this project targets.
-- **Losing two of three voters freezes the index** until an operator recovers
-  it from a snapshot. Serving continues (decision 8). The recovery runbook is
-  part of the spec, not an afterthought.
-- **Headscale is a single instance and still 0.x.** While it is down, nodes
-  cannot join and keys cannot change. Traffic continues. Node key expiry is
-  disabled on fleet nodes so an outage cannot drop one.
-- **A witness is a third box to pay for and keep alive,** and it only helps
-  if it sits with a different provider or network from both data nodes.
-- **Hobbyist now manages `tailscaled` on fleet nodes,** which `tailnet.ts`
-  deliberately did not. Doing it badly would break a host's networking, so
-  the spec keeps it to bring-up, health and leave.
+- **A fleet costs one more box,** the authority, from the first day. It is
+  small (the target is 1 vCPU and 512 MB, to be measured) and must sit with
+  a different provider or network from the data nodes to be worth anything.
+- **Two new programs on every data node,** `tailscaled` and, on voters, an
+  etcd member. Their footprint on a 1 GB box is not measured yet. Measuring
+  it is the first step.
+- **A node in a fleet cannot always create or delete a project.** A single
+  box always can. A fleet node can only while the etcd majority is reachable.
+  Serving is never affected, but this is a real step down and is stated in
+  the docs.
+- **Every person's request depends on the identity node.** Accounts live
+  there, so while it is down no person can sign in or act over the network on
+  any node. The box owner (the unix socket, the operator password and legacy
+  tokens) keeps working on every node, for that node's own projects.
+- **Changing a project on another node needs Phase E of ADR 0026.** Until the
+  CLI can sign in as a person, a project is changed on its own node. Listing
+  and status work across the fleet from the start.
+- **etcd is sensitive to slow disks and slow links.** Timeouts need tuning,
+  and the spec has to show it stays stable on the boxes this project targets.
+- **Losing the authority** stops joins, signing and mesh changes until it is
+  restored from an export onto a new box under the same DNS name. Every
+  project keeps working, and so does the index once three voters exist.
+- **A compromised node can squat or redirect a name,** and a compromised
+  voter can corrupt or freeze the whole index. Either is a denial, visible in
+  `hobby fleet status`, and undone by removing the node and repairing names
+  from the project records. Neither can add a node, un-revoke one, gain a
+  person's credential, or change a project.
+- **A compromised identity node controls the fleet,** since it decides every
+  person's access. That is ADR 0026 on one box, extended to every node.
+- **Org admins act on every node,** including a box that was solo before it
+  joined, and a person's token works on every node.
+- **The authority's relay is not a dependency of the index,** but node pairs
+  with only a relayed path lose each other while the authority is down,
+  unless the operator turns on Tailscale's public relays (encrypted, but
+  Tailscale then sees which nodes talk).
+- **Losing the recovery key and every export ends the fleet.** Every node
+  leaves and joins a new one. No project data is affected.
+- **Hobbyist now runs `tailscale up` on fleet nodes,** which `tailnet.ts`
+  deliberately did not. It never edits routes, DNS or firewall rules.
+- **A Mac is a voter only if measured to work,** and a laptop or any box that
+  sleeps should never be one. etcd runs as a binary on the host, so it can
+  bind the mesh address on macOS, but that is confirmed in the first step,
+  not assumed.
 
 ## What would have to change to revisit
 
 - **Retreat** to bring-your-own tailnet only, with no managed Headscale, if
   keeping Headscale current costs more than one fix a month in real use.
-- **Replace etcd with rqlite** if etcd cannot stay stable, without timeouts
-  so long that failover would be meaningless, on the cheapest boxes the
-  design partner runs.
+- **Replace etcd with rqlite** if etcd cannot stay stable on the cheapest
+  boxes the design partner runs without timeouts so long that failover would
+  be meaningless, or if etcd's per-user key permissions do not work as
+  decision 5 needs.
 - **Delete the fleet** if, sixty days after it ships, the design partner is
-  not running a fleet daily. A capability nobody runs is the 40 percent
+  not running a fleet daily. A capability nobody runs is the half-finished
   platform this project guards against.
-- **Reopen decision 5** if operators repeatedly ask for placement to happen
+- **Reopen decision 6** if operators repeatedly ask for placement to happen
   on its own. Automatic placement can sit on top of operator placement. The
   reverse is not true.
-
-## Amendment, 2026-12-07: who is asking follows ADR 0026
-
-Written while this ADR is still PROPOSED. ADR 0026 (accepted 2026-12-02, on
-PR #231, not yet on `main`) gives a box accounts and one org, stored by
-Better Auth in `$HOBBY_HOME/identity.db`, with roles and per-project
-permissions read on every request. Decision 7 above was written before it,
-and is changed as follows.
-
-- **A person is an ADR 0026 account, not an operator token.** The spec's
-  plan to publish operator token hashes to the index (`tokens/`) and to
-  reserve `people/` is withdrawn. The index stays what decision 4 says:
-  nodes, names, owners and terms. No identity data goes into etcd.
-- **A fleet has one org, and its accounts live on one node, the identity
-  node.** A fleet joins boxes that already serve one organisation, so a
-  second org on a joining box is refused at join, the way a clashing project
-  name is. The identity node is the one whose `identity.db` the fleet uses.
-  It is the first node by default.
-- **The other nodes verify a person through the identity node.** A forwarded
-  change carries the person's credential, and the owner checks it, and the
-  person's role and project permissions, with the identity node over the
-  fleet listener. The proposed mechanism is the OpenID Connect provider ADR
-  0026 already builds: other nodes verify signed tokens against the identity
-  node's published keys. How long a permission check may be cached, against
-  ADR 0026's "taking it away is immediate", is an open question in the spec.
-- **Node credentials are unchanged.** A node credential alone still changes
-  nothing (decision 7).
-- **The box owner stays local.** Under ADR 0026 a caller on the unix socket
-  is the box owner, of that box. That is never forwarded to another node.
-  Acting on another node's project needs a signed-in person, which is ADR
-  0026's Phase E (the CLI signing in as a person). Until Phase E ships, a
-  change to another node's project is made on that node.
-- **Losing the identity node** stops network sign-in fleet-wide, until it
-  returns. Every node's unix socket and every node's own projects keep
-  working. Moving identity to a node that is not a single point of failure
-  belongs with the multi-node Postgres design, since `identity.db` is the
-  same problem as any stateful resource.
