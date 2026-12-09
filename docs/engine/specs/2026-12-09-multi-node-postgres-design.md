@@ -135,6 +135,9 @@ accepted, not amendments to an accepted record:
     the manifest route (H1, "`ha on`"), allowed only for a node in the
     newest signed placement, and the "do you serve this project?" question
     of rejoin step 2. Both carry data only to nodes the authority placed.
+    The fleet document gains `proxy: true | false` per member, and the fleet
+    pg listener accepts purpose `client` only from a member marked `true`
+    (H1, "The fleet pg listener"); the authority is `false`.
 12. **F4 names and reconcile:** each new primary updates `names/<name>` to
     name itself; reconcile registers a standby or replica copy with its role
     and never removes one the newest spec names; `forget-projects` refuses a
@@ -142,6 +145,11 @@ accepted, not amendments to an accepted record:
 13. **Platforms:** pair and replica nodes run Linux in H1 (H1, "Settings the
     daemon owns"). A macOS node can be a voter, the authority, or hold
     projects that are not replicated.
+14. **Decision 11 ("leaving needs nothing from the index")** does not hold
+    for a replicated project: `hobby eject --release` on its primary needs
+    the index to record `released`, and is refused without it unless
+    `--force` (H1, "Eject"). Eject without `--release`, and `--from-standby`
+    and `--from-replica`, still need nothing from the index.
 
 ## H0. Measure and verify before building
 
@@ -206,6 +214,14 @@ right):
     from Bun. If it is, it replaces the wall clock in the grant.
 20. A replication listener per project refuses a connection from another
     project's network (another subnet) and one with the wrong password.
+21. With the HA `pg_hba.conf`, a wrong password is refused on every path:
+    the proxy's TCP, TLS, `/sql` and WebSocket paths, `shop-ro`, the fleet
+    pg listener with each purpose, the replication listener, and the
+    socket from a one-off container. The daemon's own probes, the online
+    snapshot and `pg_basebackup` succeed with the passwords they are given.
+22. A setting the HA file owns, set in `postgresql.auto.conf` before `ha
+    on`, is found by `pg_file_settings` and refused; one written into the
+    file by hand later makes the copy fence itself at its next start.
 
 **etcd and the client** (local, then the three F0 boxes):
 
@@ -213,8 +229,12 @@ right):
    and match each response to its own request, and a leader change extends
    rather than shortens a lease (0024's F0 saw 17 to 21 s for a 10 s lease).
    The etcd version is pinned to one where a keepalive sent to a partitioned
-   old leader is refused rather than answered (fixed in the 3.5 series, so
-   0024's 3.6 qualifies; checked, not assumed), and lease checkpointing is
+   old leader is refused rather than answered: the leadership check added
+   for etcd issue #15247 (PR #16822), which issue #18069 reports present in
+   v3.5.11, so 3.5.11 or later, and 0024's 3.6. This is a hard gate, tested
+   directly: node-a's daemon sends its keepalives to the etcd member on
+   node-a, that member is the leader, and node-a is then partitioned from
+   the other two; the keepalive must fail. Lease checkpointing is
    off, since a checkpointed remaining TTL can make a lease expire sooner
    after a leader change than "30 s from the last keepalive". A lease
    survives a lost majority and is renewable on the same id once it
@@ -261,7 +281,7 @@ with the term it was routed on and logs it. Checked after every run:
 replicated projects watched, and a standby's and a replica's memory at the
 default settings, on the 1 GB box.
 
-**Exit:** items 1 to 9 and 17 to 20 hold; the fault harness passes 14 and 15 in at least
+**Exit:** items 1 to 9 and 17 to 22 hold; the fault harness passes 14 and 15 in at least
 200 injected faults; failover is under 60 s in every run; the switchover gap
 is under 5 s; the proxy closes within 1 s of the 20 s mark in every run,
 and Postgres is stopped before the 27 s mark in every run where the daemon
@@ -334,9 +354,13 @@ it with one transaction: it requires no leader key, no `held`,
 `term.primary` to be this node, `term.sync` not to be `released`, and `term`
 and `spec` unchanged since it read them; it writes the leader key on its
 lease. `ha on` uses a variant that also writes `term` (below). A claim that
-wins starts the copy as primary: if Postgres is running as a standby it is
-promoted, and if it is stopped, `standby.signal` is removed and it is
-started. The claim transaction also writes the node's own `members` record
+wins starts the copy as primary. A copy that was itself primary at this
+term (its own store records the term it last served as primary, and it is
+the same) restarts as it was: `standby.signal` removed, started. Any other
+copy, a standby claiming after a switchover or a node chosen by `ha resume`,
+starts as a standby if stopped, and becomes primary only by `pg_promote()`,
+so it moves to a new timeline and its history can never be confused with
+the old primary's on the same one. The claim transaction also writes the node's own `members` record
 with `followsTerm` set to that term, so anyone reading the index can tell that
 it claimed. Every change of primary is either a claim of a term that names
 the node, or a failover transaction (below) that raises the term. Nothing
@@ -380,6 +404,7 @@ data directory's config files (ADR 0003, and the settings amendment in
 ```
 include '<PGDATA in the container>/postgresql.conf'
 hba_file = '/etc/hobby/ha/pg_hba.conf'
+listen_addresses = ''
 allow_alter_system = off
 wal_log_hints = on
 wal_keep_size = '1GB'
@@ -391,9 +416,12 @@ recovery_target_timeline = 'latest'
 ```
 
 `<PGDATA in the container>` is the container's path to the real data
-directory (`/var/lib/postgresql/18/docker` for the 18 image, per the comment
-on `POSTGRES_HOME_CONTAINER_PATH` in `packages/pg/src/postgres.ts`), not the
-host path `resolvePgdataPath` returns. Every file in that folder is owned by
+directory for that resource's image, derived from the image's major version
+the way `resolvePgdataPath` derives the host path (for 18 it is
+`/var/lib/postgresql/18/docker`, per the comment on
+`POSTGRES_HOME_CONTAINER_PATH` in `packages/pg/src/postgres.ts`), not the
+host path itself. `ha on` refuses an image older than 17, since
+`allow_alter_system` is 17's. Every file in that folder is owned by
 the uid the image runs Postgres as (999 on Debian, 70 on Alpine) with mode
 0600, since libpq refuses a password file others can read.
 
@@ -407,6 +435,16 @@ from overriding them. Settings per role or per database (`ALTER ROLE ... SET`,
 `ALTER DATABASE ... SET`) cannot be switched off, and the primary's loop
 watches for the ones that matter (below).
 
+**`postgresql.auto.conf` is read after the included file and outranks it.**
+An `ALTER SYSTEM` run before `ha on` (of `listen_addresses`, `hba_file`,
+`synchronous_commit`, `primary_conninfo`, any setting the file above sets)
+would quietly undo it. So `ha on` reads `pg_file_settings` on the primary
+and refuses, naming each one, if `postgresql.auto.conf` sets any of them
+(`shop's postgresql.auto.conf sets listen_addresses; "ALTER SYSTEM RESET
+listen_addresses" first`). After `ha on`, `allow_alter_system = off` stops
+new ones, and every copy checks `pg_file_settings` again at each start and
+fences itself if one appears. H0 item 22.
+
 **No way in except the proxy and a socket the daemon owns.** On every
 placement node, a replicated resource's container:
 
@@ -419,15 +457,17 @@ placement node, a replicated resource's container:
   records went straight to the container; apps reach Postgres through the
   proxy since issue #53, so nothing is lost);
 - has `/var/run/postgresql` bound to `$HOBBY_HOME/ha/<resourceId>/run/`,
-  owned by the image's Postgres uid, mode 0700 for that uid and the daemon's
-  group.
+  a folder owned by the image's Postgres uid, inside
+  `$HOBBY_HOME/ha/<resourceId>/`, which is mode 0700 for the daemon's user.
+  So host users other than the daemon's user and root cannot reach the
+  socket.
 
 The proxy process, the daemon's own routes (the query route, readiness,
 the activity guard) and the one-off `pg_basebackup` and `pg_rewind`
-containers reach Postgres through that socket. So the only paths to a
-replicated Postgres are the proxy, which fences (below), processes running
-as the daemon's user or root on the same box, and `docker exec`. The last
-two are the box owner, who can stop the fence by hand anyway. Everything a
+containers reach Postgres through that socket, and **every one of them
+authenticates with a password** (the HA `pg_hba.conf` below admits nothing
+by `trust`). So the only paths to a replicated Postgres are the proxy, which
+fences (below), and the box owner (`docker exec`, or root). Everything a
 client, an app or another box can reach goes through the proxy.
 
 A bind-mounted Unix socket does not cross Docker Desktop's VM on macOS, so
@@ -435,16 +475,27 @@ in H1 every pair and replica node runs Linux, and `ha on` refuses a macOS
 node (`node-b runs macOS; replicated copies need Linux nodes in this
 version`). H0 item 17 checks both halves. Open question 10.
 
-`pg_hba.conf` in that folder is a copy of the data directory's own, taken at
-`ha on`, plus one line:
+`pg_hba.conf` in that folder is written from scratch, not copied. The
+image's own file trusts every local connection (`local all all trust` and
+`local replication all trust`, which the header of
+`packages/cli/src/daemon/basebackup.ts` and the `execStream` comment in
+`packages/core/src/docker.ts` rely on today), and every path here arrives
+on the local socket, so a copy would let any client through any node's proxy
+in as `postgres` with any password. The file is:
 
 ```
-host replication hobby_replicator all scram-sha-256
+local replication hobby_replicator scram-sha-256
+local all         all              scram-sha-256
 ```
 
-The image's own lines already admit a normal password connection, which
-`pg_rewind` uses. Who can reach the port at all is decided by the proxy
-(below).
+The proxy passes authentication through, as today, so a client still
+proves its own password to Postgres. The daemon's connections use the
+resource password on the primary and the standby (which hold it), and
+`hobby_replicator` on a replica (which does not); `takeOnlineSnapshot` and
+`pg_basebackup` inside the container read `/etc/hobby/ha/pgpass`. The data
+directory's own `pg_hba.conf` is left as the image wrote it, so an ejected
+copy, started without the HA file, behaves as any ejected database does
+today. H0 item 21 checks that a wrong password is refused on every path.
 
 `max_slot_wal_keep_size` is the GitLab lesson from the research: a lost
 standby must not fill the primary's disk. `wal_keep_size` keeps enough WAL on
@@ -521,8 +572,11 @@ the project's IP allowlist too (Routing).
 `cancel`. The listener checks, then dials its own Postgres through the
 resource's socket and splices, as the proxy does today:
 
-- `client`: this node holds a grant for the project at exactly that term,
-  and `clientAddr` passes the allowlist in this node's store. The user is not
+- `client`: the caller's fleet document entry says it takes client
+  traffic (`proxy: true`, a field 0024 gains, Changes item 11; the authority
+  sets it false), this node holds a grant for the project at exactly that
+  term, and `clientAddr` passes the project's allowlist as last read from
+  `access`. The user is not
   `hobby_replicator`, and the packet has no `replication` parameter.
 - `client-ro`: this node is a replica in the newest placement, its own
   `members` record follows the current term and is streaming, its Postgres
@@ -567,7 +621,10 @@ applies at the entry proxy on every path, TCP, TLS, `/sql` and WebSocket,
 from the table, and again at the far end from `clientAddr`. Without this a
 client refused at node-a could reach `shop` through node-c, whose own store
 has no allowlist for it. A change to the allowlist on the primary is written
-to `access` before it is reported done.
+to `access` before it is reported done, and a new primary reads `access`
+into its own store before it sends its proxy the first grant, so the
+allowlist it enforces is the project's, not what its store held from
+before.
 
 For routing key `shop` on node R:
 
@@ -624,11 +681,15 @@ Every 2 s on the primary, for each replicated project it holds:
   virtual machine being paused** by its hypervisor (a live-migration stun,
   host maintenance, `virsh suspend`): the guest's clocks stop with it, so on
   resume the deadline has not passed by either clock. What ends that case is
-  the daemon's next keepalive, at most 5 s after the resume, which finds the
-  lease gone and fences. Patroni's watchdog does not cover it either, since
-  an emulated watchdog stops with the guest. In `sync` the resumed primary
+  whichever comes first: the daemon's next keepalive, due at most 5 s after
+  the resume and expected to fail at once with the lease gone, or the
+  grant's own deadline, at most 20 s after the last good keepalive as the
+  guest's clocks count it. The honest bound is therefore up to 20 s; the
+  expected case is a few seconds, and the `virsh suspend` run in the H0
+  harness measures it. Patroni's watchdog does not cover it either, since an
+  emulated watchdog stops with the guest. In `sync` the resumed primary
   cannot acknowledge anything (its standby now follows another term); in
-  `async` it can, for those few seconds, and ADR 0023 decision 6 says so.
+  `async` it can, for that window, and ADR 0023 decision 6 says so.
   The check runs on every chunk relayed in either direction, not only on a
   timer, so bytes buffered before a pause are dropped and the connection
   closed if they are relayed after the deadline.
@@ -637,7 +698,11 @@ Every 2 s on the primary, for each replicated project it holds:
   leader key by transaction (only if it is still this node's, on this
   lease). So a primary whose Postgres cannot start does not hold the project
   hostage. A node that released does not claim the same project again for
-  five minutes, so a Postgres that keeps failing does not flap.
+  five minutes, so a Postgres that keeps failing does not flap, and after a
+  second release, or a failed promotion, it does not claim again on its own
+  at all: the operator decides (Failover, `--accept-data-loss`). The health
+  check is suspended while `term.switchover` names this node as `from`,
+  since a switchover stops Postgres on purpose for up to 60 s.
 - **Optime.** Every 10 s, put `optime` with the current WAL flush position,
   by a transaction that requires the leader key to be its own.
 - **Synchronous state.** The state machine below.
@@ -725,8 +790,13 @@ into every replicated copy it does not hold the leader key for.
 **A node never acts on a term lower than one it has seen.** Each node keeps,
 per replicated project, the highest term it has seen, in its own store. An
 index that shows a lower one (a restored or recovered etcd) makes the node
-fence that project and report `term went backwards`, and nothing is claimed
-or taken over until `hobby ha resume` (below).
+fence that project and report `term went backwards`, and it claims nothing
+and takes nothing over under that term. A copy that is not named primary by
+the current term is not stuck there: it rejoins as a follower of whoever is
+primary (Rejoining, with its diverged copy kept if it diverged), and only
+the right to claim or take over waits for a term at least as high as its
+own. `hobby ha resume` raises the term by a wide margin (below) so that a
+node it could not ask is not left behind it.
 
 ### The synchronous state
 
@@ -753,6 +823,19 @@ key and `term`'s revision. If one fails, the primary fences.
 - **Degraded to sync**: as "off to sync". While degraded, automatic failover
   is off.
 - **`async`**: the setting stays empty and `sync: async`.
+- **Mode `sync` or `strict` to `async`**: record `sync: async` first, then
+  clear the setting. **`async` to `sync` or `strict`**: as "off to sync".
+  **`sync` to `strict`**: the record is unchanged if it says `sync`; if it
+  says `degraded`, the primary runs "degraded to sync" and, until it
+  records `sync`, keeps waiting rather than degrading again. **`strict` to
+  `sync`**: nothing changes until the next degrade.
+- **A new primary in `strict`**, after a failover or switchover, sets
+  `synchronous_standby_names = 'ANY 1 ("hobby_<other pair node>")'` and
+  reloads before it sends its proxy the first grant, as Patroni's strict
+  mode does, so no commit is acknowledged on one copy even then. Its writes
+  wait until the old primary rejoins or the operator changes the mode. In
+  `sync`, a new primary starts with `sync: none` and the setting empty, and
+  turns synchronous on when the other node streams.
 - **The standby changes**: the old standby stays synchronous until the new
   one has every acknowledged commit (H1, "Changing a placement").
 - **The operator removes the standby** (`ha standby shop none`): record
@@ -822,7 +905,11 @@ fix:
 - fewer than three voters in the fleet document (`a replicated project needs
   three voters; the fleet has 1`), or the authority's own checks failing
 - the project has more than one postgres resource (Replication path)
-- a pair or replica node runs macOS (Settings the daemon owns)
+- a pair or replica node runs macOS, or the image is older than PostgreSQL
+  17, or the primary's `postgresql.auto.conf` sets a setting the HA file
+  owns (Settings the daemon owns)
+- the project is a branch (`hobby reset` replaces a branch's data
+  directory, which a standby cannot follow; Branches)
 - the standby or a replica was joined with `--no-vote`, which 0024 reserves
   for laptops and boxes that sleep; a pair node must not suspend (Grant,
   above), and a replica that sleeps is only stale
@@ -846,7 +933,9 @@ Then:
    container with the HA config file and the `host.docker.internal` mapping
    on its own network with no published port and its socket folder bound
    (one restart, held like a settings restart, `applyPostgresSettings`'s
-   pattern), then claims: a transaction that requires `term` to be absent,
+   pattern). Between that restart and the claim the project is served as
+   the ordinary project it still is, which is harmless: no other copy
+   exists yet. Then it claims: a transaction that requires `term` to be absent,
    or to say `sync: off` naming node-a (a project that had replication
    before), and writes `term: {term: T+1, primary: node-a, sync: none}`
    (T is 0 when absent) and its leader key. Terms never restart, so no node
@@ -949,16 +1038,25 @@ sends one transaction:
 
 If `leader` exists, the answer is `node-a holds the lease for shop; use
 "hobby ha switchover", or wait for it to expire (up to 30 s after node-a was
-last heard)`. `--accept-data-loss` relaxes only the data checks, never the
-leader key, and the CLI prints what it knows: the last recorded `sync`, the
-last `optime` and node-b's own position. MCP requires `confirm: "shop"`.
+last heard)`. `--accept-data-loss`, with the project name typed, relaxes
+only the data checks, never the leader key: the mode's condition, and the
+recorded `consistent` and "follows `term.term`" flags, which a node cannot
+meet when the term it should follow never had a working primary. In their
+place the daemon asks the node's own Postgres: it must be in recovery (or
+stopped with `standby.signal`) and reach a consistent state when started.
+The CLI prints what it knows: the last recorded `sync`, the last `optime`,
+and every pair node's timeline and position. MCP requires `confirm:
+"shop"`.
 
 Once the transaction commits, node-b runs `pg_promote(true, 60)`, sends its
 proxy a grant, creates slots for the other members, and its `members` record
 follows T+1. If the promotion fails, node-b fences and deletes its leader
-key, and reports; `term` stays at T+1 naming node-b, and the next failover
-(back to node-a, which then needs `--accept-data-loss` because `sync` is
-`none`) is the operator's call.
+key, and reports, and does not claim again on its own (The primary's loop);
+`term` stays at T+1 naming node-b. The way on is the operator's: fix node-b
+and run `hobby ha failover shop --accept-data-loss` on node-b, or run it on
+node-a. node-a cannot follow T+1 (it never had a primary), which is exactly
+what `--accept-data-loss` waives, after showing both positions. The same
+holds after a switchover whose new primary claimed and then released.
 
 Why this is safe: the leader key is deleted only by lease expiry, at least
 30 s after the old primary's `lastOk`, by which time the old primary fenced
@@ -1028,10 +1126,14 @@ node other than node-b, and that node's `members` record says it is serving
 (`shop has no live primary to copy from; nothing was changed`). A copy is
 never stopped to be replaced by one that cannot be made.
 
-Then node-b records `rebuilding` in its `members` record and `consistent:
-false`, and waits until the primary has recorded `sync: none` (or
-`degraded`) for it, so the index never names a copy being rebuilt as the
-synchronous standby. It stops its copy, keeps it aside under a dated name,
+Refused in `strict` (`shop is strict; "hobby ha mode shop sync" first`),
+since a strict primary never stops waiting for its standby. Then node-b
+records `rebuilding` in its `members` record and `consistent: false`. The
+primary watches for that: if `term.syncStandby` is node-b, it records
+`degraded` and only then clears the setting, the usual order, without
+waiting the 20 s, since node-b is still streaming and would never trigger
+it. node-b waits until the index no longer names it as the synchronous
+standby. It stops its copy, keeps it aside under a dated name,
 and repeats step 3 of `ha on` into a new directory. Only when the new copy
 reports `consistent` does node-b delete the old one, and only with
 `--discard`; without it the old copy stays and is listed. A rebuild that
@@ -1055,15 +1157,20 @@ All signed by the authority, so the audience is the authority.
      `synchronous_standby_names = 'ANY 2 ("hobby_<b>", "hobby_<d>")'`,
      takes `L = pg_current_wal_flush_lsn()`, and waits until node-d's
      flush position is at least `L`. From then on node-b and node-d both
-     hold every acknowledged commit. If either stalls for 20 s the primary
+     hold every acknowledged commit. If node-d stalls for 20 s the primary
      goes back to `ANY 1 ("hobby_<b>")` (the record never stopped naming
-     node-b, so nothing is recorded) and the change waits and retries; if
-     node-b is the one lost, the primary degrades as usual (`sync`) or
-     waits (`strict`), and the change continues with node-d alone.
+     node-b, so nothing is recorded) and the change waits and retries. If
+     node-b is the one lost, the primary degrades as usual in `sync` (record
+     `degraded`, then clear), or waits in `strict`. After a degrade, step 4
+     does not apply: node-d becomes synchronous only by "degraded to sync"
+     (set its name, wait for `quorum`, take `L`, wait for node-d's flush to
+     pass `L`, then record), since the primary acknowledged commits alone
+     in between.
   3. node-d's `members` record says `consistent` and caught up; the
      authority signs generation N+2 with pair `[primary, node-d]`.
-  4. The primary records `sync: sync, syncStandby: node-d` (a transaction
-     that compares the spec's revision), then sets `ANY 1
+  4. Only if `ANY 2` held without a break from the moment node-d's flush
+     passed `L`: the primary records `sync: sync, syncStandby: node-d` (a
+     transaction that compares the spec's revision), then sets `ANY 1
      ("hobby_<d>")`. Record first, clear last, as for a degrade.
   5. node-b stops its copy, keeps it, and deletes it once step 4 is
      recorded. Its permissions are revoked.
@@ -1072,10 +1179,11 @@ All signed by the authority, so the audience is the authority.
   key), steps 2 and 4 cannot run and the record is not touched: the
   authority signs N+2 as soon as node-d is `consistent`, node-b keeps its
   copy until the operator deletes it, and the next primary comes from a
-  failover or `ha resume`, under their own checks. If the outgoing standby
-  answers and holds a later timeline or position than node-d, the change is
-  refused unless `--accept-data-loss` is given with the project name, since
-  it would take the best copy out of the pair. This is the way to bring a
+  failover or `ha resume`, under their own checks. The change is refused,
+  unless `--accept-data-loss` is given with the project name typed, if the
+  outgoing standby does not answer, or answers and is not behind node-d by
+  timeline history (as `ha resume` compares), since it may be the best copy
+  and would leave the pair. This is the way to bring a
   replica into the pair when both pair nodes are lost (Stories).
 
   In `async`, steps 2 and 4 are skipped: node-d needs only to be
@@ -1094,7 +1202,10 @@ All signed by the authority, so the audience is the authority.
 - **`hobby ha off shop`**: refused unless the primary holds its leader key
   and is serving, or `term.sync` is `released` (`shop has no live primary;
   fail over first, or "hobby delete shop"`), so turning replication off can
-  never delete the only copy left. Then a spec with mode `off`. Every node
+  never delete the only copy left. On a released project it is the
+  cleanup of Eject, below: the released node forgets the project and
+  touches neither its data directory nor its container, and the other
+  nodes delete their copies. Then a spec with mode `off`. Every node
   that is not the primary stops its copy, and deletes it only after the
   primary has written `sync: off` to `term` (below).
   The primary records `sync: none`, clears the setting, drops the slots and
@@ -1163,6 +1274,12 @@ A branch is a new, ordinary project. `hobby branch shop dev`:
   project, since it is a separate project from then on.
 
 `hobby reset` of a branch whose parent is replicated takes the same paths.
+A branch itself cannot be replicated (`ha on` refuses it): `hobby reset`
+(`resetBranch` in `packages/cli/src/daemon/reset.ts`, through
+`rebindPostgresToClone`) replaces the branch's data directory and recreates
+its container, which a standby cannot follow and which would happen outside
+the fence. `hobby reset` of a replicated project is refused for the same
+reason.
 Branching a standby is refused: stopping it would stall commits in `sync`.
 
 ### Eject
@@ -1171,13 +1288,28 @@ Promise 1 holds on every placement node.
 
 - **On the primary:** exactly as today. The compose file holds the declared
   settings (`renderCompose`); the HA config file, its `pg_hba.conf` and the
-  password file are outside the data directory and are not in it. With
-  `--release`, the primary first records `sync: released` in the term key,
-  which every pair node refuses to take over from, then drops its slots and
-  `hobby_replicator`, then releases as today. Standbys and replicas seeing
-  `released` stop their copies and keep them, reported, until `ha off` or
-  delete. `hobby adopt` of a released replicated project is not designed:
-  `ha off` first, then adopt as today.
+  password file are outside the data directory and are not in it. Without
+  `--release` the data directory still carries the `hobby_` slots, which
+  under the compose file (no `max_slot_wal_keep_size`) would hold WAL
+  without limit, so the eject output says to run `SELECT
+  pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE
+  slot_name LIKE 'hobby\_%'` after starting it elsewhere. With
+  `--release`, the primary, in one transaction that requires its own leader
+  key, records `sync: released` in the term key (which every pair node
+  refuses to take over from) and deletes its leader key; it drops the
+  resource from the HA loop (no lease use for it, no health check, no
+  fence, no grant), drops its slots and `hobby_replicator`, recreates
+  nothing, and releases as today. From then on the data directory is the
+  user's compose stack's, and Hobbyist never writes into it. Standbys and
+  replicas seeing `released` stop their copies and keep them, reported,
+  until `ha off` or delete.
+- **`ha off` or `hobby delete` of a released project** never fences and
+  never destroys on the released node: there it does what
+  `forgetReleasedProject` (`packages/cli/src/daemon/routes.ts`) does for a
+  released project today, forgetting the rows and leaving the data
+  directory and the compose stack alone. The other nodes delete their
+  copies, as in Delete. `hobby adopt` of a released replicated project is
+  not designed: `ha off` first, then adopt as today.
 - **On the standby, with the primary's node alive:** refused with `shop's
   primary is node-a; run "hobby eject" there`. Promise 1 is not at risk,
   since node-a works.
@@ -1207,9 +1339,13 @@ index, since it changes the placement. In order:
 
 1. The authority signs a spec with mode `deleted`. From this revision no
    node takes over or claims.
-2. The primary fences and deletes its leader key.
-3. Every placement node destroys its copy (`destroyPostgres`) and deletes
-   its local rows, its `members` record and its project record.
+2. The primary fences and deletes its leader key. (A released project has
+   no primary; Eject.)
+3. Every placement node destroys its copy (`destroyPostgres`), every dated
+   aside and every diverged copy of the project, listed in the confirmation
+   before anything is removed, and deletes its local rows, its `members`
+   record and its project record. A released node instead forgets the
+   project as `forgetReleasedProject` does and destroys nothing.
 4. Once every member has reported, or been removed from the fleet, the
    authority deletes the `ha/<projectId>/` keys, frees `shop` and `shop-ro`,
    and revokes the permissions.
@@ -1244,9 +1380,15 @@ authority, so a node that can only write etcd cannot fake one.
   when a voter leaves and no non-voter qualifies. With one voter, losing the
   authority fences every replicated primary. So while any project is
   replicated, the authority refuses a change that would leave fewer than
-  three voters unless given `--force`, and then `hobby fleet status` and
+  three voters unless given `--force`. `--force` on `fleet remove` of a
+  dead voter does override this floor, since the voter is gone either way.
+  In the smallest fleet (auth, node-a, node-b), removing node-b leaves two
+  voters, and a majority of two is both: every replicated primary then
+  fences whenever the authority or node-a cannot reach the other, even for
+  a few seconds. `hobby fleet remove` prints that, `hobby fleet status` and
   `hobby ha status` both say `fewer than three voters: every replicated
-  project stops while the authority is down`.
+  primary stops whenever one voter is unreachable; add a voter`, and the
+  operator is told to add a third voter or turn replication off.
 - **`hobby fleet forget-projects <node>`** refuses a project the node holds a
   copy of in a live placement: the placement is changed first.
 
@@ -1294,17 +1436,24 @@ project. While `held` exists nobody claims or takes over, and every
 primary stays fenced. **`hobby ha resume shop --primary node-b`**, on the
 authority, asks each pair node over its fleet listener for the highest
 term it has seen, its timeline, its position, and the newest signed spec it
-holds, and shows them. It is refused, unless `--accept-data-loss` is given
-with the project name typed, when:
+holds, and shows them. It asks every node of the placement, replicas too,
+since any of them may have seen a higher term. It is refused, unless
+`--accept-data-loss` is given with the project name typed, when:
 
 - a pair node does not answer, since it may hold newer writes; or
-- the chosen node is behind another answering node: an older timeline, or
-  the same timeline at a lower position. A node that degraded and
-  acknowledged writes alone before the majority was lost is the one ahead,
-  and the stale `sync` in a restored snapshot cannot say so.
+- the chosen node is not ahead of every other answering pair node,
+  compared by timeline history (each node's history file says where each
+  timeline branched): node X is ahead of Y only if Y's position lies on
+  X's history at or before X's position. Two copies that branched apart are
+  each behind the other, so either choice needs `--accept-data-loss`. A
+  node that degraded and acknowledged writes alone before the majority was
+  lost is the one ahead, and the stale `sync` in a restored snapshot cannot
+  say so.
 
-Then, in **one transaction**, it writes `term` as one above the highest any
-node reports, naming the chosen node, deletes `leader` and `optime` (a
+Then, in **one transaction**, it writes `term` as 1000 above the highest
+any node reports (so that a node it could not reach, which may have seen a
+few terms more, is not left above it), naming the chosen node, with `sync:
+none`, deletes `leader` and `optime` (a
 snapshot can hold a leader key on a lease its old holder is still renewing),
 and deletes `held`. One transaction, so no node can un-fence between the
 deletion of `held` and the new term. The chosen node claims as in rejoin
@@ -1358,7 +1507,10 @@ and errors (`docs/mcp/CLAUDE.md`).
 Every verb that can lose acknowledged writes or delete a copy asks for the
 project name typed in the CLI and `confirm: "<project>"` in MCP: `failover`
 and `resume` with `--accept-data-loss`, `rebuild --discard`, `ha off`, `ha
-standby ... none`, and `hobby delete` of a replicated project.
+standby ... none`, `ha standby` with `--accept-data-loss`, `hobby eject` on
+a standby with `--accept-data-loss` (passed through to its failover), and
+`hobby delete` of a replicated project. `hobby_eject` gains the same
+`acceptDataLoss` and `confirm` fields.
 
 `hobby_pin` does not exist in MCP today (`packages/mcp/src/server.ts`); `ha
 on` pins on its own, so it is not needed.
@@ -1608,7 +1760,7 @@ never stopped or recloned on the way.
 | Primary cut off from standby only | Records `degraded`, keeps serving | Writes wait | Keeps serving |
 | Primary's daemon dies | Proxy process closes and refuses at 20 s; nothing else can reach Postgres; lease expires; failover; systemd restarts the daemon, which fences first | Same | Same |
 | Primary's daemon and proxy process both die | Every session ends with the proxy; nothing can reach Postgres; failover after expiry | Same | Same |
-| Primary's whole VM paused past its lease, then resumed | Cannot acknowledge (the standby follows the new term); daemon fences within about 5 s of resuming | Same | Can acknowledge for up to about 5 s after resuming, lost, kept in the diverged copy (ADR 0023 decision 6) |
+| Primary's whole VM paused past its lease, then resumed | Cannot acknowledge (the standby follows the new term); fenced within the grant's remaining time, at most 20 s, expected a few seconds | Same | Can acknowledge for that window after resuming (up to 20 s, measured in H0), lost, kept in the diverged copy (ADR 0023 decision 6) |
 | Primary's daemon paused for 40 s, then resumes | Proxy process fenced at 20 s on its own clocks; a grant sent before the pause arrives already expired; the daemon finds its lease gone and fences | Same | Same |
 | A commit's wait for the standby is cancelled (`statement_timeout`, a cancel) | The proxy closes the client's connection instead of relaying success: outcome unknown, not acknowledged, also with `client_min_messages = error` on the role; not with the setting raised by dynamic SQL | Same | n/a |
 | A copy that is not primary leaves recovery (`pg_promote()` by a superuser) | Fenced within 2 s, reported | Same | Same |
@@ -1655,11 +1807,16 @@ never stopped or recloned on the way.
   password cannot be derived. It is not given the resource password. It can
   forward client connections to the primary with purpose `client`, as any
   member can, but those still have to authenticate as a role in the
-  database. Promoting its own copy is caught by the recovery check (The
-  fence). It can lie about `clientAddr` (below).
-- **On the box itself,** a replicated Postgres listens on no TCP port, so
-  the only ways in that skip the proxy are its socket folder (mode 0700,
-  the daemon's user) and `docker exec`, which are the box owner.
+  database (the HA `pg_hba.conf` trusts nothing). Promoting its own copy is
+  caught by the recovery check (The fence). It can lie about `clientAddr` (below).
+- **On the box itself,** a replicated Postgres listens on no TCP port, and
+  its socket sits inside a folder only the daemon's user can enter. Every
+  connection on that socket, the proxy's included, authenticates by
+  password: the HA `pg_hba.conf` is written from scratch with no `trust`
+  line, since the image's own trusts every local connection and every path
+  here is local. So a client through any node's proxy, or a fleet member
+  forwarding with purpose `client`, still has to know a role's password.
+  `docker exec` and root are the box owner.
 - **The IP allowlist** is enforced at the entry proxy on every node and again
   at the far end from the forwarded client address, so a second node is not
   a way around it. A compromised node can lie about `clientAddr`; it is
@@ -1730,7 +1887,8 @@ never stopped or recloned on the way.
     VM. Proposed: Linux only for replicated copies until someone runs a Mac
     Mini as a standby; then measure whether a published loopback port plus
     a daemon kill is acceptable there.
-11. **A whole VM paused past its lease, in `async`.** Up to about 5 s of
-    acknowledged writes on the resumed old primary are lost. Proposed: state
+11. **A whole VM paused past its lease, in `async`.** Up to 20 s (expected
+    a few seconds) of acknowledged writes on the resumed old primary are
+    lost. Proposed: state
     it (ADR 0023 decision 6) and measure it in H0; nothing short of stopping
     `async` closes it, since every clock in the guest stops with it.

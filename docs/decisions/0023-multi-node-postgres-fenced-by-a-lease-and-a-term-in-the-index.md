@@ -106,7 +106,9 @@ side.
 **4. The old primary stops before anyone else can start.** A replicated
 Postgres publishes no TCP port and is on no network an app or another box
 can reach: its only ways in are its node's proxy and a Unix socket in a
-folder the daemon owns. So closing it at the proxy closes it. The primary's
+folder only the daemon's user can enter, and every connection on that
+socket proves a password (its `pg_hba.conf` is the daemon's, with no
+`trust` line, unlike the image's). So closing it at the proxy closes it. The primary's
 daemon renews its lease every 5 s. If 20 s pass from the send of the last
 keepalive that succeeded, it fences: its proxy refuses and closes the
 project's connections, `standby.signal` is written into the data directory
@@ -151,14 +153,17 @@ client lists several nodes, or uses any one.
   `degraded` in the term key by compare-and-swap, and only then stops waiting
   for it. While degraded, automatic failover is off. Turning sync back on
   happens in the reverse order: Postgres first, the record last.
-- **`strict`:** never degrades. Writes wait while the standby is gone.
+- **`strict`:** never degrades. Writes wait while the standby is gone,
+  and also after a failover: the new primary waits for the other pair node
+  before it acknowledges anything, as Patroni's strict mode does.
 - **`async`:** commits never wait. Automatic failover only when the standby
   was within 1 MiB of the primary's last published position. A failover can
   lose writes acknowledged in roughly the last 30 s before it, and a
   partition can lose what the old primary acknowledged before it fenced.
   A primary whose whole virtual machine was paused past its lease can, on
-  resuming, acknowledge writes for up to about 5 s while the standby is
-  already primary; those are lost too, and kept in its diverged copy. This
+  resuming, acknowledge writes while the standby is already primary, until
+  its next keepalive fails or its grant runs out: at most 20 s, expected a
+  few seconds, measured in H0; those are lost too, and kept in its diverged copy. This
   is the one case where two nodes acknowledge writes at once, and only in
   `async`: in `sync` the resumed node's commits wait for a standby that no
   longer follows it.
@@ -191,7 +196,8 @@ name and errors. Every verb that can lose acknowledged writes or delete a
 copy (`failover` and `resume` with `--accept-data-loss`, `rebuild --discard`,
 `ha off`, `ha standby ... none`, and delete) requires the project name as
 confirmation. No verb deletes a copy before a newer copy is consistent, and
-none deletes a diverged copy at all.
+no verb but `hobby delete` deletes a diverged copy; delete removes every copy
+of the project, diverged ones included, and lists them before it does.
 
 ## Which part answers which #225 blocker
 
@@ -212,6 +218,8 @@ none deletes a diverged copy at all.
   with a queue or a Durable Object.
 - **Projects with more than one postgres resource.** Refused for now, since
   the index holds one term per project.
+- **Replicating a branch.** Refused, and `hobby reset` of a replicated
+  project too: reset replaces the data directory under the standby.
 - **macOS nodes holding replicated copies.** Refused for now: the socket
   that makes the proxy the only way in does not cross Docker Desktop's VM.
 - **More than one standby,** quorum commit, and moving a project between
