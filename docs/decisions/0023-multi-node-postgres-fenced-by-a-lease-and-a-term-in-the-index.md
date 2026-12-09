@@ -11,6 +11,18 @@ built. The design is
 comparison behind decision 2 is
 `docs/engine/research/2026-12-09-failover-tools-for-the-fleet.md`.
 
+**This is a direction draft for the owner, not a finished design.** Four
+independent reviews have run (7, 4, 4 and 2 blocking issues). The core held
+in every one: the term compare-and-swap in etcd (decision 3), the fence
+driven by the lease with 10 s of margin (decision 4), and the degrade
+ordering (decision 6). The latest review's two blocking issues are fixed
+(timeline numbers, decision 7; a symlink in the data directory, decision 4);
+its should-fix items are listed in the spec under "Known open issues".
+Whether to build the failover logic into the daemon at all, or run Patroni
+beside each replicated Postgres, is left to the owner as the spec's open
+question 1, and the spec's "Changes to ADR 0024" is the list to fold into
+0024 before it is accepted.
+
 ## Context
 
 A project in Hobbyist lives on one box. ADR 0024 lets several boxes form a
@@ -69,7 +81,7 @@ makes sleep a property of a kind rather than of every project.
 an external tool.** Patroni, pg_auto_failover and stolon each start and stop
 Postgres themselves, which the daemon already does for sleep, settings,
 snapshots, branches and eject, and Patroni would also need a custom image and
-one Python process per replicated project. pg_auto_failover adds a second
+one Python process per replicated copy. pg_auto_failover adds a second
 decider beside etcd. stolon has had no release since 2021, and
 CloudNativePG needs Kubernetes. The daemon gains no new process: it holds a
 lease in the etcd ADR 0024 already runs. What is copied is named in the
@@ -77,7 +89,9 @@ spec: Patroni's leader key on a lease and its synchronous-state invariant,
 its lag bound for asynchronous failover and strict mode, pg_auto_failover's
 degrade rule, and CloudNativePG's rule that an isolated primary stops itself.
 Patroni in a custom image is the named fallback if the fault harness (H0)
-finds a safety failure that cannot be fixed.
+finds a safety failure that cannot be fixed. **This choice is reopened for
+the owner** (spec, open question 1), with Patroni's measured memory and
+which review findings it already handles.
 
 **3. Who is primary is decided only by a compare-and-swap in etcd that
 raises the project's term.** Per replicated project the index holds:
@@ -89,6 +103,9 @@ raises the project's term.** Per replicated project the index holds:
 - `ha/<projectId>/term`: `{term, primary, sync, syncStandby}`.
 - `ha/<projectId>/leader`: `{node, term}`, attached to the primary node's
   lease (30 s).
+- `ha/<projectId>/timelines/<tli>`: the history file of each promotion, with
+  the node and term that made it, written before that primary's first
+  client write (decision 7).
 
 A node becomes primary in one transaction that requires the leader key to be
 absent, the term and spec unchanged since it read them, and, unless the
@@ -112,7 +129,12 @@ socket proves a password (its `pg_hba.conf` is the daemon's, with no
 daemon renews its lease every 5 s. If 20 s pass from the send of the last
 keepalive that succeeded, it fences: its proxy refuses and closes the
 project's connections, `standby.signal` is written into the data directory
-so a later start comes up read-only, and Postgres is killed. etcd cannot
+so a later start comes up read-only, and Postgres is killed. Every client is
+the superuser and can make links inside the data directory, and the daemon
+runs as root, so **the daemon never opens a path inside the data directory
+or the socket folder from the host**: `standby.signal` and every other act
+on those folders run inside a container that binds the same folder as
+Postgres, as the Postgres uid, where a link cannot reach the host. etcd cannot
 expire the lease before 30 s from that same send, so the fence has 10 s of
 margin and the standby cannot win the transaction before it. The proxy
 process holds the same deadline on its own, as an absolute time on two
@@ -172,6 +194,16 @@ client lists several nodes, or uses any one.
 silently.** It comes back only as a standby. Before `pg_rewind` throws away
 its divergent tail, the old data directory is kept aside under a dated name;
 Hobbyist never deletes it automatically.
+
+Postgres numbers a new timeline from the history files the promoted copy
+happens to hold, so two copies can pick the same number, and both Postgres
+and `pg_rewind` treat an equal number as no divergence. So: every promotion
+first copies every history file recorded in the index into the copy, so it
+picks a number above all of them, and records its own before any client
+writes; a copy is followed or rewound only if its history (timelines and
+switch points) matches the index, and otherwise is set aside and rebuilt;
+and a copy that ever left recovery on its own (a replica promoted by a
+superuser, say) is always rebuilt.
 
 **8. Two-node fleets use the authority as the third vote.** ADR 0024 already
 makes the authority, which holds no projects, a voter. Auth plus two data
@@ -234,8 +266,9 @@ of the project, diverged ones included, and lists them before it does.
 
 - **Patroni.** Best algorithm, wrong shape here: it must be the parent of
   Postgres, so a custom image and a second owner of the container, and one
-  Python process per replicated project on 1 GB boxes. Its algorithm is
-  what decision 3 copies.
+  Python process per replicated copy on 1 GB boxes (about 40 MB RSS each,
+  measured for this draft). Its algorithm is what decision 3 copies.
+  Reopened for the owner as the spec's open question 1.
 - **pg_auto_failover.** A monitor that is one more Postgres with an extension,
   deciding beside etcd.
 - **stolon.** No release since v0.17.0 on 2021-09-03.

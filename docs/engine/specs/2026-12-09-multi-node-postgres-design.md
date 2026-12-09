@@ -12,6 +12,36 @@ for anything a signed-in person does on another node. Those parts are marked.
 Evidence: `docs/engine/research/2026-11-18-ha-prior-art.md` (from the #225
 draft) and `docs/engine/research/2026-12-09-failover-tools-for-the-fleet.md`.
 
+## Status of this draft: a direction for the owner, not a finished design
+
+This document is offered to Uzair as a direction to review, not as a design
+ready to build from. Four independent reviews have run on it. They found 7,
+4, 4 and 2 blocking issues, in that order. The core held in every one of
+them:
+
+- who is primary is decided only by a compare-and-swap of the term in etcd
+  (H1, "The index", "Claim", "Failover");
+- the old primary is fenced by its own lease, at 20 s, 10 s before etcd can
+  expire it, in the daemon and in the proxy process (H1, "The fence");
+- in `sync`, `degraded` is recorded before Postgres stops waiting, and `sync`
+  is recorded only after it has started waiting and the standby caught up
+  (H1, "The synchronous state").
+
+The two blocking issues from the latest review are fixed in this version:
+timeline numbers that were not unique (H1, "Timelines and promotion") and a
+host file the root daemon could truncate through a symlink placed in a data
+directory (H1, "The daemon never opens a path a Postgres process can
+write"). The latest review's 13 should-fix items and its minor items are not
+fixed. They are listed with a suggested fix for each under "Known open
+issues", near the end, so they are not lost and not mistaken for settled.
+
+Two things need the owner's decision before anything else here:
+
+1. **Build the failover logic into the daemon (this draft), or run Patroni
+   beside each replicated Postgres?** Open question 1 compares the two.
+2. **Whether to fold "Changes to ADR 0024" (below) into 0024 before 0024 is
+   accepted.** Every change this design needs from 0024 is in that one list.
+
 ## Goal
 
 A project's database keeps serving when the node it lives on is lost, with
@@ -223,6 +253,42 @@ right):
     on`, is found by `pg_file_settings` and refused; one written into the
     file by hand later makes the copy fence itself at its next start.
 
+**Added after the fourth review** (the two blocking findings):
+
+23. **Timelines are unique and divergence is found by history.** Three
+    copies, timings shortened. (a) The forced-failover story of "Timelines
+    and promotion": node-a on timeline 1 killed; node-b promoted to 2, takes
+    writes, then fenced and made to release; node-a started and promoted by
+    the forced-failover path. With a bare `pg_promote()`, node-a must be seen
+    to pick 2 (the failure, reproduced, with the `selected new timeline ID`
+    log line); with rule 1's steps, it must pick 3, and with node-a's
+    position both before and after node-b's switch point. node-b then
+    rejoins: it must be rewound (not "same timeline"), its aside kept, and
+    every row node-a acknowledged present afterwards. (b) A replica promoted
+    by `SELECT pg_promote()` through `shop-ro`, then a real failover that
+    lands on the same number: the replica must be fenced, marked and
+    rebuilt, never rewound. (c) A replica started by hand without
+    `standby.signal`, writing on the primary's own timeline, stopped before
+    the daemon sees it: the `pg_controldata` check must mark it. (d) Rule 1
+    step 2's files written into a running standby whose position is past
+    the new timeline's switch point: Postgres must log that the timeline
+    is not a child and keep running.
+24. **No host path is opened in the data directory.** With the daemon as
+    root: `COPY (SELECT '') TO PROGRAM 'ln -sf /etc/shadow
+    <PGDATA>/standby.signal'` (and the same for `postgresql.auto.conf`,
+    `pg_wal/00000002.history` and, where writable, the `18/docker` folder
+    itself) run through the proxy as `postgres`; then a fence, a rejoin, a
+    promotion and a reconcile. A canary file standing in for `/etc/shadow`
+    (and the real one's checksum) must be unchanged on the host. Records
+    which folders between `dataDir` and PGDATA the image leaves owned by the
+    Postgres uid.
+25. **The socket link.** The daemon's hard link in `sock/` reaches Postgres
+    from Bun; replacing `run/.s.PGSQL.5432` with a link to
+    `/var/run/docker.sock` makes the next start fail the `lstat` check, and
+    no byte reaches the Docker socket. Also checks `conf/` cannot be written
+    from inside the container, as the Postgres uid or through `COPY ... TO
+    PROGRAM`.
+
 **etcd and the client** (local, then the three F0 boxes):
 
 8. The `etcd3` client under Bun can run one keepalive at a time on a lease
@@ -281,7 +347,7 @@ with the term it was routed on and logs it. Checked after every run:
 replicated projects watched, and a standby's and a replica's memory at the
 default settings, on the 1 GB box.
 
-**Exit:** items 1 to 9 and 17 to 22 hold; the fault harness passes 14 and 15 in at least
+**Exit:** items 1 to 9 and 17 to 25 hold; the fault harness passes 14 and 15 in at least
 200 injected faults; failover is under 60 s in every run; the switchover gap
 is under 5 s; the proxy closes within 1 s of the 20 s mark in every run,
 and Postgres is stopped before the 27 s mark in every run where the daemon
@@ -309,11 +375,19 @@ All under `/hobby/v1/ha/<projectId>/`. Values are JSON.
 | `optime` | `{term, lsn, at}`, every 10 s | the primary, by transaction |
 | `members/<nodeId>` | `{role, followsTerm, timeline, receiveLsn, replayLsn, streaming, consistent, inRecovery, error, at}`, every 5 s and on change | that node |
 | `access` | `{allowlist}`, the project's IP allowlist, mirrored from the primary's store | the primary, by transaction |
+| `timelines/<tli>` | `{history, node, term, at}`: the full text of the `<tli>.history` file a promotion created, the node that promoted and the term it promoted at. Created once, never changed | the new primary, by transaction (H1, "Timelines and promotion") |
 | `held` | `{reason, at}` | the authority only |
+
+`term.timeline` is the timeline the current primary writes on, and is always
+the highest `<tli>` under `timelines/`. A project's timeline need not be 1 at
+`ha on` (a branch or a restored snapshot may already be on a later one), so
+`ha on`'s claim records the primary's current timeline in `term.timeline`
+and writes every history file in its `pg_wal` into `timelines/`, with `term:
+0` and the primary as `node`.
 
 **Permissions.** At `ha on` and on every placement change the authority,
 holding `root`, grants the etcd role `node-<id>` of each pair node read-write
-on `term`, `leader` and `optime`, and every placement node read-write on its
+on `term`, `leader`, `optime` and `timelines/`, and every placement node read-write on its
 own `members/<id>`, and the primary candidates read-write on `access`. It
 revokes them when a node leaves the placement. Reads are already open to every
 node (0024 F3). A voter can write anything through raft, as 0024 says, and a
@@ -358,14 +432,151 @@ wins starts the copy as primary. A copy that was itself primary at this
 term (its own store records the term it last served as primary, and it is
 the same) restarts as it was: `standby.signal` removed, started. Any other
 copy, a standby claiming after a switchover or a node chosen by `ha resume`,
-starts as a standby if stopped, and becomes primary only by `pg_promote()`,
-so it moves to a new timeline and its history can never be confused with
-the old primary's on the same one. The claim transaction also writes the node's own `members` record
+starts as a standby if stopped, and becomes primary only by the promotion
+steps below ("Timelines and promotion"), which put it on a timeline number
+no copy of the project has used. A bare `pg_promote()` would not: Postgres
+picks the number from the history files the copy happens to hold, so two
+copies can pick the same one. The claim transaction also writes the node's own `members` record
 with `followsTerm` set to that term, so anyone reading the index can tell that
 it claimed. Every change of primary is either a claim of a term that names
 the node, or a failover transaction (below) that raises the term. Nothing
 else writes the leader key, and there is no way to make a node primary
 without the index.
+
+### Timelines and promotion
+
+**What Postgres does, and why it is not enough.** A copy started with
+`standby.signal` is in archive recovery (`ArchiveRecoveryRequested`,
+`src/backend/access/transam/xlogrecovery.c`). When it is promoted,
+`StartupXLOG` (`src/backend/access/transam/xlog.c`) picks the new timeline
+as `findNewestTimeLine(recoveryTargetTLI) + 1`, and `findNewestTimeLine`
+(`src/backend/access/transam/timeline.c`) counts up from the recovery
+target timeline for as long as a `<tli>.history` file exists, in `pg_wal` or
+through `restore_command`, and stops at the first gap. Its own comment
+promises only that the result plus one "is not a known timeline", known to
+that copy. The docs say the same in other words: a timeline is identified
+by its number and its history file ("Timelines", section 25.3.6 of the
+PostgreSQL 18 manual, `continuous-archiving.html`). Nothing makes the
+number unique across copies that do not share history files. Two failures
+follow:
+
+- **A forced promotion of a copy that missed a timeline.** node-a (on
+  timeline 1) dies; node-b is promoted to timeline 2 and acknowledges writes;
+  node-b later releases twice and will not claim again; node-a returns and
+  the operator runs `hobby ha failover shop --accept-data-loss` on node-a.
+  node-a has no `00000002.history`, so Postgres gives it timeline 2 as well.
+  Two copies now hold different data on timeline 2. When node-b rejoins,
+  Postgres sees no timeline change to follow, and `pg_rewind` compares only
+  the numbers: in its `main` (`src/bin/pg_rewind/pg_rewind.c`), `target_tli
+  == source_tli` logs "source and target cluster are on the same timeline"
+  and sets `rewind_needed = false`. node-b would either fail to stream or
+  stream node-a's timeline-2 WAL over its own and corrupt itself.
+- **A copy that left recovery on its own.** A superuser runs `pg_promote()`
+  through `shop-ro` on node-c. node-c picks the next number it knows of, and
+  the next real failover can pick the same one. A replica started by hand
+  without `standby.signal` does not even change timeline: it writes on the
+  timeline the primary is writing on.
+
+Patroni has the same exposure: its divergence check
+(`_check_timeline_and_lsn`, `patroni/postgresql/rewind.py`) treats an equal
+timeline as "no rewind needed". So the rules below are this design's own.
+
+**Rule 1: every promotion gets a number above every number in the index.**
+Every promotion of a copy into the project's primary (a claim that
+promotes, a failover, `ha resume`'s chosen node, a switchover's target) runs
+these steps, in this order:
+
+1. The copy is running in recovery (started with `standby.signal` if it was
+   stopped) and has reached a consistent state.
+2. The daemon reads every `timelines/<tli>` from the index, at the revision
+   its transaction compared, and writes each one's `history` into the copy's
+   `pg_wal` as `<tli as 8 hex digits>.history`, every number from 2 to the
+   highest, with no gap, through the container path (H1, "The daemon never
+   opens a path a Postgres process can write"). A file the copy already has
+   is compared instead, and a difference stops the promotion (rule 2). A
+   gap in the index stops it too, since Postgres would stop counting at the
+   gap; there should be none, because a standby fetches the history files
+   of every timeline between its own and its primary's when it connects
+   (H0 item 23 confirms). The
+   files are written only while the copy is running, so they cannot change
+   the timeline it starts on: with `recovery_target_timeline = 'latest'`, a
+   running standby rescans for newer timelines (`rescanLatestTimeLine`,
+   `xlogrecovery.c`) and follows one only if it is a child of its own
+   history, and logs and ignores one that is not.
+3. `pg_promote(true, 60)`. Postgres now picks `max + 1` or higher, since
+   every number up to `max` has a history file.
+4. The daemon reads the new timeline (the first eight hex digits of
+   `pg_walfile_name(pg_current_wal_lsn())`, which `pg_walfile_name` in
+   `src/backend/access/transam/xlogfuncs.c` builds from the insertion
+   timeline, and which Patroni's `rewind.py` also reads) and its new history
+   file. If the number is not above every `timelines/` key, it
+   fences, sets the copy aside (Rejoining), releases the leader key and
+   reports; no grant was sent, so no client wrote to it.
+5. One transaction, requiring its own leader key: creates
+   `timelines/<new tli>` with the history file's text, this node and the
+   term, only if that key is absent, and sets `term.timeline`. If the key
+   exists, it fences and reports as in step 4.
+6. Only then does it send its proxy the first grant.
+
+So a timeline number names one promotion, recorded in the index before any
+client writes on it. The index is the one place every copy can read it
+from, which is what the missing `00000002.history` lacked.
+
+**Rule 2: a copy is compared by its history, not by its timeline number.**
+A copy's line of history is its current timeline and position plus the
+entries of its own history file (each a parent timeline and the switch
+point where it ended). A copy may follow the primary, or be rewound onto
+it, only if:
+
+- every timeline in its history, and its current one, other than timeline
+  1 (which never has a history file), has a `timelines/` entry, the history
+  file the copy holds for each is the same text as the
+  entry's, and every timeline this copy created itself (its own store
+  records each `(tli, term)` it promoted to) is recorded under this node and
+  that term; and
+- its store does not mark it `left recovery on its own` (rule 3).
+
+A copy that fails either test is never rewound and never followed: it is set
+aside under a dated name as a diverged copy (Rejoining) and rebuilt by base
+backup. `pg_rewind` is run only on a copy that passed, and then compares
+real switch points: its `findCommonAncestorTimeline` walks both histories and
+stops at the first entry whose timeline or start differs, which, once every
+number names one promotion, is the true point where the two copies parted.
+
+Which copy is ahead of which (`ha resume`, `ha standby` with no live
+primary) is decided the same way: X contains Y only if Y passes rule 2's
+first test, every entry of Y's history is an entry of X's (same timeline,
+same switch point), and Y's position on its current timeline is at or before
+the point where X's history left that timeline (or before X's position, if
+X is still on it). Equal timeline numbers with different history, or a
+timeline missing from the index, count as diverged, never as "the same".
+
+**Rule 3: a copy that ever left recovery on its own is rebuilt.** A standby
+or replica the daemon sees with `pg_is_in_recovery()` false (The fence), and
+a copy last run as a standby or replica whose `pg_controldata` (read through
+the container path before every start) reports a cluster state other than
+`shut down in recovery` or `in archive recovery`, is marked `left recovery on
+its own` in the node's store. It is fenced, set aside and rebuilt, whatever
+its timeline. The old primary is not marked by this: its state is `in
+production` because it was the primary, its timeline is the one it was
+primary on (recorded in `timelines/` under its own name, or timeline 1), and
+its tail past the switch point is the ordinary divergence `pg_rewind`
+repairs, once rule 2 has passed.
+
+**The story again, with the rules.** node-b's promotion to timeline 2 wrote
+`timelines/2` (node-b, term T+1). node-a's forced promotion first writes
+`00000002.history` into its `pg_wal` from the index, so Postgres picks 3;
+`timelines/3` is recorded (node-a, term T+2). When node-b rejoins, its
+timeline 2 is in the index under node-b at the term it promoted at, so rule 2
+passes. node-b is on 2, the primary on 3; the numbers differ, so
+`pg_rewind` walks both histories, finds the point where they part (on
+timeline 1 if node-a had written past node-b's switch point X, or on
+timeline 2 if node-a had followed 2 before promoting), and rewinds node-b to
+it after its data directory is kept aside. If
+anything about node-b's history did not match the index, it would be kept
+aside and rebuilt instead. node-c, promoted by a superuser, is marked by
+rule 3 and rebuilt; its timeline number is never compared with anything.
+H0 item 23 reproduces both.
 
 ### The signed placement
 
@@ -397,7 +608,9 @@ can change only by a switchover or failover, never by a placement edit.
 
 A replicated resource's container gets one more argument,
 `-c config_file=/etc/hobby/ha/postgresql.conf`, and a read-only bind of
-`$HOBBY_HOME/ha/<resourceId>/` at `/etc/hobby/ha/`. Nothing is written to the
+`$HOBBY_HOME/ha/<resourceId>/conf/` at `/etc/hobby/ha/` (the folder layout
+and its owners are under "The daemon never opens a path a Postgres process
+can write", below). Nothing is written to the
 data directory's config files (ADR 0003, and the settings amendment in
 `docs/engine/CLAUDE.md`). The file:
 
@@ -421,9 +634,10 @@ the way `resolvePgdataPath` derives the host path (for 18 it is
 `/var/lib/postgresql/18/docker`, per the comment on
 `POSTGRES_HOME_CONTAINER_PATH` in `packages/pg/src/postgres.ts`), not the
 host path itself. `ha on` refuses an image older than 17, since
-`allow_alter_system` is 17's. Every file in that folder is owned by
+`allow_alter_system` is 17's. Every file in `conf/` is owned by
 the uid the image runs Postgres as (999 on Debian, 70 on Alpine) with mode
-0600, since libpq refuses a password file others can read.
+0600, since libpq refuses a password file others can read; the bind is
+read-only, so that uid cannot change them from inside the container.
 
 `<hex>` is the node id's UUID without dashes, so names are at most 46
 characters, under Postgres's 63, and need no quoting except in
@@ -443,7 +657,9 @@ and refuses, naming each one, if `postgresql.auto.conf` sets any of them
 (`shop's postgresql.auto.conf sets listen_addresses; "ALTER SYSTEM RESET
 listen_addresses" first`). After `ha on`, `allow_alter_system = off` stops
 new ones, and every copy checks `pg_file_settings` again at each start and
-fences itself if one appears. H0 item 22.
+fences itself if one appears. H0 item 22. Any read of
+`postgresql.auto.conf` itself, rather than of `pg_file_settings`, goes
+through the container path below, never a host read.
 
 **No way in except the proxy and a socket the daemon owns.** On every
 placement node, a replicated resource's container:
@@ -460,7 +676,9 @@ placement node, a replicated resource's container:
   a folder owned by the image's Postgres uid, inside
   `$HOBBY_HOME/ha/<resourceId>/`, which is mode 0700 for the daemon's user.
   So host users other than the daemon's user and root cannot reach the
-  socket.
+  socket. Host processes do not connect through `run/` itself, which
+  Postgres can write, but through a link the daemon makes in `sock/`
+  (below).
 
 The proxy process, the daemon's own routes (the query route, readiness,
 the activity guard) and the one-off `pg_basebackup` and `pg_rewind`
@@ -473,7 +691,7 @@ client, an app or another box can reach goes through the proxy.
 A bind-mounted Unix socket does not cross Docker Desktop's VM on macOS, so
 in H1 every pair and replica node runs Linux, and `ha on` refuses a macOS
 node (`node-b runs macOS; replicated copies need Linux nodes in this
-version`). H0 item 17 checks both halves. Open question 10.
+version`). H0 item 17 checks both halves. Open question 11.
 
 `pg_hba.conf` in that folder is written from scratch, not copied. The
 image's own file trusts every local connection (`local all all trust` and
@@ -500,6 +718,87 @@ today. H0 item 21 checks that a wrong password is refused on every path.
 `max_slot_wal_keep_size` is the GitLab lesson from the research: a lost
 standby must not fill the primary's disk. `wal_keep_size` keeps enough WAL on
 a new primary for replicas whose slots it has just created.
+
+### The daemon never opens a path a Postgres process can write
+
+**The risk.** Every client of a project connects as the superuser `postgres`
+(`SUPERUSER` in `packages/pg/src/postgres.ts`), and a superuser can run
+shell commands as the container's Postgres uid: `COPY (SELECT '') TO PROGRAM
+'ln -sf /etc/shadow <PGDATA>/standby.signal'`. The daemon runs as root
+(`User=root` in `scripts/hobby.service`). If it then wrote `standby.signal`
+on the host at the next fence, the host kernel would follow the link and
+truncate the host's `/etc/shadow`. The same holds for anything the daemon
+reads or writes on the host in a folder that process can write: the data
+directory (`standby.signal`, `postgresql.auto.conf`, `pg_wal/*.history`,
+`global/pg_control`), any folder between it and the resource's `dataDir`
+that the entrypoint leaves owned by the Postgres uid (a writable `18/` would
+let `18/docker` itself be swapped for a link; H0 item 24 records which are),
+and the socket folder `run/`, where
+replacing `.s.PGSQL.5432` with a link to `/var/run/docker.sock` would have
+the proxy relay a client's bytes to the Docker API.
+
+**The rule.** No host process of Hobbyist (daemon or proxy process) opens,
+creates, removes, reads or connects to a path inside a folder the
+container's Postgres uid can write. Every such act happens inside a
+container, where every link resolves within that container's own file
+system and can never reach the host's:
+
+- **Data directory acts** (write or remove `standby.signal`, write history
+  files into `pg_wal`, read `postgresql.auto.conf`, run `pg_controldata`,
+  remove `standby.signal` from a clone) run in a one-off container shaped
+  like the existing ones that already act on a PGDATA from inside Docker
+  (`createDefaultRemoveDataDir` in `packages/pg/src/postgres.ts`, and
+  `createContainerTreeOps`'s `remove` in `packages/core/src/docker.ts`,
+  which runs `--user 0:0 --entrypoint rm`): `docker run --rm --pull never
+  --network none --read-only --user <Postgres uid>:<gid> -v
+  <dataDir>:/var/lib/postgresql <the resource's own image>` with a fixed
+  script and its arguments, and any content (a history file) on standard
+  input. It binds exactly the folder the Postgres container binds
+  (`containerSpec`'s `binds`, the same file), at the same path, so it sees
+  the tree exactly as Postgres does. Docker resolves the bind's source on the
+  host, so that source must be a folder whose parent the Postgres uid cannot
+  write; `dataDir` is, since the daemon creates it under its own folder, and
+  a link Postgres makes inside it resolves inside the helper. It runs as the Postgres uid, not as
+  root as the `rm` helpers do, so it can do nothing to that tree that
+  Postgres could not already do to it, and cannot write the image's own
+  files. While the Postgres container is running the same script may run
+  through `docker exec --user <Postgres uid>` in it instead, which resolves
+  paths the same way.
+- **Copies and clones** of a data directory (the dated aside, a diverged
+  copy, `--from-standby`, `--from-replica`, `ha detach`) use
+  `createContainerTreeOps`'s `clone` (`cp -a`, which copies links as links
+  and does not follow them), binding the common parent as it does today.
+- **The socket.** `run/` must be writable by Postgres, which creates its
+  socket there. So after each start the daemon makes a hard link to the
+  socket file in `$HOBBY_HOME/ha/<resourceId>/sock/`, a folder owned by the
+  daemon's user, mode 0700, that no container binds: `link()` without
+  `AT_SYMLINK_FOLLOW` links whatever entry is there, a link included, never
+  its target. It then checks the new entry with `lstat`, in a folder only it
+  can change: a socket, owned by the image's Postgres uid. Anything else is
+  removed and the start is treated as failed. The proxy process and the
+  daemon's own connections dial `sock/.s.PGSQL.5432`; a Unix socket is
+  reached through its inode, so the hard link reaches the same listener.
+  The link is removed at every fence and stop. One-off `pg_basebackup` and
+  `pg_rewind` containers bind `run/` and resolve it inside themselves, as
+  above.
+- **The HA folder** on the host is `$HOBBY_HOME/ha/<resourceId>/`, owned by
+  the daemon's user, mode 0700, holding three folders: `conf/` (owned by
+  the daemon's user, mode 0711; its files owned by the Postgres uid, mode
+  0600; bound **read-only** at `/etc/hobby/ha/`), `run/` (owned by the
+  Postgres uid, mode 0700; bound read-write at `/var/run/postgresql`) and
+  `sock/` (above, bound nowhere). Postgres can write only `run/`. The
+  daemon rewrites a file in `conf/` by writing a new file beside it with
+  `O_CREAT | O_EXCL | O_NOFOLLOW` and renaming it over the old one, which
+  is safe because no container can write `conf/`. It writes nothing into
+  `run/`.
+
+The cost is a container start (a few hundred milliseconds) for each data
+directory act. In the fence that means writing `standby.signal` now needs
+Docker, as the kill already did: if Docker hangs, both steps are skipped,
+and the copy is in the state a power cut leaves (no `standby.signal`, not
+reachable since the proxy closed), which reconcile already handles before
+any start (The fence). H0 item 24 checks the rule against the attack above,
+and item 25 the socket link.
 
 ### Replication path and credentials
 
@@ -539,7 +838,7 @@ file's database field is `*` for the same reason. H1 replicates
 projects with **one postgres resource**; `ha on` refuses a project with more
 (`shop has 2 postgres resources; replication covers projects with one`),
 which keeps "the project" and "the resource" the same thing here (open
-question 9). The proxy sends the connection to the current primary over the
+question 10). The proxy sends the connection to the current primary over the
 fleet pg listener (below), so after a failover the same `primary_conninfo`
 reaches the new primary with nothing rewritten. H0 item 5 runs through the
 real proxy, not a direct connection.
@@ -641,7 +940,7 @@ For routing key `shop` on node R:
 For `shop-ro`: R's own replica if R has one that is serving, else a serving
 replica on another node with purpose `client-ro`, else refuse with `no read
 replica of shop is serving`. A read address never falls back to the primary
-(open question 3).
+(open question 4).
 
 A cancel request for a forwarded session is sent to the same node with
 purpose `cancel`, extending the cancel routing in
@@ -731,9 +1030,14 @@ its own, or on release:
    connections to the project and closes every open one, local and
    forwarded, with `57P01`.
 2. Write `standby.signal` into the data directory, so any later start
-   comes up read-only. Postgres reads it only at start, so writing it under
-   a running server is harmless, and it is done before the kill so that a
-   hung Docker cannot skip it. A copy that stopped without a fence (a power
+   comes up read-only, through the container path ("The daemon never opens
+   a path a Postgres process can write"): `docker exec` in the running
+   container, or a one-off container if it has stopped. The script removes
+   whatever entry has that name first (a link is removed, not followed) and
+   then creates an empty file, all inside the container. Postgres reads it
+   only at start, so writing it under a running server is harmless. It is
+   done before the kill; if Docker hangs, neither runs, and the copy is in
+   the power-cut state described next. A copy that stopped without a fence (a power
    cut, or the proxy's own fence while the daemon is dead) has no
    `standby.signal` until the daemon writes it on start, before anything
    else (below); a start by hand before that comes up as a primary nobody
@@ -774,7 +1078,11 @@ and are forwarded to the primary (0024 F5) when there is none.
 replica, the daemon asks `pg_is_in_recovery()` every 2 s. A copy that has left
 recovery (a superuser ran `pg_promote()` through `shop-ro`, say, or someone
 started it by hand) is fenced and reported. What it wrote in the meantime is
-not the project's, and nobody was routed to it for writes.
+not the project's, and nobody was routed to it for writes. It is marked
+`left recovery on its own` in the node's store, and is set aside and
+rebuilt, never rewound or followed again (Timelines and promotion, rule 3):
+its timeline number may match one a later promotion uses, or, if it was
+started without `standby.signal`, the primary's own.
 
 **A node never starts a replicated primary without the leader key.** `buildWake`
 and reconcile refuse to start a replicated resource whose role is primary
@@ -785,7 +1093,11 @@ itself, since containers are created with no restart policy
 grant, reconcile fences every replicated resource whose container is running
 while this node does not hold its leader key, **including when the index
 cannot be reached**, since then it cannot know, and writes `standby.signal`
-into every replicated copy it does not hold the leader key for.
+into every replicated copy it does not hold the leader key for (through the
+container path, as in the fence). Before it starts any copy it last ran as a
+standby or replica, it reads that copy's `pg_controldata` the same way, and
+applies rule 3 of "Timelines and promotion" to a copy that ran as a primary
+in between.
 
 **A node never acts on a term lower than one it has seen.** Each node keeps,
 per replicated project, the highest term it has seen, in its own store. An
@@ -938,8 +1250,10 @@ Then:
    exists yet. Then it claims: a transaction that requires `term` to be absent,
    or to say `sync: off` naming node-a (a project that had replication
    before), and writes `term: {term: T+1, primary: node-a, sync: none}`
-   (T is 0 when absent) and its leader key. Terms never restart, so no node
-   ever sees one go backwards. From here node-a's Postgres is under the
+   (T is 0 when absent, and `timeline` is its current timeline), its leader
+   key, and a `timelines/` entry for every history file it holds that is not
+   there yet (The index). Terms never restart, so no node ever sees one go
+   backwards. From here node-a's Postgres is under the
    lease. On winning, it creates the slots for node-b and node-c (Slots).
 3. node-b and node-c fetch the project's manifest from node-a's fleet
    listener (`GET /v1/fleet/ha/<projectId>/manifest`, allowed for a node
@@ -950,8 +1264,8 @@ Then:
    local rows with role `standby` or `replica`, run `pg_basebackup -X stream
    -S hobby_<hex>` (the slot exists already, so no `-C`) in a one-off
    container through their own replication listener
-   (purpose `basebackup`), write `standby.signal`, write the HA config file
-   with `primary_conninfo`, and start. A copy reports `consistent: true` only
+   (purpose `basebackup`), write `standby.signal` (container path), write
+   the HA config file with `primary_conninfo`, and start. A copy reports `consistent: true` only
    once its Postgres has reached a consistent state in recovery and streamed
    at the current term, and only a consistent standby can ever take over.
 4. node-a turns synchronous on as above (mode `sync` or `strict`).
@@ -1043,14 +1357,20 @@ only the data checks, never the leader key: the mode's condition, and the
 recorded `consistent` and "follows `term.term`" flags, which a node cannot
 meet when the term it should follow never had a working primary. In their
 place the daemon asks the node's own Postgres: it must be in recovery (or
-stopped with `standby.signal`) and reach a consistent state when started.
-The CLI prints what it knows: the last recorded `sync`, the last `optime`,
-and every pair node's timeline and position. MCP requires `confirm:
-"shop"`.
+stopped with `standby.signal`, and then started so) and reach a consistent
+state. It never waives rule 2 or rule 3 of "Timelines and promotion": a copy
+marked `left recovery on its own`, or whose history does not match the
+index, cannot be made primary even with `--accept-data-loss`. The CLI prints
+what it knows: the last recorded `sync`, the last `optime`, and every pair
+node's timeline, history and position. MCP requires `confirm: "shop"`.
 
-Once the transaction commits, node-b runs `pg_promote(true, 60)`, sends its
-proxy a grant, creates slots for the other members, and its `members` record
-follows T+1. If the promotion fails, node-b fences and deletes its leader
+Once the transaction commits, node-b runs the promotion steps ("Timelines
+and promotion", rule 1: history files from the index, `pg_promote(true,
+60)`, the new timeline checked and recorded, then the first grant), creates
+slots for the other members, and its `members` record follows T+1. A
+forced failover onto a copy that missed a later timeline (the first story
+in "Timelines and promotion") therefore lands on a new number, never on one
+another copy already wrote on. If the promotion fails, node-b fences and deletes its leader
 key, and reports, and does not claim again on its own (The primary's loop);
 `term` stays at T+1 naming node-b. The way on is the operator's: fix node-b
 and run `hobby ha failover shop --accept-data-loss` on node-b, or run it on
@@ -1079,9 +1399,23 @@ primary for:
    term, so its copy is the newest. Nothing can make another node primary
    at that term: every other path raises the term through the index.
 3. Otherwise it is now the standby (or, if removed from the pair, it waits
-   for the placement to drop it). It writes `standby.signal` if missing and
-   starts following the primary. If Postgres reports that its timeline has
-   diverged, it:
+   for the placement to drop it). It writes `standby.signal` if missing
+   (container path). Before it starts anything, it decides how to rejoin
+   from history, not from what Postgres reports, since Postgres and
+   `pg_rewind` both treat an equal timeline number as no divergence
+   ("Timelines and promotion"). It reads its own history files and
+   `pg_controldata` through the container path and the primary's history
+   from `timelines/`, and:
+   - **follows** if it passes rule 2 and its line is contained in the
+     primary's (rule 2's "contains" test), with no rewind;
+   - **rewinds** (the steps below) if it passes rule 2 but its line runs past
+     the point where the primary's history left one of its timelines;
+   - **rebuilds** by base backup into a new directory, as `hobby ha rebuild`
+     does, after keeping its data directory aside as below, if it fails rule
+     2 or is marked `left recovery on its own` (rule 3). `pg_rewind` is
+     never run on such a copy.
+
+   To rewind, it:
    - keeps the data directory aside: a reflink clone where the filesystem
      has one, a copy where it has space, named
      `<resource>-diverged-<term>-<date>`, and reports the path. If there is
@@ -1089,8 +1423,9 @@ primary for:
      diverged copy; free space or move the copy off this box, then run
      "hobby ha rebuild shop --on node-a"`. Hobbyist never offers to delete
      it.
-   - removes `standby.signal`, then runs `pg_rewind` against the primary
-     (purpose `rewind`). A fenced copy was killed, not shut down cleanly, and
+   - removes `standby.signal` (container path), then runs `pg_rewind`
+     against the primary (purpose `rewind`), in a one-off container (H0
+     item 4). A fenced copy was killed, not shut down cleanly, and
      `pg_rewind` first runs crash recovery in single-user mode, which refuses
      to start while `standby.signal` exists. Single-user mode takes no
      connections and the daemon starts nothing meanwhile, so the copy cannot
@@ -1270,7 +1605,8 @@ A branch is a new, ordinary project. `hobby branch shop dev`:
 - **`--from-replica node-c`**: on node-c, the replica is stopped, its data
   directory reflink-cloned as today, and started again. Instant on a reflink
   filesystem, invisible to writers, and as fresh as the replica was. The
-  clone has `standby.signal` removed and is promoted alone as the new
+  clone has `standby.signal` removed (container path) and is
+  promoted alone as the new
   project, since it is a separate project from then on.
 
 `hobby reset` of a branch whose parent is replicated takes the same paths.
@@ -1435,20 +1771,32 @@ before pushing the new fleet document, writes `held` for every replicated
 project. While `held` exists nobody claims or takes over, and every
 primary stays fenced. **`hobby ha resume shop --primary node-b`**, on the
 authority, asks each pair node over its fleet listener for the highest
-term it has seen, its timeline, its position, and the newest signed spec it
-holds, and shows them. It asks every node of the placement, replicas too,
-since any of them may have seen a higher term. It is refused, unless
+term it has seen, its timeline, its position, every history file it holds,
+the timelines it created itself with their terms, whether it is marked `left
+recovery on its own`, and the newest signed spec it holds, and shows them.
+It asks every node of the placement, replicas too, since any of them may
+have seen a higher term. A restored snapshot can also be missing
+`timelines/` entries written after it was taken, so resume first rebuilds
+them from the answers: for each timeline, the history text and creator that
+the answering nodes agree on; where they disagree, the chosen node's
+version, and every copy that disagrees with it then fails rule 2 of
+"Timelines and promotion" and is rebuilt. It is refused, unless
 `--accept-data-loss` is given with the project name typed, when:
 
-- a pair node does not answer, since it may hold newer writes; or
-- the chosen node is not ahead of every other answering pair node,
-  compared by timeline history (each node's history file says where each
-  timeline branched): node X is ahead of Y only if Y's position lies on
-  X's history at or before X's position. Two copies that branched apart are
-  each behind the other, so either choice needs `--accept-data-loss`. A
-  node that degraded and acknowledged writes alone before the majority was
+- a pair node does not answer, since it may hold newer writes (when it
+  returns, any timeline of its that the rebuilt `timelines/` does not hold,
+  under its own name, fails rule 2, so it is kept aside and rebuilt, never
+  rewound); or
+- the chosen node does not contain every other answering pair node, by
+  rule 2's "contains" test: same timelines with the same switch points, not
+  the same timeline numbers. Two copies that branched apart each fail to
+  contain the other, so either choice needs `--accept-data-loss`. A node
+  that degraded and acknowledged writes alone before the majority was
   lost is the one ahead, and the stale `sync` in a restored snapshot cannot
   say so.
+
+The chosen node itself must pass rule 2 against the rebuilt `timelines/`
+and must not be marked by rule 3; `--accept-data-loss` does not waive that.
 
 Then, in **one transaction**, it writes `term` as 1000 above the highest
 any node reports (so that a node it could not reach, which may have seen a
@@ -1457,7 +1805,8 @@ none`, deletes `leader` and `optime` (a
 snapshot can hold a leader key on a lease its old holder is still renewing),
 and deletes `held`. One transaction, so no node can un-fence between the
 deletion of `held` and the new term. The chosen node claims as in rejoin
-step 2.
+step 2, and, if it was not primary at the term it last served, promotes by
+rule 1, onto a timeline above every one the rebuilt `timelines/` holds.
 
 Specs and permissions come back from the authority's own record, not only
 from the snapshot (The index, above): after `recover` the authority writes
@@ -1661,7 +2010,7 @@ expires, so node-a's leader key is still there. When auth returns, auth and
 node-a are a majority; node-a's next keepalive succeeds on the same lease, it
 finds its key at the current term and no `held`, and un-fences within
 seconds. Downtime is the outage plus a few seconds. This is the price of
-automatic fencing, stated in ADR 0023, and open question 4 is the way to
+automatic fencing, stated in ADR 0023, and open question 5 is the way to
 soften it. If node-a's daemon had also been down for more than 30 s after
 the majority came back, its lease would have expired. node-b's watch sees
 the deletion: in H3 it fails over at once (the record still says `sync`
@@ -1748,7 +2097,42 @@ one of three voters and nothing can be written. The way back is 0024 F7:
 node-c` on auth, which turns node-c's replica into the standby in place,
 then `hobby ha resume shop --primary node-c --accept-data-loss`, since
 neither pair node answers and node-c was asynchronous. node-c's copy is
-never stopped or recloned on the way.
+never stopped or recloned on the way. (This story is stuck as written:
+known open issue S4.)
+
+**A forced failover back onto the old primary.** node-a (timeline 1) dies.
+The operator fails over to node-b: rule 1 writes no history files (there
+are none yet), `pg_promote` picks 2, node-b records `timelines/2` (node-b,
+term 2) and sends its first grant; clients write. node-b's Postgres then
+keeps failing, it releases twice and stops claiming. node-a's box comes
+back. Reconcile keeps `shop` stopped and writes `standby.signal` through a
+container. node-a cannot follow anyone (no primary), so it waits in
+recovery. The operator runs `hobby ha failover shop --accept-data-loss` on
+node-a, typing `shop`; the CLI shows node-b's timeline 2 and position,
+node-a's timeline 1 and position, and says node-b's writes since its
+promotion will not be on node-a. The transaction raises the term to 3.
+node-a passes rule 2 (timeline 1, nothing else). Rule 1: the daemon writes
+`00000002.history` from `timelines/2` into node-a's `pg_wal` inside a
+container, promotes, reads timeline 3, records `timelines/3` (node-a, term
+3), then grants. When node-b is fixed and rejoins, it is on 2 and the
+primary on 3: the numbers differ, node-b's history matches the index, so it
+keeps its data directory aside as `primary-diverged-2-…` (holding the writes
+the forced failover gave up) and `pg_rewind` takes it back to where the two
+histories part. No copy ever streams another copy's WAL over its own.
+
+**A client tries to reach the host through the data directory.** A client
+of `shop`, connected as `postgres`, runs `COPY (SELECT '') TO PROGRAM 'ln
+-sf /etc/shadow /var/lib/postgresql/18/docker/standby.signal'`. The link
+is made inside the container, as uid 999. Later node-a fences `shop`: its
+proxy closes, and the daemon runs the `standby.signal` script with `docker
+exec --user 999` in the container. The script removes the entry named
+`standby.signal` (the link itself; `/etc/shadow` in the container's own
+file system is untouched, and the host's was never in reach) and creates an
+empty file. The kill follows. Nothing on the host was opened by name inside
+the data directory. Had the client linked `run/.s.PGSQL.5432` to
+`/var/run/docker.sock` instead, the next start's hard link in `sock/` would
+fail the `lstat` check (a link, not a socket owned by 999), the start would
+count as failed, and no byte would reach Docker.
 
 ## Failure modes
 
@@ -1763,7 +2147,7 @@ never stopped or recloned on the way.
 | Primary's whole VM paused past its lease, then resumed | Cannot acknowledge (the standby follows the new term); fenced within the grant's remaining time, at most 20 s, expected a few seconds | Same | Can acknowledge for that window after resuming (up to 20 s, measured in H0), lost, kept in the diverged copy (ADR 0023 decision 6) |
 | Primary's daemon paused for 40 s, then resumes | Proxy process fenced at 20 s on its own clocks; a grant sent before the pause arrives already expired; the daemon finds its lease gone and fences | Same | Same |
 | A commit's wait for the standby is cancelled (`statement_timeout`, a cancel) | The proxy closes the client's connection instead of relaying success: outcome unknown, not acknowledged, also with `client_min_messages = error` on the role; not with the setting raised by dynamic SQL | Same | n/a |
-| A copy that is not primary leaves recovery (`pg_promote()` by a superuser) | Fenced within 2 s, reported | Same | Same |
+| A copy that is not primary leaves recovery (`pg_promote()` by a superuser) | Fenced within 2 s, reported, kept aside and rebuilt (never rewound) | Same | Same |
 | Primary's proxy process dies | Daemon restarts it; after 30 s, release and failover | Same | Same |
 | Primary's Postgres will not start | Release after 30 s; failover | Same | Same |
 | Majority lost | Every replicated primary fences; replicas serve stale reads; when it returns, each primary still holding its key un-fences | Same | Same |
@@ -1817,6 +2201,17 @@ never stopped or recloned on the way.
   here is local. So a client through any node's proxy, or a fleet member
   forwarding with purpose `client`, still has to know a role's password.
   `docker exec` and root are the box owner.
+- **A client can run commands as the container's Postgres uid,** since every
+  client is the superuser (`COPY ... TO PROGRAM`), and the daemon runs as
+  root. So **no Hobbyist process on the host opens, creates, removes, reads
+  or connects to a path in a folder that uid can write**: the data
+  directory and the socket folder `run/`. Data directory acts run inside a
+  container that binds the same folder as Postgres and runs as the Postgres
+  uid; host connections use a hard link in a daemon-only folder, checked
+  after it is made; the HA config is bound read-only from a folder the
+  Postgres uid cannot write (H1, "The daemon never opens a path a Postgres
+  process can write"; H0 items 24 and 25). A new host-side touch of any of
+  these paths is a security bug, and review should treat it as one.
 - **The IP allowlist** is enforced at the entry proxy on every node and again
   at the far end from the forwarded client address, so a second node is not
   a way around it. A compromised node can lie about `clientAddr`; it is
@@ -1847,47 +2242,167 @@ never stopped or recloned on the way.
   the copy, a placement change in `strict` with commits running throughout
   (check 14 holds), `ha mode` on a stuck `off`, the client_min_messages
   override and refusal on every proxy path.
+- **Timelines and host paths:** rule 1 to 3 of "Timelines and promotion"
+  against fake history sets (equal numbers with different switch points, a
+  gap, a timeline missing from the index, a creator mismatch); and a lint
+  test that fails if any host-side `fs` call in the HA code takes a path
+  under a data directory or `run/` (H0 items 23 to 25 cover the real thing).
 - **The fault harness** from H0, in CI nightly, with the same checks (14 to
   16). A failure of 14 or 15 blocks every release.
 - **Parity:** every `ha` verb exists in the CLI, the API and MCP with the
   same name and errors, checked by the existing parity tests.
 
+## Known open issues
+
+From the fourth review (of commit 4350ac6). None is fixed in this version.
+Each line names the problem and the fix the review suggested; the fix is a
+suggestion, not yet designed or checked against the rest of this document.
+
+**Should fix**
+
+- **S1. Two primaries for up to 20 s after `fleet recover` then an
+  immediate `ha resume`, in `async`.** An old primary still serving on a
+  lease the restored snapshot does not know can overlap the resumed one.
+  Fix: `ha resume` waits 30 s after the old voters stopped, or the
+  operator is told to and the CLI checks the time since the fleet document
+  was pushed.
+- **S2. An interrupted `ha off`, then the documented escape (`ha mode` back
+  on a stuck `off`), can give two primaries.** Fix: commit `sync: off` and
+  delete the leader key before the container is taken out of HA; keep it
+  fenced as a replicated copy until then.
+- **S3. `ha standby` with `ANY 2` has a gap** where nobody can take over
+  without `--accept-data-loss`, and a stall with no documented way to finish
+  or roll back. Fix: record `syncStandbys: [b, d]` once `ANY 2` is
+  confirmed; failover accepts any member of the newest recorded pair; sign
+  generation N+2 only after.
+- **S4. "Both pair nodes lost, a replica left" is stuck.** `consistent`
+  needs streaming at the current term, which is impossible with no
+  primary. Fix: for the no-primary case, define `consistent` as "reached a
+  consistent state in recovery".
+- **S5. The health probe's assumptions do not hold.** Every client is the
+  superuser, so `superuser_reserved_connections` protects nothing; a
+  routine `ALTER ROLE postgres PASSWORD` replicates and makes both daemons
+  fail authentication, so both release in turn. Fix: a daemon-only role
+  for probes; the proxy caps client connections below `max_connections`.
+- **S6. A missing `access` key means "allow all"** (`clientAllowed`,
+  `packages/proxy/src/access.ts`, returns true when the lookup gives
+  `null`), `ha on` never writes it, and `access` is unsigned, so any voter
+  can widen it. Fix: `ha on` writes `access` before the claim and absent
+  means refuse; sign it, or state the exception in ADR 0023 and ADR 0024.
+- **S7. The switchover record has no `from`** in what step 1 writes, so the
+  health suspension that reads `switchover.from` can stick for ever. Fix:
+  write `from`, bound the suspension in time, clear it on abort and on
+  daemon restart.
+- **S8. The eject escape hatches (`--from-standby`, `ha detach`) create a
+  project,** which 0024 F4 refuses without the index. Fix: emit a data
+  directory and a compose file without registering a project.
+- **S9. Voter count rules disagree.** 0024 F3 says 1, 3 or 5 voters; this
+  spec keeps a floor of three and lets `--force` leave two. Fix: amend 0024
+  F3 through "Changes to ADR 0024" item 8, or pick one rule.
+- **S10. HA folder permissions.** As written before this version, a root
+  0700 folder was bound into the container and the daemon had to rewrite
+  files owned by 999. This version states separate `conf/`, `run/` and
+  `sock/` folders with owners and modes ("The daemon never opens a path a
+  Postgres process can write"); not yet checked, which is H0 item 1 and
+  item 25.
+- **S11. An interrupted `pg_rewind` is not handled.** Fix: record
+  `rewinding` in the node's store before it starts; on restart, treat such a
+  copy as needing a rebuild.
+- **S12. The daemon's direct routes** (Studio's query route, `queryRoute` in
+  `packages/cli/src/daemon/routes.ts`) check the grant before connecting,
+  not on each write, so a paused daemon can write after its lease. Fix:
+  route them through the proxy, or check the two-clock deadline on every
+  write.
+- **S13. `hobby reset` of a branch whose parent failed over** is undefined.
+  Fix: take the source from the current primary through the fleet pg
+  listener, or refuse.
+
+**Minor**
+
+- Turning sync on by reload is not timed: add an H0 check that observes a
+  commit waiting in `SyncRep` right after the reload.
+- ADR 0023 decision 6 should say that a new primary in `sync` acknowledges
+  alone until the other node streams.
+- The `postgresql.auto.conf` check should run before Postgres starts, on the
+  container path, with a documented way out for the operator.
+- Drop `hobby_replicator` (and the `hobby_` slots) in branches, restores and
+  forks made from a replicated project.
+- ADR and spec lists disagree: decision 10's confirmation list, decision 3's
+  list of who deletes the leader key, and the Claim checks.
+- `hobby eject --release --force` with the index down leaves the leader key
+  renewed for ever by a lease nobody releases.
+- `ha on` step 2's wording (what is served between the restart and the
+  claim) needs tightening.
+- Purpose `client` on the fleet pg listener is an exception to 0024
+  decision 8 and should be stated as one.
+- A compromised old primary can keep serving multi-host clients that reach
+  it directly, without limit, until its grant ends; say so in Security.
+- Moving from `async` to `sync` when the change is signed but not yet
+  recorded needs `--accept-data-loss` to fail over; say so or close it.
+- `takeOnlineSnapshot` relies on `trust` today; state what goes in the
+  `pgpass` file that replaces it.
+
 ## Open questions
 
-1. **The default mode.** `sync` costs a mesh round trip on every commit,
+1. **Build the failover logic into the daemon (this draft), or run Patroni
+   beside each replicated Postgres?** This is the owner's decision; no
+   recommendation is made beyond the trade-off below. ADR 0023 decision 2
+   chose the daemon; four reviews then found 17 blocking issues in the
+   daemon's logic, several in areas Patroni has already worked through.
+
+   | | The daemon (this draft) | Patroni beside each replicated Postgres |
+   |---|---|---|
+   | What we write and maintain | All of H1's HA logic in TypeScript: lease and keepalives, the fence, the synchronous state machine, claim, failover, switchover, timelines and promotion, rejoin and rewind, rebuild, resume after `fleet recover`, plus the H0 fault harness that has to prove it. Four reviews found 17 blocking issues in it so far. | A custom image per Postgres major version (the stock image plus Python and Patroni, so no longer the "stock upstream image" `docs/engine/CLAUDE.md` names), a Patroni config per copy, and glue: the daemon and proxy read Patroni's leader key and REST health endpoints instead of their own records, and sleep, settings, snapshots, branches and eject go through Patroni (pause mode, its restart), since Patroni must be the parent of Postgres. Patroni manages `postgresql.conf` in the data directory and keeps the user's settings in `postgresql.base.conf` or a `custom_conf` (Patroni FAQ and YAML configuration docs), which ADR 0003 and the settings amendment in `docs/engine/CLAUDE.md` would have to accept. Patroni releases become ours to track. |
+   | Memory per replicated project | No new process. What the daemon adds per watched project is unmeasured (H0, Footprint). | One Patroni process per copy, so one on every node that holds a copy. Measured for this draft on 2026-12-09 (Docker Desktop 28.4, arm64; Patroni 4.1.5 on Python 3.13.5, `etcd3` against etcd 3.6.17, an idle synchronous-mode leader of Postgres 16): **40.9 MB RSS** (32.6 MB anonymous, 8.2 MB file-backed), 17 threads. Run as PID 1 in its container, Patroni also keeps a parent process to reap children (`patroni/__main__.py`, the `os.getpid() != 1` branch), measured at 44.7 MB more; an init such as `docker run --init` avoids it. No published baseline was found: Patroni's docs name `thread_stack_size` (default 512 kB) as the knob that lowers it. So about 40 MB per copy: about 120 MB across the fleet for a project with a standby and one replica, and 40 MB times the copies one node holds. |
+   | The latest review's 15 findings (B1, B2, S1 to S13) | All 15 are ours. | **Handled:** S3 (Patroni manages `synchronous_standby_names` and its `/sync` key itself, quorum included), S7 (its failover key names both the leader and the candidate), S11 (it rewinds again or, with `remove_data_directory_on_rewind_failure`, rebuilds). **Partly:** B1 (it keeps the cluster's timeline history in the DCS `history` key and, with `check_timeline`, refuses a leader race to a member behind the cluster's timeline, but its rewind check, `_check_timeline_and_lsn` in `patroni/postgresql/rewind.py`, also treats an equal timeline as "no rewind needed"), S4 (any member not tagged `nofailover` can win a race, with its own lag check), S5 (its own credentials, but the same `max_connections` exhaustion by superuser clients). **Moot by shape:** B2 and S10 (Patroni runs as the Postgres uid inside the container, so no root host process writes the data directory for HA; the daemon still must not for snapshots and clones). **Still ours:** S1, S2, S6, S8, S9, S12, S13. Also already in Patroni: failsafe mode (open question 5), a watchdog, `maximum_lag_on_failover`. |
+   | What Hobbyist still builds either way | The signed placement, the proxy's routing across nodes and its grant-based fence, the fleet pg listener and replication listener, the manifest, `access`, eject, delete, snapshots and branches of a replicated project, the `ha` verbs in CLI, API and MCP, and the H0 harness. | The same list. The proxy's fence would follow Patroni's leader key and member TTL instead of the daemon's lease, and the signed placement would have to be enforced by etcd permissions on Patroni's prefix, since Patroni does not check signatures. |
+   | etcd | Uses ADR 0024's etcd, keys under `/hobby/v1/ha/`, permissions per node. | Patroni's `etcd3` client supports TLS client certificates and user authentication, under its own `namespace` and `scope`, so it can use 0024's etcd with a prefix and role per project. Two sets of HA keys then exist, Patroni's and the routing table the daemon reads from them. |
+   | The 1 GB box | Every standby and replica is a full Postgres either way. Nothing added beyond that. | About 40 MB per copy on top, so three replicated copies on one 1 GB node take about 12% of its memory before Postgres. Patroni's docs warn that on Python 3.11 and later under strict memory limits (`vm.overcommit_memory=2`, which Postgres recommends) thread creation can hang, and advise `MALLOC_ARENA_MAX=1` (patroni.readthedocs.io). |
+
+   Sources: Patroni YAML configuration and FAQ,
+   `https://patroni.readthedocs.io/en/latest/yaml_configuration.html` and
+   `https://patroni.readthedocs.io/en/latest/faq.html`; failsafe mode,
+   `https://patroni.readthedocs.io/en/latest/dcs_failsafe_mode.html`;
+   replication modes, `https://patroni.readthedocs.io/en/latest/replication_modes.html`;
+   source read at `github.com/patroni/patroni` (`patroni/postgresql/rewind.py`,
+   `patroni/ha.py`, `patroni/__main__.py`); the memory figures are this
+   draft's own measurement, to be repeated on the 1 GB box in H0 if the
+   owner chooses Patroni.
+
+2. **The default mode.** `sync` costs a mesh round trip on every commit,
    tens of milliseconds across providers. Proposed: `sync`, with the cost
    printed at `ha on`.
-2. **Timings.** 30 s lease and 20 s fence follow Patroni; 15 s would fail
+3. **Timings.** 30 s lease and 20 s fence follow Patroni; 15 s would fail
    over faster and fence more often on etcd trouble. Proposed: keep 30 s
    until H0 item 11 and the F0 stability runs say otherwise.
-3. **`shop-ro` with no replica serving.** Proposed: refuse. The alternative
+4. **`shop-ro` with no replica serving.** Proposed: refuse. The alternative
    is to fall back to the primary, which turns a read address into a write
    address.
-4. **Patroni's failsafe mode.** A primary that loses the majority but can
+5. **Patroni's failsafe mode.** A primary that loses the majority but can
    reach every placement member, all of which confirm they will not take
    over, keeps serving. That avoids the "majority lost" outage on a healthy
    primary. Proposed: not in H1 to H3, revisit with H3's data.
-5. **Who may run `ha` verbs.** Proposed: admin only, status for anyone who
+6. **Who may run `ha` verbs.** Proposed: admin only, status for anyone who
    can see the project.
-6. **Diverged copies in `sync`.** They hold only unacknowledged writes there.
+7. **Diverged copies in `sync`.** They hold only unacknowledged writes there.
    Proposed: keep them anyway, since a reflink clone is cheap and deleting
    data automatically is the GitLab lesson. The cost is disk on ext4.
-7. **The 0024 term.** Proposed: drop `term` from 0024's per-node project
+8. **The 0024 term.** Proposed: drop `term` from 0024's per-node project
    record, so there is one term per project.
-8. **Apps of a replicated project** wait for the front door ADR, which also
+9. **Apps of a replicated project** wait for the front door ADR, which also
    has to move images between nodes. Is that order still right, given the
    design partner's apps?
-9. **Projects with several postgres resources.** H1 refuses them. The
+10. **Projects with several postgres resources.** H1 refuses them. The
    replication listener and the network are already per resource; what is
    per project is the index (`ha/<projectId>/`, one term, one leader key),
    so two resources would either fail over together or need keys per
    resource. Proposed: wait for a real project that needs it.
-10. **macOS pair and replica nodes.** H1 needs a Unix socket bound from the
+11. **macOS pair and replica nodes.** H1 needs a Unix socket bound from the
     container to the host, which Docker Desktop does not carry across its
     VM. Proposed: Linux only for replicated copies until someone runs a Mac
     Mini as a standby; then measure whether a published loopback port plus
     a daemon kill is acceptable there.
-11. **A whole VM paused past its lease, in `async`.** Up to 20 s (expected
+12. **A whole VM paused past its lease, in `async`.** Up to 20 s (expected
     a few seconds) of acknowledged writes on the resumed old primary are
     lost. Proposed: state
     it (ADR 0023 decision 6) and measure it in H0; nothing short of stopping
