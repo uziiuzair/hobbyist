@@ -27,7 +27,7 @@ The routing rule is in `docs/CLAUDE.md`. The project context is in the root
 | Folder | Capability | When |
 |---|---|---|
 | `cli/` | The `hobby` binary, config, the daemon and its control API | M1 |
-| `engine/` | Postgres instance lifecycle | M1 |
+| `engine/` | Postgres instance lifecycle. Also multi-node Postgres, PROPOSED 2026-12-09 (ADR 0023), not built | M1; multi-node step 2 |
 | `portability/` | `hobby eject` and the right to leave | M1 |
 | `proxy/` | The wake router (the keystone) | M2 |
 | `hibernation/` | Idle detection and sleep | M3 |
@@ -68,6 +68,7 @@ longer in force.
 | `docs/decisions/0013` | Queues as a resource kind, with the broker held outside the runtime |
 | `docs/decisions/0014` | Resource records exist before code: creating an `app` or `worker` and deploying code into it are two acts, not one |
 | `docs/decisions/0016` | Project snapshots by quiesce and clone, and no point-in-time recovery |
+| `docs/decisions/0023` | PROPOSED. Multi-node Postgres, fenced by a lease and a term in the index (replaces the #225 standby-pair draft) |
 | `docs/decisions/0024` | PROPOSED. A fleet of whole boxes, joined by a mesh and a shared index |
 
 **The numbering was reserved, not sequential.** Three sessions were filing an

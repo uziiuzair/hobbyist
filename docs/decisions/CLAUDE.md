@@ -65,6 +65,7 @@ that matters, because it is the difference between a decision and a dogma.
 | [0020](0020-no-autoprewarm-and-no-declared-roles-or-databases.md) | No autoprewarm after a wake, and no declared roles or databases |
 | [0021](0021-the-proxy-sees-passwords-for-serverless-driver-traffic.md) | The proxy handles passwords for serverless driver traffic only, and requires TLS for it from other machines |
 | [0022](0022-no-pg-cron-and-no-preload-outside-an-allowlist.md) | No pg_cron, and no preload library outside an allowlist (`pg_stat_statements`, `auto_explain`) |
+| [0023](0023-multi-node-postgres-fenced-by-a-lease-and-a-term-in-the-index.md) | PROPOSED. Multi-node Postgres: an operator-placed standby and read replicas, failover decided by a term-raising compare-and-swap in the fleet index, the old primary fenced by its lease |
 | [0024](0024-a-fleet-of-whole-boxes-joined-by-a-mesh-and-a-shared-index.md) | PROPOSED. A fleet of whole boxes, joined by a Headscale mesh and an etcd index of who owns what |
 
 0007 supersedes the scope section of the original root `CLAUDE.md` and is the one
@@ -82,4 +83,10 @@ a user store). 0019 already records the third, proxy login throttling.
 
 0024 is PROPOSED and reopens part of the root `CLAUDE.md`'s "multi-node
 anything" line: mesh and membership only. 0023 (PROPOSED, #225, a standby
-pair) is held for rework on top of it, which is why 0024 skips that number.
+pair) was held for rework on top of it, which is why 0024 skips that number.
+
+0023 was redrafted on 2026-12-09 on top of 0024, and replaces the #225 draft,
+which was never accepted. It reopens the rest of that line for replicated
+Postgres only, and changes 0024's index in ways listed in its spec
+(`docs/engine/specs/2026-12-09-multi-node-postgres-design.md`, "Changes to
+ADR 0024").
