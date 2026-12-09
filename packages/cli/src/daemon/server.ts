@@ -25,7 +25,7 @@ import { defaultSameBox, startHttpRouter, startPgProxy, TLS_ASK_PATH, type Proxy
 import { startQueueTick } from '@hobby.sh/queue'
 import { durableObjectNamespaces } from './alarms.js'
 import { cronState, postScheduled, scheduledWorkers, startCronScheduler } from './crons.js'
-import { createCaddyManager, type CaddyManager } from './caddy.js'
+import { caddyHostPaths, createCaddyManager, type CaddyManager } from './caddy.js'
 import { createHttpProxyDeps, createProxyDeps, getOrCreateWake, getWakeRefusal, isResourceWakeHeld, type DaemonContext } from './context.js'
 import { proxySocketPath } from './proxy-link.js'
 import { onSigterm } from './restart-request.js'
@@ -647,7 +647,7 @@ export async function startDaemon(
     ? (opts.caddy ??
       createCaddyManager(ctx.runtime, {
         adminPort: ctx.config.caddyAdminPort,
-        caddyfilePath: join(ctx.paths.home, 'caddy', 'Caddyfile'),
+        ...caddyHostPaths(ctx.paths.home),
       }))
     : null
 

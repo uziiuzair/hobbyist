@@ -51,12 +51,6 @@ caller, `tickOneQueue` (`packages/queue/src/tick.ts`), and `drainableQueues`
 (`packages/cli/src/daemon/queues.ts`) excludes any queue whose consumer is
 null, undeployed or released.
 
-### Caddy's certificate store is not persisted
-
-The Caddy container is created with no volume, so replacing it re-issues every
-certificate. On a busy box that runs into Let's Encrypt rate limits. Avoid
-recreating the container casually until this is fixed.
-
 ### ext4 has no reflinks
 
 Cheap copies need a reflink-capable filesystem: XFS with reflinks, ZFS, or APFS.
