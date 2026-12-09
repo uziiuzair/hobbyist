@@ -10,7 +10,7 @@ set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 OUT="${OUT:-$(mktemp -d "${TMPDIR:-/tmp}/hobby-f0-logs.XXXXXX")}"
 rc=0
-for s in 10-etcd-rbac 20-etcd-client-bun 30-etcd-peer-trust 40-etcd-voters 50-headscale; do
+for s in 10-etcd-rbac 20-etcd-client-bun 30-etcd-peer-trust 40-etcd-voters 45-etcd-voter-window 50-headscale; do
   if "$HERE/$s.sh" > "$OUT/$s.log" 2>&1; then r=ok; else r=FAILED; rc=1; fi
   printf '%-22s %-7s %s\n' "$s" "$r" "$(grep -E '^-- ' "$OUT/$s.log" | tail -1)"
 done

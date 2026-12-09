@@ -1,11 +1,14 @@
 # Mesh and membership: design
 
 Status: PROPOSED (ADR 0024, pending approval)
-Date:   2026-11-23, revised 2026-12-09 after review on PR #230
+Date:   2026-11-23, revised 2026-12-09 after review on PR #230 and the local
+        F0 run
 
 Nothing in this document is built. Every command, key and endpoint below is a
 proposal. Evidence for the choices is in
-`docs/fleet/research/2026-11-23-mesh-and-membership-prior-art.md`. It depends
+`docs/fleet/research/2026-11-23-mesh-and-membership-prior-art.md` and, for
+what F0 has already checked, `docs/fleet/research/2026-12-09-f0-local-results.md`.
+It depends
 on ADR 0026 (accounts and one org), on PR #231, and parts of F5 depend on
 that ADR's Phase E, which is not built. Those parts are marked.
 
@@ -46,6 +49,10 @@ What an operator gets:
 - **Fleet document.** The one record, signed by the authority, that says who
   is in the fleet (F4).
 - **Index.** The keys in etcd described in F4. It holds pointers, never data.
+- **Assertion.** The signed, one-use pass the identity node issues for one
+  forwarded request (F5). The review on PR #230 calls it "the pass".
+- **Learner.** An etcd member that receives the log but does not vote. Every
+  voter starts as one (F3).
 
 The running example: **auth** is the authority, **node-a** and **node-b**
 are data nodes, and node-a is the identity node.
@@ -66,51 +73,85 @@ are data nodes, and node-a is the identity node.
 ## F0. Measure and verify before building
 
 Footprint and stability numbers in the research are recalled, not measured,
-and several behaviours below are assumed. Before F1, on real boxes, with
-hardware, disk type and versions stated:
+and several behaviours below were assumed. F0 checks them before F1, with
+hardware, disk type and versions stated. Results go in
+`docs/fleet/research/`, dated, and every check is a script in
+`scripts/fleet-f0/` (its `README.md` says how to run each).
+
+The checks that need no real VPS ran in Docker on 2026-12-09:
+`docs/fleet/research/2026-12-09-f0-local-results.md`, against etcd v3.6.17
+and v3.7.4, Bun 1.3.5 with `etcd3` 1.1.2, Headscale v0.29.7 and Tailscale
+1.78.1, 1.80.0 and 1.104.7. This spec already reflects what they found.
+
+**Settled by the local run:**
+
+3. **etcd permissions.** PASS through the gRPC client: the F3 table holds,
+   with three findings now written into F3 and Security (only `root` can
+   snapshot, a node can delete every name, the etcd server certificate needs
+   clientAuth too). The HTTP/JSON gateway cannot carry a certificate's common
+   name, so it is rejected (F3).
+4. **From Bun.** `etcd3` under Bun 1.3.5 over mutual TLS does range, put,
+   txn, lease grant, keepalive, watch and the F4 create flow, with ECDSA
+   P-256 server certificates. It cannot handshake with an Ed25519 server
+   certificate, so every leaf is P-256 (F1).
+5. **etcd peer trust.** Client certificates, other common names and revoked
+   peer certificates are refused on the peer port. The list is reread on
+   every new connection, must be DER, and fails closed when malformed. It
+   does not cut off a running voter; `member remove` does (F3).
+6. **Ports, in part.** A path is direct when a peer's `CurAddr` is
+   non-empty (F3). The ports themselves need real NAT.
+7. **Headscale, in part.** Key expiry is off for pre-auth-key nodes and can
+   be disabled per node. v0.29.7 accepts Tailscale 1.80.0 and 1.104.7 and
+   refuses 1.78.1. Pre-auth keys are single-use and expire. Deleting a node
+   takes it off the mesh.
+
+The voter changes of F3 and F7 (learners, promotion, the two-voter window
+freezing with one down, `member remove` needing a retry, three voters
+losing one and two, recovering from a snapshot with users and roles intact,
+and two learners caught up and promoted back to back under `--max-learners
+2`) and the F4 create flow under a lease also ran and hold, with the
+findings written into F3 and F4.
+
+**Still to run on real boxes:**
 
 1. **Footprint.** On a 1 vCPU, 1 GB VPS: `tailscaled` plus one etcd member.
    On a 1 vCPU, 512 MB VPS: the authority (Headscale, one etcd member, the
    daemon in authority mode). Resident memory, idle CPU, disk writes per
-   minute.
+   minute. `scripts/fleet-f0/vps/footprint.sh`.
 2. **Stability.** Three etcd voters on three providers with direct mesh
    paths. Leader elections per hour at default timeouts and at heartbeat
-   500 ms, election 5000 ms.
-3. **etcd permissions, as the daemon will call etcd.** With client
-   certificate authentication, a user whose role has read-write on
-   `/hobby/v1/nodes/<id>/` and `/hobby/v1/names/` and read on `/hobby/v1/`
-   can grant and keep alive leases, attach them to its own keys, and run the
-   transactions in F4, and is refused a write anywhere else. This must be
-   tested through the client the daemon will use (item 4). If the HTTP/JSON
-   gateway does not carry the certificate's common name through to the
-   permission check, the daemon uses the gRPC client, or per-node etcd
-   passwords if that fails too.
-4. **From Bun.** The `etcd3` npm client (`@grpc/grpc-js`) under Bun 1.3.5, and
-   etcd's HTTP/JSON gateway with `fetch`, over mutual TLS: range, put, txn,
-   lease grant, keepalive, watch.
-5. **etcd peer trust.** That a member started with a separate peer CA,
-   `--peer-cert-allowed-cn hobby-voter` and a peer revocation list refuses
-   raft traffic from a client certificate, from a peer certificate with
-   another common name, and from a revoked peer certificate, and how the list
-   is reloaded.
-6. **Ports.** Which ports the authority and a data node must open (expected:
-   TCP 443 and UDP 3478 on the authority, UDP 41641 on data nodes,
-   optional). How to tell from `tailscale status --json` whether a path
-   between two nodes is direct or relayed.
-7. **Headscale.** Whether its built-in ACME (Let's Encrypt) works on the
-   authority with nothing in front of it, whether key expiry can be disabled
-   for one node, and which Tailscale client versions the pinned Headscale
-   supports.
+   500 ms, election 5000 ms. `scripts/fleet-f0/vps/elections.sh`.
+6. **Ports and paths through real NAT.** Which ports the authority and a
+   data node must open (expected: TCP 443 and UDP 3478 on the authority, UDP
+   41641 on data nodes, optional), and which pairs get a direct path.
+   `scripts/fleet-f0/vps/paths-and-ports.sh`.
+7. **Headscale's built-in ACME** on the authority with nothing in front of
+   it. Needs a public DNS name; by hand, steps in `scripts/fleet-f0/README.md`.
 8. **A Mac Mini.** Whether it can run `tailscaled`, etcd as a binary and the
    daemon as a voter, and whether a data node there can bind the mesh
-   address.
+   address. `scripts/fleet-f0/vps/mac-mini.sh`.
+9. **The two-voter window,** on the same three boxes as item 2: the time
+   from the commit of node-a's promotion to the commit of node-b's, with the
+   sequence F3 uses (both learners caught up first, under `--max-learners
+   2`), over at least ten runs, worst case reported.
+
+**Still to run locally:**
+
+10. **Certificate renewal without a restart.** That etcd picks up renewed
+    server and peer certificate files for new connections when they are
+    renamed into place, and that a Bun listener can swap its certificate
+    for new connections, as F1 "Certificates" relies on.
+11. **A snapshot from a member without a majority.** That `etcdctl snapshot
+    save` as `root` against a surviving member of a cluster that has lost
+    its majority returns that member's data, as `hobby fleet recover`
+    tries first (F7).
 
 **Exit:** the data node additions use under 200 MB resident on the 1 GB box,
 the authority fits in 512 MB, the three-voter etcd has no more than one
-election per hour at the raised timeouts, and items 3 and 5 hold. If any
-fails, stop and reopen ADR 0024 (rqlite is the named fallback for etcd).
-
-Results go in `docs/fleet/research/`, dated.
+election per hour at the raised timeouts, and the two-voter window is under
+ten seconds at its worst. If footprint or stability fails, stop and reopen
+ADR 0024 (rqlite is the named fallback for etcd). If only the window fails,
+reopen F3's promotion sequence.
 
 ## F1. The authority
 
@@ -132,8 +173,10 @@ address on Linux and macOS alike.
 
 `hobby fleet init --name <fleet> --host <dns name>` on the authority:
 
-1. Refuses unless `<dns name>` resolves to this box's public address. The
-   DNS name is what lets a replacement authority take over (F7).
+1. Refuses unless `<dns name>` resolves to this box's public address, and
+   refuses a box that has any project or an org, since the authority holds
+   neither (ADR 0024 decision 2). The DNS name is what lets a replacement
+   authority take over (F7).
 2. Starts Headscale, supervised, with its state under
    `$HOBBY_HOME/fleet/authority/headscale/` (mode 0700), on TCP 443 with a
    certificate from its built-in ACME, or from operator-provided files
@@ -141,15 +184,25 @@ address on Linux and macOS alike.
    Caddy, so 443 is free. Headscale's own relay is enabled. Tailscale's
    public relays are off by default (`fleet.publicDerp: false`), and F3 makes
    sure the index does not depend on any relay.
-3. Creates two Ed25519 CAs under `$HOBBY_HOME/fleet/authority/ca/`, mode
-   0600: the **fleet CA**, which signs node client certificates and the fleet
-   document, and the **peer CA**, which signs etcd peer certificates for
-   voters only.
+3. Creates two CAs under `$HOBBY_HOME/fleet/authority/ca/`, mode 0600, valid
+   for ten years: the **fleet CA**, which signs node certificates and the
+   fleet document, and the **peer CA**, which signs etcd peer certificates for
+   voters only. The CA keys may be Ed25519. Every leaf certificate is ECDSA
+   P-256, because Bun 1.3.5 cannot complete a TLS handshake with a server
+   that presents an Ed25519 certificate (F0 local results, "The client from
+   Bun"), and a daemon verifies etcd's client port and every fleet listener
+   as a server. The leaf certificates, their usages and their lifetimes are
+   in "Certificates" below. It also writes an empty peer revocation list,
+   in DER and signed by the peer CA, since etcd refuses every peer while the
+   list file is missing, empty or malformed (F3).
 4. Brings the authority onto the mesh with a pre-auth key from its own
    Headscale.
 5. Starts etcd as the only voter, enables etcd authentication, creates the
    `authority` user (read-write on `/hobby/v1/`) and the `root` user etcd
-   requires, and writes the first fleet document (F4, epoch 1).
+   requires, and writes the first fleet document (F4, epoch 1). The `root`
+   client certificate stays on the authority. Only `root` can take snapshots,
+   change membership and manage users (F0 local results, "etcd permissions"),
+   so those are the authority's jobs alone.
 6. Creates the **recovery key**, an X25519 key pair in the `age` format. The
    authority keeps only the public half, and encrypts every export to it
    (F7). The private half is written to `--recovery-key-out <file>`, mode
@@ -162,11 +215,100 @@ The authority runs the daemon in authority mode
 nothing else. It starts no proxy, no Caddy and no containers, and refuses
 `hobby new`.
 
+### Certificates
+
+The authority signs every certificate. No other box holds a CA key.
+
+| Certificate | CA | Held by | Common name | SAN | Usages |
+|---|---|---|---|---|---|
+| Node client | fleet | every node, the authority included | the node id (`authority` for the authority) | none | clientAuth |
+| Listener | fleet | every node | the node id | the node's mesh IP | serverAuth |
+| etcd server | fleet | every voter | the node id | the node's mesh IP | serverAuth and clientAuth |
+| etcd peer | peer | every voter | `hobby-voter` | the node's mesh IP | serverAuth and clientAuth |
+| `root` | fleet | the authority only | `root` | none | clientAuth |
+
+All are ECDSA P-256. The etcd server certificate carries clientAuth as well,
+because etcd's built-in gateway dials its own client port with it and logs
+`incompatible key usage` otherwise. The peer certificate names the voter's
+mesh IP because etcd checks that a connecting peer's certificate matches the
+address it connects from, and with `--accept-dns=false` no name would
+resolve (F0 local results, "Peer trust"). A client of a fleet listener
+checks that the certificate chains to the fleet CA, names the mesh IP it
+dialled, and has as its common name the member the fleet document lists at
+that address.
+
+**Lifetime.** Every leaf certificate is valid for 365 days, with `notBefore`
+set five minutes in the past for clock drift. A node is cut off by removal
+(F6), never by waiting for expiry. A leaked node key is a compromised node,
+and is handled by removing it: until then its holder can renew as that node,
+as it could act as that node.
+
+**Renewal.** Each node's daemon renews its own certificates once 60 days or
+fewer remain, checking at start and every hour:
+
+1. It makes a new key per certificate and calls `POST
+   /v1/fleet/certificates/renew` on the authority's fleet listener with its
+   current client certificate and one signing request per certificate it
+   holds.
+2. The authority signs only if the caller's client certificate fingerprint is
+   listed for a member in the current fleet document and is not revoked. It
+   ignores the request's subject and SAN: the common name is the caller's
+   node id, the SAN is the mesh IP the fleet document lists for it, and voter
+   certificates are issued only to voters. On this one endpoint an expired
+   client certificate is accepted if it meets those conditions and expired
+   less than 180 days ago, so a node
+   whose certificates lapsed while the authority was down can renew once it
+   returns. The fleet listener asks for a client certificate in the TLS
+   handshake but checks it itself after the handshake, chain, expiry and
+   fleet document, which is what lets this one endpoint skip the expiry
+   check. The listener, etcd server and peer certificates are signed and
+   returned at once. A new client certificate is returned only after the
+   authority has written a fleet document listing its fingerprint beside the
+   old one, since no listener would accept it before. If the index is
+   unavailable, the client certificate is refused for now and the node
+   retries. The other three never wait for the index, so voters whose peer
+   certificates lapsed can renew them and bring the index back.
+3. The node writes each new certificate and key to a temporary file and
+   renames it into place, so etcd and the listener never read half a file.
+   etcd rereads its certificate files on new connections, and the daemon's
+   listener loads the new certificate for new connections (F0 item 10 is to
+   confirm both). Existing connections finish on the old one.
+4. The node confirms. The authority writes a further fleet document without
+   the old fingerprint, retrying until the index takes it, and the node
+   deletes the old keys. Until the old
+   certificate expires it still chains to the fleet CA, so etcd would accept
+   it, but its key no longer exists on any box.
+
+The authority renews its own certificates the same way, locally, by the
+same rules: its peer and server certificates never wait for the index.
+
+**If the authority is down when renewal is due,** nothing changes for 60
+days: the node retries every hour on its current certificates. `hobby fleet
+status` warns from 60 days before expiry and reports an error from 14. If a
+certificate expires anyway, that node loses the index, the fleet listeners
+and, on a voter, raft, exactly as if its mesh were down: it keeps serving its
+projects and refuses index changes. If every voter's peer certificate
+expires, the index stops until the authority is back and the voters renew.
+Step 2's acceptance of an expired certificate is what makes that return
+automatic.
+
+**Revocation and renewal.** A removed node is not a member, so its renewal is
+refused. Removal revokes every fingerprint listed for the node (F6), and the
+fleet document keeps each revoked fingerprint with its expiry until that date
+passes, so the list stays short.
+
+**A changed mesh IP.** Headscale keeps a node's address for as long as the
+node exists, so this is rare. If it happens, the authority, which checks
+Headscale every minute, writes a fleet document with the new address and,
+for a voter, updates the etcd member's peer address. The node, which sees its
+own address change in `tailscale status --json`, renews at once, and the new
+certificates carry the new SAN.
+
 ## F2. Invites and joins
 
 ### Inviting
 
-`hobby fleet invite [--expires 1h] [--no-vote] [--out <file>]` runs on the
+`hobby fleet invite [--expires 1h] [--no-vote] [--identity] [--out <file>]` runs on the
 authority's unix socket, by its box owner. Once ADR 0026's Phase E ships, an
 org admin can also run it from any node: it is forwarded with an assertion
 for the `fleet.invite` action (F5), which the identity node grants to admins
@@ -174,11 +316,11 @@ only. A node certificate alone can never create an invite. It:
 
 1. Creates a single-use Headscale pre-auth key that expires with the invite.
 2. Creates a one-time secret, and records its SHA-256 as `{state: open,
-   expiresAt, noVote}` in `$HOBBY_HOME/fleet/authority/invites.json` (mode
+   expiresAt, noVote, identity}` in `$HOBBY_HOME/fleet/authority/invites.json` (mode
    0600) on the authority's own disk. Invites are never kept in etcd, because
    a voter can write anything there.
-3. Prints a join token once: the authority's DNS name, the fleet CA
-   fingerprint, the pre-auth key and the secret. With `--out` it writes it to
+3. Prints a join token once: the authority's DNS name, its mesh IP, the
+   fleet CA fingerprint, the pre-auth key and the secret. With `--out` it writes it to
    a file, mode 0600, and prints nothing. The token is never logged. The docs
    say to move it by file, never by chat.
 
@@ -189,27 +331,46 @@ join is resumable: every step records its progress in
 `$HOBBY_HOME/fleet/join.json`, and `hobby fleet join --resume` continues from
 the last finished step.
 
-1. Refuses if the box is already in a fleet.
+1. Refuses if the box is already in a fleet, and refuses if `tailscaled` is
+   logged in to any other control server (a personal tailnet that
+   `tailnet.ts` noticed, or a fleet the box left with `--force`), since
+   `tailscale up --login-server` would move the box off it and could cut the
+   operator's own remote access. `--replace-tailnet` runs `tailscale logout`
+   first and goes on.
 2. Runs `tailscale up --login-server https://<dns name> --authkey <key>
-   --hostname <label> --accept-dns=false --accept-routes=false`.
-3. Calls the authority's join endpoint over the mesh (F5), verifying the
-   authority's TLS certificate against the token's fleet CA fingerprint. It
-   sends the secret, a certificate signing request, its project names, and
-   whether it has an org (ADR 0026).
+   --hostname <label> --accept-dns=false --accept-routes=false`. Whether
+   the step worked is decided by `tailscale status --json` reporting
+   `BackendState: Running`, polled for up to 30 seconds, never by the exit
+   code of `tailscale up`: in the local F0 run it once exited non-zero with a
+   stale error after a join that had succeeded. `--resume` makes the same
+   check before deciding whether to run this step again.
+3. Calls the authority's join endpoint at the mesh IP in the token (F5),
+   verifying that the authority's listener certificate chains to the CA
+   whose fingerprint the token holds, names that mesh IP, and has the common
+   name `authority`. It sends the secret, signing requests for its client
+   and listener certificates (F1, "Certificates"), its project names,
+   whether it has an org (ADR 0026), and if so the org's assertion public
+   key.
 4. The authority checks, in its own invite file, that the invite is `open`
-   and unexpired, then that no project name is taken and that the box does
-   not bring an org into a fleet that has one. If any check fails it refuses,
+   and unexpired, then that no project name is taken, that the label is not
+   already used by a member, and that the box brings an org only if the
+   invite was made with `--identity` and the fleet has none. An invite
+   without `--identity` refuses a box with an org, so no box becomes the
+   identity node, which controls the fleet's access, by accident. If any check fails it refuses,
    listing the reasons, deletes the box's Headscale node, and marks the invite
    `refused`. The pre-auth key was spent at step 2, so the operator makes a
    new invite after fixing the cause.
 5. Under the invite file's lock, only if the invite is still `open`, the
    authority marks it `claimed` with a new node id and the public key from the
    box's signing request. A second use of the token fails here.
-6. The authority assigns the node id `node-<uuid>`, never reused, and signs a
-   client certificate whose common name is that id, with the client-auth
-   extended key usage only. The CSR's subject is ignored. `--name` is a
-   label shown to people, never an identity, and the labels `authority` and
-   `root` are refused. It creates an etcd user for that id with the data node
+6. The authority assigns the node id `node-<uuid>`, never reused, and signs
+   the node's client and listener certificates as F1 "Certificates" lays
+   out: common name that id, the listener's SAN the mesh IP Headscale gave
+   the node at step 2, the client certificate with clientAuth only. The
+   signing requests' subjects and SANs are ignored. `--name` is a label
+   shown to people, never an identity. Labels are unique in the fleet, and
+   `authority` and `root` are refused, so every command that takes `<node>`
+   accepts the node id or the label. It creates an etcd user for that id with the data node
    role (F3), adds the node to the fleet document as a non-voter (F4, a new
    epoch), and returns the certificate and the fleet document. The invite
    stays `claimed` until the node confirms at the end of step 7, so a lost
@@ -220,10 +381,19 @@ the last finished step.
    registers each of its projects with the create flow (F4).
 8. If the box brought an org, the authority records it as the identity node
    in the fleet document, with the node's assertion public key. `hobby create
-   org` is refused on a fleet node, so the identity node can only change by a
-   box with an org joining an org-less fleet, which the authority's invite
-   already allowed.
+   org` is refused on a fleet node (identity Phase G, G4), so the identity
+   node can only change by a box with an org joining an org-less fleet with
+   an `--identity` invite. Uzair accepted the consequence as
+   a limitation on 2026-12-09: a fleet that starts without an org gets one
+   only when a box that already has an org joins it.
 9. Voter promotion (F3) runs.
+
+Step 2 puts the box on the mesh before the invite is checked. Every minute
+the authority deletes any Headscale node that is not a member in the fleet
+document and whose invite is no longer `open` or has expired, so a join that
+was abandoned, or a stolen token used without the secret, does not leave a
+box on the mesh. Pre-auth-key nodes never expire on their own (F0 local
+results, "Headscale").
 
 If the join stops between steps 5 and 7, `--resume` finishes it. If it is
 abandoned, `hobby fleet remove <label>` on the authority cleans up.
@@ -238,11 +408,36 @@ whatever its etcd role says. So etcd's permissions (below) limit non-voters
 only, and:
 
 - **Peer certificates go to voters only,** from the peer CA, all with one
-  common name, `hobby-voter`. Every member trusts only the peer CA, accepts
-  only that common name (`--peer-cert-allowed-cn`), and loads a peer
-  revocation list the authority keeps current. So a non-voter's client
-  certificate, or a former voter's peer certificate, cannot speak raft (F0
-  item 5).
+  common name, `hobby-voter`, and each naming its voter's mesh IP (F1,
+  "Certificates"). Every member trusts only the peer CA and accepts only
+  that common name (`--peer-cert-allowed-cn`). So a non-voter's client
+  certificate cannot speak raft (F0 local results, "Peer trust").
+- **A voter is removed by `etcdctl member remove`, nothing else.** The local
+  F0 run revoked a running voter's peer certificate and it kept writing
+  through raft, even after a restart: the revocation list is checked only by
+  the member accepting a connection, and the other members still dial the
+  revoked voter with their own valid certificates. `member remove` cut it off
+  at once. So every flow that takes a voter out (F6, F7) runs `member remove`
+  first.
+- **The peer revocation list stops a removed voter rejoining.** Every member
+  loads it with `--peer-crl-file` and rereads it on each new peer
+  connection, so a removed voter's peer certificate cannot be used to join
+  again. etcd refuses every peer connection, valid voters included, while the
+  file is PEM, empty or malformed. So the authority writes it in DER only,
+  and changes it one voter at a time: it sends the new list to that voter's
+  daemon over the fleet listener, the daemon checks it parses and is signed
+  by the peer CA, writes it to a temporary file and renames it into place,
+  and the authority then opens a new TLS connection to that member's peer
+  port with its own peer certificate (`GET /members`, as the F0 check did),
+  which makes etcd read the new list, before sending it to the next voter.
+  For the authority's own member, the daemon on the authority makes the same
+  check with the authority's peer certificate against its own peer port. If
+  the check fails, the authority tells that voter's daemon to put the
+  previous file back, and stops the rollout. A voter that is down is skipped:
+  its daemon fetches the current list from the authority before starting
+  etcd, and the authority sends it again once the voter is back. A list past its
+  `nextUpdate` is still used, so an authority that is down for a long time
+  does not cut raft.
 - **A voter is trusted with the index's contents,** and can corrupt or freeze
   it. It is not trusted with access: everything that grants access is in
   the signed fleet document (F4), which a voter cannot forge.
@@ -253,27 +448,112 @@ The count is always 1, 3 or 5.
 
 - A fleet starts with one voter, the authority. With one voter, the index is
   available exactly while the authority is up and reachable.
-- A data node is promoted only if `tailscale status` shows a direct path, not
-  a relayed one, between it and every other voter, and it was not joined
-  with `--no-vote`. Otherwise it stays a non-voter, and `hobby fleet status`
-  says why. So the majority never depends on the authority's relay.
-- When two data nodes can be promoted and there is one voter, the authority
-  promotes both in one step: add the first as a learner, wait for it to catch
-  up, promote it, then the same for the second. If the second fails while
-  the first and the authority are up, the first is removed as a member and
-  the fleet stays at one voter. If the first goes down in that window, the
-  fleet is stuck at two voters with one down, and the way out is `hobby fleet
-  recover` (F7). The window is seconds long.
+- A data node is promoted only if there is a direct path, not a relayed
+  one, between it and every other voter, and between it and the other node
+  promoted with it, and it was not joined with `--no-vote`. Each node reports
+  its own view: its daemon reads `tailscale status --json` and returns, over
+  the fleet listener, which peers have a direct path. A peer's path is
+  direct when its `CurAddr` is a non-empty `ip:port`. `Relay` names the home relay region whether or not the
+  path is relayed, so it is not read (F0 local results, "Headscale").
+  Otherwise the node stays a non-voter, and `hobby fleet status` says why.
+  So the majority never depends on the authority's relay.
 - Later nodes stay non-voters until two can be promoted together, up to five
   voters.
-- When a voter leaves or is removed, the authority promotes a non-voter in
-  its place if one qualifies. Otherwise it removes one more data voter as an
-  etcd member to reach the next odd count: 3 becomes 1, 5 becomes 3.
 - Every minute the authority checks each voter's paths, after a ping to
   warm them, since an idle path can show as relayed. A voter relayed for over
   10 minutes is reported, and swapped for a qualifying non-voter if one
   exists.
 - Laptops and any box that sleeps should be joined with `--no-vote`.
+- A voter should have a stable public address. Peers learn a changed address
+  through Headscale and its relay, both on the authority, so a voter behind
+  home NAT whose mapping changes while the authority is down loses its direct
+  paths until the authority returns. A box behind home NAT is a voter only if
+  the operator accepts that.
+
+### Going from one voter to three
+
+etcd changes membership one member at a time, so one voter cannot become
+three in a single change: the fleet passes through two voters. With two
+voters the majority is two, so losing either one, the authority or the newly
+promoted node, freezes the index until it returns. Learners never count
+toward the majority, so a fleet with one voter and any number of learners
+still needs only the authority. The window that matters runs from the commit
+of node-a's promotion to the commit of node-b's.
+
+etcd's default `--max-learners 1` refuses a second learner while one exists
+(F0 local results, "Voter changes"), so with defaults node-b cannot be
+prepared before node-a is promoted, and the window would include adding
+node-b, starting its etcd and its catch-up. Every member therefore runs with
+`--max-learners 2`, the same value on every member since each member checks
+the limit when it applies the change, and the authority, holding `root`:
+
+1. Asks node-a's daemon, over its fleet listener with the `authority`
+   certificate, for signing requests for an etcd server and a peer
+   certificate, signs them (F1, "Certificates"), and sends them back with the
+   current peer revocation list and the member list.
+2. Adds node-a as a learner (`member add --learner` with
+   `https://<node-a mesh IP>:2380` as its peer URL), and node-a's daemon
+   starts its etcd member with `--initial-cluster-state existing`.
+3. Does steps 1 and 2 for node-b.
+4. Waits until both have caught up, which etcd reports by no longer refusing
+   `member promote` with "can only promote a learner member which is in sync
+   with leader". Learners do not vote, so nothing is at risk yet.
+5. Promotes node-a, then node-b at once. This step is the two-voter window.
+6. Writes a new fleet document listing both as voters, so every node adds
+   them to the endpoints it dials.
+
+Every membership call in these steps, and in F6 and F7, is retried every
+second for up to a minute when etcd answers `etcdserver: unhealthy cluster`,
+which it does for a few seconds after a member starts or is promoted (F0
+local results, "Voter changes"). Only after a minute of refusals is the step
+declared failed.
+
+When the step fails:
+
+- **Before step 5,** a learner did not start or catch up: the authority
+  removes both learners and the fleet stays at one voter. Nothing was at
+  risk.
+- **At step 5, node-b's promotion fails** while the authority and node-a are
+  up: the authority removes node-b's learner, then removes node-a as a
+  member, and the fleet is back at one voter.
+- **At step 5, node-a or the authority goes down:** the index is frozen until
+  it returns, then heals on its own, and the authority finishes the step. If
+  node-a never returns, the way out is `hobby fleet recover` (F7).
+
+How long the window is on real boxes is not known yet. In the local F0 run
+in Docker (`scripts/fleet-f0/45-etcd-voter-window.sh`) it was 1.5 to 1.7 s
+with this sequence, Docker overhead included, against 5.6 to 33 s with
+default etcd, where node-b is added and started only after node-a's
+promotion. F0 item 9 times it on the same boxes as the stability test. If it is more than ten seconds there, it is reported in the
+F0 results and this section is reopened before F3 is built.
+
+Three to five voters passes through four, whose majority is three. Four
+voters survive one loss, as three do, so the larger step has no fragile
+window of its own.
+
+### When a voter leaves or is removed
+
+`member remove` is what takes a voter out (above), retried as above.
+
+- **A planned change** (a voter leaving with `hobby fleet leave`, a relayed
+  voter swapped, a voter demoted for its protocol in F8): if a non-voter
+  qualifies, the authority adds it as a learner, waits for it to catch up and
+  promotes it first, then removes the outgoing voter. Three voters become
+  four, whose majority is three and which survive one loss as three do, then
+  three again, so no two-voter window opens.
+- **`hobby fleet remove`:** the node is cut off first (F6), then a
+  replacement is staged and promoted as above.
+- **No qualifying non-voter:** the authority demotes one more data voter to
+  reach the next odd count: 3 becomes 1, 5 becomes 3. Going from three to
+  one passes through two voters for as long as one more `member remove`
+  takes.
+
+**Demoting a voter** that stays in the fleet: the authority runs `member
+remove` for it, the node's daemon stops its etcd member and deletes its etcd
+data directory and its etcd server and peer keys, the authority adds its
+peer certificate to the peer revocation list, and writes a fleet document
+listing it as a non-voter. A later promotion starts it from an empty data
+directory with new certificates, as any learner.
 
 Timeouts come from F0's measurements and are written in the as-built
 section, not guessed here.
@@ -281,20 +561,39 @@ section, not guessed here.
 ### Permissions for clients
 
 etcd authentication is on, with the user taken from the client
-certificate's common name (or as F0 item 3 decides).
+certificate's common name. The daemon speaks etcd's gRPC API through the
+`etcd3` client. etcd's HTTP/JSON gateway is rejected: it answers every request
+made with a client certificate with `400 CommonName of client sending a
+request against gateway will be ignored`, so it cannot carry a per-node user
+at all (F0 local results, "The client from Bun"). The gRPC client carries
+the common name through to every permission check, so per-node passwords are
+not needed.
 
 | Role | Read | Read-write |
 |---|---|---|
+| `root` | everything | everything, plus membership, users, roles and snapshots |
 | `authority` | everything under `/hobby/v1/` | everything under `/hobby/v1/` |
 | `node-<id>` | everything under `/hobby/v1/` | `/hobby/v1/nodes/<id>/` and `/hobby/v1/names/` |
 
-A non-voting data node can write only its own records and names.
+The local F0 run confirmed the `node-<id>` row through the gRPC client:
+refused outside its own prefix (including `nodes/node-ab/` for `node-a`),
+on `fleet`, for a transaction with one operation in another node's prefix
+(refused whole), and for user, role and member changes.
+
+A non-voting data node can write only its own records and names. Within
+that, it can delete every name in one call (`del --prefix
+/hobby/v1/names/`), including names other nodes hold, and it can list every
+lease and every member's URLs, though it cannot keep alive or revoke another
+node's lease. Security covers what that allows.
 
 etcd listens on the mesh address only, with mutual TLS for both client and
 peer traffic. Nodes find the voters' addresses in the fleet document, never
 from a list fixed at join, so the list follows promotions and replacements.
-Each voter snapshots hourly with `etcdctl snapshot save`, keeping 24, under
-`$HOBBY_HOME/fleet/etcd-snapshots/`.
+
+Only the authority takes snapshots, since `etcdctl snapshot save` needs
+`root` and `root` never leaves the authority. It snapshots hourly, keeping 24,
+under `$HOBBY_HOME/fleet/etcd-snapshots/` on the authority, and the newest
+goes into every export (F7). A data voter holds no snapshots.
 
 One module, `packages/cli/src/daemon/fleet/index-client.ts`, is the only code
 that speaks to etcd.
@@ -308,20 +607,28 @@ All keys sit under `/hobby/v1/`. Values are JSON.
 One key, `fleet`, holds `{document, signature}`. The document is:
 
 ```
-{ epoch, fleetId, name, authorityHost, protocol,
+{ epoch, authorityGeneration, fleetId, name, authorityHost, protocol,
+  etcdClusterId,
   members:  [{ id, label, meshAddress, role: authority|voter|nonvoter,
-               certFingerprint, joinedAt }],
-  revoked:  [certFingerprint],
+               certFingerprints, joinedAt }],
+  revoked:  [{ fingerprint, notAfter }],
   identity: { node, assertionKey } | null }
 ```
 
 The authority signs it with the fleet CA key and writes it with a new, higher
 epoch on every change: a join, a promotion, a removal, a leave, a new identity
-node. Every node:
+node, a certificate renewal, a changed mesh address. `certFingerprints` lists
+the node's current client certificate, and during a renewal also the one it
+replaces (F1, "Certificates"). `revoked` holds every peer and client
+certificate taken from a removed node, until its `notAfter` passes. Every
+node:
 
 - verifies the signature against the fleet CA it pinned at join
 - keeps the highest valid epoch it has seen in `$HOBBY_HOME/fleet/document.json`
-- ignores a lower epoch, an invalid signature, or the key's deletion
+- ignores a lower epoch, a lower `authorityGeneration` (F7), an invalid
+  signature, or the key's deletion
+- refuses an etcd member whose responses carry a cluster id other than
+  `etcdClusterId` (F7, "Losing the majority")
 
 So a voter that rewrites or deletes the key changes nothing anyone trusts.
 Membership, revocation, voter addresses and the identity node's assertion
@@ -331,12 +638,19 @@ key are always read from this document.
 
 | Key | Value | Written by |
 |---|---|---|
-| `nodes/<nodeId>/live` | `{version, protocols, meshAddress}`, with a lease (TTL 15 s, kept alive every 5 s) | that node |
+| `nodes/<nodeId>/live` | `{version, protocols, meshAddress}`, with a 15 s lease kept alive every 5 s | that node |
 | `nodes/<nodeId>/projects/<projectId>` | `{name, term, state: creating\|ready, createdAt}` | that node |
 | `names/<projectName>` | `{projectId, node}` | any data node |
 
 `projectId` is the existing id from `store.ts` (`randomUUID`), so it is
 already unique across boxes.
+
+Every lease duration in this design counts from the last keepalive the
+etcd leader saw, and a new leader restarts every lease's clock. In the local
+F0 run a 10 s lease with no keepalive, whose leader was restarted 5 s in,
+lasted 17 to 21 s. So a `live` key disappears 15 s after its node's last
+keepalive, or later if the leader changes in that time, and nothing in the
+design relies on a key vanishing by a fixed deadline.
 
 ### The fleet stamp
 
@@ -359,6 +673,22 @@ reported as in conflict, and changes to it are refused with: `ownership of
 shop is in conflict, see "hobby fleet status"`. A name alone never decides
 where a request goes.
 
+Each node also remembers, in its own store, the owner it last confirmed for
+every `projectId`. Projects never move between nodes in this design, so if
+a project's owner in the index changes while the previous owner is still a
+member in the fleet document, the project is reported as in conflict, as
+above, until `hobby fleet names repair` or `hobby fleet forget-projects` on
+the authority settles it. This stops a compromised voter from deleting
+node-b's record, writing its own, and receiving the requests meant for
+node-b. Once the previous owner is no longer a member (removed, or forgotten
+and rejoined under a new id, as F7 does for the identity node), the new
+owner is accepted.
+
+Uzair accepted this as a limitation on 2026-12-09: a
+project lives on one node, so two records for one name is a fault to repair
+(below), not a state to work around, and changes to that project wait until
+it is repaired. Its owner keeps serving it throughout.
+
 ### Creating a project
 
 On the owner O, with the index reachable:
@@ -369,21 +699,25 @@ On the owner O, with the index reachable:
    attached to that lease. If the name exists, stop, create nothing, and say
    which node holds it.
 2. Write the local store row and create the resources, as today.
-3. In one transaction, only if `nodes/O/projects/<id>` still has the revision
-   written in step 1, put both keys again without the lease and with `state:
+3. In one transaction, only if `nodes/O/projects/<id>` and `names/<name>`
+   both still have the revisions written in step 1, put both keys again without the lease and with `state:
    ready`. Then revoke the lease.
 4. If step 3's comparison fails (the lease was lost, for example to a long
    partition), undo step 2 as a failed create is undone today, and report
    that the name could not be kept.
 
-If the daemon dies after step 1, the keepalive stops, the lease expires and
-both keys disappear on their own. If it dies after step 2, the same happens,
+If the daemon dies after step 1, the keepalive stops, and both keys disappear
+on their own 60 s after the last keepalive, later if the etcd leader changes
+meanwhile. That delay is harmless: step 3 compares the revision, and
+reconcile ignores `creating`. If it dies after step 2, the same happens,
 the local row exists, and reconcile registers it again at the next start. A
 reservation that is `creating` is never touched by reconcile.
 
 ### Deleting a project
 
-Delete the local project first, as today. Then, in one transaction, delete
+With the index unreachable a delete is refused, as ADR 0024 decision 10
+says, so a name is never left pointing at a project that is gone. Otherwise,
+delete the local project first, as today. Then, in one transaction, delete
 `nodes/O/projects/<id>`, and `names/<name>` only if it still holds
 `{projectId: <id>, node: O}`. If the daemon dies between the two, reconcile
 finishes it.
@@ -399,7 +733,9 @@ stamp is wrong, or while a leave is running.
   keep serving.
 - **A `creating` record:** ignore it. Its lease cleans it up.
 - **A `ready` record whose name key is missing:** create it again, only if
-  absent.
+  absent, and list it in `hobby fleet status` as a recreated name with the
+  time, since a missing name is either an interrupted delete or another
+  node deleting names (Security).
 - **A `ready` record whose name key points elsewhere:** report the conflict
   and keep serving. `hobby fleet names repair` (below) settles it.
 - **A `ready` record with no local project:** a candidate for removal.
@@ -429,11 +765,20 @@ on `127.0.0.1`, exactly as `server.ts` binds it today.
 - **The join endpoint** (authority only) is the one endpoint that takes no
   client certificate. It is authenticated by the invite secret (F2).
 - **Every other request** must present a client certificate signed by the
-  fleet CA, whose fingerprint is a member in the current fleet document and
-  not in its revoked list. A certificate alone allows only health and the
-  member list.
-- **Anything that changes a project, reads a project's secrets, or invites
-  or removes a node** also needs an assertion.
+  fleet CA, whose fingerprint is listed for a member in the current fleet
+  document and not in its revoked list. A certificate alone allows health,
+  the member list, the authority's certificate renewal endpoint (F1), the
+  identity node's authorize endpoint (below, whose request carries the
+  person's token) and its clock check, and the calls the fleet itself
+  makes: exports and fleet documents pushed to every node (F7), the path
+  report each node gives the authority, and the voter certificates and
+  peer revocation lists sent to voters (F3), all of which the receiving
+  daemon accepts only from the `authority` certificate.
+- **Every forwarded request about a project needs an assertion, reads
+  included:** its logs, its status, browsing its tables, its connection
+  string, and every change. ADR 0026 limits which projects a person may see,
+  so a read gets the same check a change does. So do the fleet actions,
+  inviting and removing a node.
 
 ### Assertions (needs ADR 0026 Phase E)
 
@@ -443,8 +788,9 @@ section 12). The device flow that issues it is approved on the identity
 node's address, where the person's account lives. The token then works on
 any node, because every node checks it with the identity node.
 
-A person sends their token to whichever node R they chose to talk to. For a
-request about a project, or a fleet action, R:
+A person sends their token to whichever node R they chose to talk to. For
+any request about a project owned by another node, read or change, or a
+fleet action, R:
 
 1. Finds the owner O (F4). For a fleet action, O is the authority.
 2. Calls the identity node's fleet listener, `POST
@@ -487,6 +833,46 @@ What this gives:
 - Removing a person takes effect on their next request on any node, because
   every request is checked live. Nothing is cached.
 
+A request about a project R owns itself is checked by R exactly as ADR 0026
+checks a local request, by asking the identity node with the same call, but
+nothing is forwarded.
+
+### Listing for a signed-in person
+
+`hobby projects` and `hobby fleet status` read names and owners from the
+index, which every node can read. For the box owner that is the whole list,
+as before. For a signed-in person, R shows only the projects ADR 0026 lets
+that person see: it sends the identity node the person's token and the
+project ids it is about to show, in the same authorize call with the list
+action, and shows only the ids that come back. No assertion is issued for a
+listing, since nothing is forwarded. Filtering a list is not one of G1 to G3
+as the identity plan words them (below), so it is the one part of the seam
+still to agree with the identity work. Until it is agreed, a signed-in
+person's fleet-wide listing is refused and only the box owner lists across
+the fleet.
+
+### Who builds what
+
+The identity work (ADR 0026, its plan's Phase G) and the fleet split at the
+pass:
+
+- **Identity owns the decision and the signature.** G1 answers "may this
+  person make this request?" with the action, the project and yes or no,
+  without running the request. G2 lets a node without the accounts have a
+  personal token checked by the identity node. G3 is `POST
+  /v1/fleet/identity/authorize` and the signed 30 second assertion with the
+  fields above; it can only be finished once the fleet listener exists. G4
+  refuses `hobby create org` on a box in a fleet, keyed on the fleet stamp
+  (F4). G5 is the docs and the People screen saying that an org admin acts on
+  every box in a fleet.
+- **The fleet owns everything around it:** the fleet listener, the
+  certificate check on every connection, R finding the owner and forwarding,
+  and what O does with an assertion when it arrives (step 5: signature,
+  audience, expiry, start time, used list, method, path, classification,
+  digest).
+- **The seam** is the authorize call's request and response, and the
+  assertion's fields. Neither side changes them without the other.
+
 ### Reading a connection string
 
 The owner builds a connection string from the resource's password
@@ -512,8 +898,10 @@ this on node-b, or sign in as a person to act on other nodes.`
 ### Before Phase E
 
 No personal token exists yet, so nothing is forwarded. `hobby fleet status`,
-`hobby projects` and `hobby connect` without the password work from any node.
-Every change is made on the owner, by its box owner. `hobby new <name> --on
+`hobby projects` and `hobby connect` without the password work from any node,
+since they read only the index. Every other request about a project, a read
+such as its logs or status included, is made on the owner, by its box owner,
+and is refused elsewhere with the message above. `hobby new <name> --on
 <node>` is refused with the message above unless `<node>` is this node.
 
 ### Surface
@@ -522,7 +910,7 @@ Every change is made on the owner, by its box owner. `hobby new <name> --on
 |---|---|---|---|
 | Create a fleet | `hobby fleet init` | `POST /v1/fleet/init` (socket only) | not exposed: once, on the authority, by hand |
 | Invite | `hobby fleet invite` | `POST /v1/fleet/invites` (authority socket, or an admin after Phase E) | not exposed: it produces a secret |
-| Join | `hobby fleet join --token-file [--resume\|--rejoin]` | `POST /v1/fleet/join` (socket only) | not exposed |
+| Join | `hobby fleet join --token-file [--resume\|--rejoin] [--replace-tailnet]` | `POST /v1/fleet/join` (socket only) | not exposed |
 | Reinvite after a restore | `hobby fleet reinvite <node>` | authority socket | not exposed |
 | Status | `hobby fleet status` | `GET /v1/fleet` | a new fleet status tool |
 | List projects | `hobby projects` | `GET /v1/projects` (fleet-wide on a fleet node) | the existing list tool, which gains the node |
@@ -536,7 +924,7 @@ Every change is made on the owner, by its box owner. `hobby new <name> --on
 | Export the authority | `hobby fleet authority export` | authority socket | not exposed |
 | Fetch an export | `hobby fleet authority fetch-export` | socket only, on a data node | not exposed |
 | Restore the authority | `hobby fleet authority restore` | none: run with the daemon stopped | not exposed |
-| Recover the index | `hobby fleet recover --snapshot <file>` | none: run with the daemon stopped | not exposed |
+| Recover the index | `hobby fleet recover [--snapshot <file>] [--force]` | none: run with the daemon stopped | not exposed |
 | Rejoin etcd | `hobby fleet rejoin-etcd` | socket only | not exposed |
 
 Verbs that hand out secrets or can break the fleet are left out of MCP on
@@ -552,11 +940,14 @@ node in the new fleet document, so its assertion key stops being trusted.
 
 1. Stops reconcile on this node, so nothing is registered again mid-leave.
 2. Deletes its prefix and releases its names, through the delete flow.
-3. Asks the authority to rebalance voters (F3), delete its etcd user, add its
-   certificate to the revoked list and remove it from the members in a new
-   fleet document, and delete it from Headscale.
-4. Stops its etcd, runs `tailscale down`, and removes its fleet stamp and
-   fleet configuration.
+3. Asks the authority to take it out. If it is a voter, the authority
+   promotes a replacement first if one qualifies, then runs `member remove`
+   for it, as a planned change (F3, "When a voter leaves or is removed"). Then it deletes its
+   etcd user, writes a new fleet document without it and with its
+   certificates revoked, adds its peer certificate to the peer revocation
+   list, and deletes it from Headscale.
+4. Stops its etcd and deletes its etcd data, runs `tailscale logout`, and
+   removes its fleet stamp and fleet configuration.
 
 Every local project keeps running, and the box is a single box again.
 
@@ -572,13 +963,26 @@ the authority box being switched off.
 
 On the authority, for a node that is gone or must be cut off. In this order:
 
-1. Writes a new fleet document with the node's certificate revoked and the
-   node out of the members, and deletes its etcd user. From this point no
-   fleet listener accepts it and it can neither read nor write the index.
-2. Deletes it from Headscale, which takes it off the mesh.
-3. Removes its etcd member if it was a voter, and rebalances (F3).
-4. If it was the identity node, clears the identity node in a further fleet
-   document, so a restored identity node can join (F7).
+1. Deletes it from Headscale, which takes it off the mesh at once. This comes
+   first because a compromised voter that is the etcd leader could otherwise
+   drop its own `member remove` and keep heartbeating so that no one else is
+   elected. Off the mesh, it stops heartbeating, and the others elect a new
+   leader.
+2. If it is a voter, runs `member remove` for it, retried as F3 says. This is
+   what takes it out of raft; revoking its peer certificate alone would not
+   (F3, "Who can vote"). This needs the remaining voters to hold a majority.
+   If they do not, no step that writes the index can run: the removal stops
+   here, the node is already off the mesh, and the way on is `hobby fleet
+   recover` (F7), which starts a new cluster without it, followed by `hobby
+   fleet remove` again.
+3. Writes a new fleet document with the node out of the members, every
+   certificate listed for it revoked, and, if it was the identity node, the
+   identity node cleared, so its assertion key stops being trusted in the
+   same step. It deletes its etcd user. From this point no fleet listener
+   accepts it and it can neither read nor write the index.
+4. Adds its peer certificate to the peer revocation list (F3), so it cannot
+   join raft again.
+5. Rebalances voters (F3).
 
 Its project records and their names stay, and `hobby fleet status` marks
 them `ownerGone`, because the data is on that box's disk. `hobby fleet
@@ -602,8 +1006,13 @@ Each case is a written runbook in the site's guides, and each is tested in CI
 
 The authority's state is one folder: Headscale's database and noise key, the
 authority's own Tailscale state (so it keeps its mesh address and identity),
-both CAs, and an etcd snapshot. `hobby fleet authority export` writes it as
-one archive encrypted to the recovery key (F1).
+both CAs, the authority's own certificates and keys (client, listener,
+etcd server, peer and `root`), the peer revocation list, the invite file,
+the newest fleet document, and the newest etcd snapshot the authority took
+(F3). Because the authority's client certificate is in the export, a
+restored authority is still the member every node's listener knows. `hobby
+fleet authority export` writes it as one archive encrypted to the recovery
+key (F1).
 
 The authority writes an export after every change to the fleet document and
 every hour, and sends it over the fleet listener to every data node, which
@@ -622,6 +1031,10 @@ encrypted end to end, but Tailscale then sees which nodes talk to which.
 
 To replace it:
 
+0. Make sure the old authority cannot come back: switch it off and wipe its
+   disk, or have the provider destroy it. A restored copy shares its CA keys
+   and Tailscale node key, so two live authorities would fight over the mesh
+   and both could sign fleet documents.
 1. Install a new small box with `install.sh --fleet-authority`.
 2. Point the fleet's DNS name at it.
 3. On any data node, `hobby fleet authority fetch-export --out <file>`
@@ -629,11 +1042,17 @@ To replace it:
    to the new box, the same way they move any secret file. The export is
    encrypted, so the file alone is not enough to restore it.
 4. `hobby fleet authority restore --from <file> --recovery-key-file <file>`
-   on the new box decrypts and restores Headscale, both CAs and the
-   authority's Tailscale state, and starts them. The data nodes reconnect to
+   on the new box decrypts and restores Headscale, both CAs, the
+   authority's certificates and Tailscale state, and starts them. Every
+   invite still `open` in the restored invite file is marked `void`, since an
+   older export can hold invites that were claimed after it was taken. The data nodes reconnect to
    the mesh through the same DNS name. The new authority then asks every
    reachable node for the fleet document it holds and keeps the highest valid
-   epoch, so joins and removals made after the export are recovered too. If
+   epoch, so joins and removals made after the export are recovered too.
+   It then writes a fleet document with a new epoch and the
+   `authorityGeneration` raised by one, and pushes it to every node. Nodes
+   refuse any document with a lower `authorityGeneration`, whatever its
+   epoch, so an old authority that comes back despite step 0 is ignored. If
    not every member of that document answered, it shows what it found and
    asks the operator to confirm before going on, since a newer document may
    exist on a node that is down.
@@ -644,9 +1063,15 @@ To replace it:
    --token-file <file> --rejoin` on that node brings it back onto the mesh
    with its existing id and certificate, without registering its projects
    again.
-6. If other voters exist, it removes the old authority's etcd member and
-   joins as a new one. If the authority was the only voter, it restores etcd
-   from the export's snapshot, and reconcile registers projects created since.
+6. If other voters exist, it removes the old authority's etcd member with
+   `member remove` and joins as a learner, then is promoted, as F3 does for a
+   replacement voter. Between the two the fleet has one voter fewer, an even
+   count for as long as that takes. If the remaining voters do not hold a
+   majority without the old authority's member (for example only node-a was
+   a voter beside it), the member cannot be removed, and the restore runs
+   `hobby fleet recover` (below) instead. If the authority was the only
+   voter, it restores etcd from the export's snapshot, and reconcile
+   registers projects created since.
 
 If the recovery key is lost, or every copy of the export is, the fleet cannot
 be kept: there is no signing key and no mesh coordinator. The runbook is to
@@ -675,14 +1100,33 @@ With three voters, losing two makes the index unavailable to writes, and to
 reads through any member that cannot reach a majority. Every node keeps
 serving. Once enough voters return, it heals on its own.
 
-If they will not return soon, `hobby fleet recover --snapshot <file>` on the
-authority starts a one-voter etcd from the newest snapshot (`etcdutl snapshot
-restore`). It then writes a new fleet document listing only the authority as
-a voter, and adds the lost voters' peer certificates to the peer revocation
-list every member loads. Nodes only talk to voters in the newest document,
-so if the "lost" voters were only cut off and still form a majority of the
-old cluster, nobody writes to it any more, and what they wrote while cut off
-is dropped. etcd's users and roles are in the snapshot. Client certificates
+If they will not return soon, `hobby fleet recover` on the authority starts
+a one-voter etcd from a snapshot (`etcdutl snapshot restore`). It refuses,
+unless given `--force`, while a majority of the old voters still answer on
+the mesh: then they were only cut off from the authority, the old cluster is
+still taking writes, and recovering would split the index in two. For the
+snapshot it first tries `etcdctl snapshot save` as `root` against any old
+voter that answers, which holds newer data than the authority's own (F0
+item 11 checks that this works without a majority). Otherwise it uses the
+newest the authority took itself (F3), or the one in the newest export if
+the authority was restored first. `--snapshot <file>` names one by hand. Restoring
+gives the new cluster a new cluster id, so members of the old one cannot
+join it: that, not the revocation list, is what keeps the lost voters out
+(F0 local results, "Peer trust"). It then writes a new fleet document listing
+only the authority as a voter, and adds the lost voters' peer certificates to
+the peer revocation list, so those certificates cannot be used to join
+later. The new document also carries the new cluster's id
+(`etcdClusterId`), and the authority pushes it to every node over the fleet
+listener instead of waiting for nodes to read it from etcd, which they could
+only do from the new cluster. Every node checks the cluster id in each etcd
+response header against the document and refuses a member of any other
+cluster. A voter whose newest document no longer lists it as a voter stops
+its own etcd member. So if the "lost" voters were only cut off and still
+form a majority of the old cluster, nobody writes to it once the document
+reaches them, and what they wrote while cut off is dropped. etcd's users and
+roles are in the snapshot, which can be up to an hour old, so `recover`
+then makes etcd's users match the fleet document, as a restore does (step 5
+above): a node that joined after the snapshot gets its user back. Client certificates
 are not stored in etcd and stay valid as long as the fleet document lists
 them. The lost voters stay fleet members. When one comes back, `hobby fleet
 rejoin-etcd` on it wipes its etcd data and adds it as a learner with a new
@@ -702,8 +1146,10 @@ format and index layout. Each node publishes the protocols it supports in its
 
 - A node that does not support the fleet's protocol is refused at join, and
   at start reports itself unable to take part, while still serving its
-  projects. A voter that does not support the fleet's protocol is removed as
-  an etcd member by the authority and promoted again once updated.
+  projects. A voter that does not support the fleet's protocol is demoted by
+  the authority as a planned change (F3, "When a voter leaves or is
+  removed"), so the count stays odd, and can be promoted again once
+  updated.
 - Nodes on different Hobbyist versions work together as long as each supports
   the fleet's protocol.
 - Update order: the authority first, then data nodes one at a time,
@@ -732,15 +1178,22 @@ format and index layout. Each node publishes the protocols it supports in its
 | The mesh on one node | That node serves local and public traffic | Its index access and forwarding | Its `fleet status`, and the others see its lease expire |
 | A node started on the wrong data folder | It serves what it has | Its index writes | `fleet status` and `/v1/health`: stamp mismatch |
 | A node's clock off by over 5 s | Everything local | Assertions to and from it | `fleet status`: clock skew |
+| One voter of two, during promotion (F3) | Every node serves its projects, box owners act locally | Every index write, until it returns or `recover` runs | `fleet status`: index unavailable |
+| The authority when a certificate is due for renewal | Everything, for 60 days | Renewal, retried hourly | `fleet status`: certificate expiring |
+| A node's certificate expired | That node serves its projects | Its index access and the fleet listeners, as for a lost mesh | `fleet status`: certificate expired |
 
 ## Security
 
 - **Join tokens** are single use (the invite is claimed in one transaction),
   expire in an hour by default, are printed once or written to a 0600 file,
-  and are never logged. A refused join leaves no mesh node behind.
+  and are never logged. A refused join leaves no mesh node behind, and the
+  authority deletes within a minute any mesh node left by an abandoned or
+  stolen join (F2).
 - **Node identities** are assigned by the authority (`node-<uuid>`), never
   chosen by the node and never reused. Client certificates carry client-auth
-  only. Peer certificates come from a separate CA and go to voters only.
+  only. Peer certificates come from a separate CA, go to voters only, and
+  name the voter's mesh IP. Every leaf lasts 365 days and is renewed by its
+  node through the authority (F1, "Certificates").
 - **The CA keys** live on the authority only, mode 0600, and in exports
   encrypted to a recovery key that lives on no box in the fleet.
 - **Everything that grants access is signed:** members, revocations, voter
@@ -750,11 +1203,24 @@ format and index layout. Each node publishes the protocols it supports in its
 - **A compromised non-voting data node** can write its own records and names.
   It can squat or redirect a name, which makes that project show as in
   conflict and refuses changes to it until the node is removed and `hobby
-  fleet names repair` has run. It
-  cannot claim another node's project, change membership, or gain a
-  credential.
+  fleet names repair` has run. It can also delete every name in the fleet in
+  one call, which the local F0 run confirmed. Every owner's reconcile
+  recreates its own names within a minute (F4, "Reconcile"), and reports
+  each name it had to recreate in `hobby fleet status`, so a sweep shows as
+  many names recreated at once on every node. etcd does not record which
+  user deleted a key, so the index cannot say which node did it. A node that
+  keeps doing it makes names flicker, which can make a create elsewhere take
+  a name in the gap; that is a conflict, settled by `hobby fleet names
+  repair`. It can list every lease and every voter's URLs, which tells it
+  nothing it could not learn from the fleet document. It cannot claim
+  another node's project, change membership, or gain a credential.
 - **A compromised voter** can additionally corrupt or freeze the index: any
-  project record, any name. That is a denial, not access. It cannot forge the
+  project record, any name. That is a denial, not access. It cannot
+  redirect a project to itself on a node that has seen the real owner,
+  because owners are remembered per node (F4, "Finding a project's
+  owner"). A node that never saw the project, such as one that joined
+  meanwhile, could be redirected, and would send it a person's request,
+  body included, until the conflict is reported. It cannot forge the
   fleet document, so it cannot add or un-revoke a node, mint certificates or
   impersonate the identity node.
 - **A compromised identity node controls the fleet.** It decides every
@@ -768,8 +1234,15 @@ format and index layout. Each node publishes the protocols it supports in its
 - **Org admins act on every node.** ADR 0026 gives an admin everything that
   is not socket-only. In a fleet that holds on every node, including boxes
   that were solo before they joined. The join docs say so.
-- **Removal** revokes the certificate and deletes the etcd user before
-  anything else (F6).
+- **Removal** takes the node off the mesh first, then a voter out of raft
+  with `member remove`, then revokes the node's certificates and deletes its
+  etcd user, before anything else (F6). The peer revocation list only stops a removed voter's
+  certificate joining again (F3).
+- **The mesh has no access policy.** Headscale runs with no ACL, so every
+  node can reach every port of every other node on the mesh. Nothing relies
+  on the mesh for access: etcd and the fleet listener both require mutual
+  TLS, and anything else a node exposes on its mesh address is as reachable
+  as on any network it shares.
 - **No identity data and no project secrets are stored in etcd or cross the
   fleet listener without an assertion.**
 - **Public ports, to be confirmed by F0 item 6.** On the authority: TCP 443
@@ -797,7 +1270,11 @@ the data directories. Leaving the fleet first is never required.
   - Finding the owner with a duplicate `projectId` or name.
   - The fleet document: a lower epoch, a bad signature, a deleted key.
   - Assertions: wrong audience, wrong digest, the query string changed,
-    expired, replayed, issued before start, bad signature, clock skew.
+    expired, replayed, issued before start, bad signature, clock skew, and a
+    forwarded read (logs, status) refused without one.
+  - Certificate renewal: the 60-day trigger, an expired but listed
+    certificate accepted, a removed node refused, the fleet document listing
+    both fingerprints then one.
   - Names repair.
 - **Integration (CI, Linux):** an authority and three data nodes in four
   containers on one Docker network standing in for the mesh, with real etcd
@@ -805,7 +1282,12 @@ the data directories. Leaving the fleet first is never required.
   - init, invite, a refused join (the invite is marked refused, no mesh node
     is left), a join killed
     after the claim and resumed, a token used twice
-  - promotion from one voter to three, and its failure path
+  - promotion from one voter to three under `--max-learners 2`, each failure
+    path of F3, and membership calls retried through `unhealthy cluster`
+  - removing a voter: `member remove` first, then revocation, and the peer
+    revocation list written as DER, swapped atomically, and a malformed one
+    rolled back
+  - renewing every certificate of a voter with no restart
   - a non-voter's certificate refused on the peer port
   - a node writing another node's prefix (refused by etcd)
   - a forged fleet document (ignored by every node)
@@ -824,8 +1306,11 @@ the data directories. Leaving the fleet first is never required.
    F0 item 7 decides.
 2. **A Mac as a voter.** F0 item 8 decides. The design assumes yes for a Mac
    Mini that never sleeps.
-3. **The etcd client.** gRPC, the HTTP/JSON gateway, or per-node passwords.
-   F0 items 3 and 4 decide.
-4. **Moving the authority** to another box without losing it first. The
+3. **Moving the authority** to another box without losing it first. The
    state is one folder and the DNS name decides where nodes look, so it is
    possible. It is not designed here.
+4. **Rotating a CA.** The CAs last ten years. Replacing one before then means
+   every node pinning a new fingerprint, and is not designed here.
+
+The etcd client was an open question until the local F0 run: it is the gRPC
+client (F3).

@@ -40,5 +40,7 @@ holds pointers, never data.
 - **Placement logic.** The operator places and Hobby obeys (ADR 0024 decision
   6). A scheduler proposal needs its own ADR first.
 - **Accounts, roles and sign-in.** ADR 0026 decides them, in `docs/identity/`.
-  This folder only says how one node asks the identity node about a person,
+  This folder only says how one node asks the identity node about a person
+  and what the owner node does with the assertion it gets back. Deciding and
+  signing the assertion is the identity work (Phase G of ADR 0026's plan),
   and identity data never goes into the index.

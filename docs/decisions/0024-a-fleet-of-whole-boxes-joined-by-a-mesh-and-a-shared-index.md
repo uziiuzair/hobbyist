@@ -1,7 +1,8 @@
 # 0024. A fleet of whole boxes, joined by a mesh and a shared index
 
 Status: PROPOSED
-Date:   2026-11-23, revised 2026-12-09 after review on PR #230
+Date:   2026-11-23, revised 2026-12-09 after review on PR #230 and the local
+        F0 run
 
 This ADR lands after PR #231. It depends on ADR 0025 (Hobbyist is the
 infrastructure a business runs on, which supersedes ADR 0007) and ADR 0026
@@ -58,9 +59,9 @@ that never joins one runs no new process.
 runs the mesh coordinator (Headscale), holds the fleet's signing keys, and is
 the first etcd voter. It is the box `hobby fleet init` runs on, it must have a
 public address and a DNS name the operator controls, and it runs the daemon in
-authority mode: no proxy, no Caddy and no containers. Headscale and etcd run as
-pinned, checksum-verified binaries the daemon supervises, on the authority and
-on data nodes alike. Putting these on a box with no projects means the box
+authority mode: no proxy, no Caddy and no containers. Headscale runs on the
+authority only, and etcd on the authority and on data nodes that vote, both
+as pinned, checksum-verified binaries the daemon supervises. Putting these on a box with no projects means the box
 whose loss stops joins and signing is never also a box whose projects are
 down. Its state is one folder, exported after every membership change and
 every hour, encrypted to a recovery key whose private half the operator keeps
@@ -79,14 +80,20 @@ its status, and never installs anything.
 **4. Shared truth lives in etcd, the number of voters is always odd, and a
 vote needs a direct path.** etcd (Apache-2.0) has the primitives needed: a
 linearizable store, leases, watches, transactions that compare on revision,
-and per-user permissions on key ranges. A fleet has one voter (the authority
+and per-user permissions on key ranges. A fleet settles at one voter (the authority
 alone), three or five, never two or four. A node joins as a non-voter. Two
-data nodes are promoted together, taking the fleet from one voter to three in
-one step of a few seconds, and a voter that leaves is replaced, or the count
-drops to the next odd number. A data node is promoted only with a direct mesh
-path, not a relayed one, to every other voter, so the majority never depends
-on the authority's relay. Voters get peer certificates from a separate CA, so
-nothing but a voter can speak etcd's consensus protocol.
+data nodes are promoted together: both are added as learners (non-voting
+members) and catch up first, then promoted one after the other, since etcd
+changes membership one member at a time. Between the two promotions the
+fleet has two voters and losing either freezes the index. That window is
+one promotion long, not measured on real boxes yet, and timing it is part
+of the first step. A voter that leaves is taken out of etcd's membership and
+replaced, or the count drops to the next odd number. A data node is promoted
+only with a direct mesh path, not a relayed one, to every other voter, so
+the majority never depends on the authority's relay. Voters get peer
+certificates from a separate CA, so nothing but a voter can speak etcd's
+consensus protocol, and only removing a voter from etcd's membership stops
+one that already does.
 
 **5. The index holds pointers, never data, and nothing in it grants access
 unless the authority signed it.** Who is in the fleet, which certificates are
@@ -120,16 +127,24 @@ multi-node Postgres ADR designs.
 gives a box one org or none. A fleet extends that to one org or none per
 fleet. The org's accounts stay in the `identity.db` of the box that had the
 org, which becomes the fleet's identity node. A joining box that brings a
-second org is refused. No identity data is written to the index.
+second org is refused, and `hobby create org` is refused on a fleet node. So
+a fleet that starts without an org gets one only when a box that already has
+one joins it, which Uzair accepted as a limitation on 2026-12-09. No
+identity data is written to the index.
 
 **8. A person acts on another node through a one-use assertion, never by
 handing over their credential.** The same holds for fleet actions such as
-inviting or removing a node, whose audience is the authority. The credential is the personal token of ADR
-0026's Phase E (the CLI signing in as a person). When a person asks node R to
+inviting or removing a node, whose audience is the authority. The credential
+is the personal token of ADR 0026's Phase E (the CLI signing in as a person).
+Every forwarded request about a project needs an assertion, reads included
+(its logs, its status, its tables), because ADR 0026 limits which projects a
+person may see. A node certificate alone allows only health, the member list
+and the fleet's own housekeeping. When a person asks node R to read or
 change a project owned by node O:
 
-- R sends the person's token to the identity node, with the project and the
-  action. The identity node checks the token, the person's role and their
+- R sends the person's token to the identity node, with the request's
+  method, path and body digest. The identity node derives the action and
+  project itself, and checks the token, the person's role and their
   project permissions, live, exactly as ADR 0026 does for a local request.
 - If allowed, the identity node returns a signed assertion naming the person,
   the action, the project, the owner node O as its only audience, a digest of
@@ -141,8 +156,16 @@ change a project owned by node O:
 The person's token only ever goes to the box they chose to talk to and to the
 identity node. A node that falsely claimed to own a project would receive an
 assertion that works only at itself, for that one request. Removing a person
-takes effect on the next request, since every forwarded change is checked
+takes effect on the next request, since every forwarded request is checked
 live. Nothing is cached.
+
+The work splits at the assertion. The identity work, Phase G of ADR 0026's
+plan, owns the decision and the signature: asking whether a person may make
+a request without running it, checking a personal token for another node,
+the authorize endpoint and the signed assertion, refusing `hobby create org`
+in a fleet, and saying in the docs that an org admin acts on every box. The
+fleet owns the listener, the certificate check, and what the owner node does
+with an assertion when it arrives.
 
 **9. Node identities are assigned by the authority, and removal revokes
 them.** A joining box proves itself with a one-time invite secret. The
@@ -150,10 +173,14 @@ authority, and only the authority, issues invites and signs certificates. It
 names the node `node-<uuid>`, never reused, and ignores any name the box asks
 for. A node's certificate lets it write its own records and names and read
 the rest, and nothing more: it can never change another node's project or
-create an invite. Removing a node revokes its certificate in a new fleet
-document, deletes its etcd user and deletes it from Headscale, before anything
-else. Leaving does the same once the node has removed its own records. A removed node that comes back cannot reach the index or the
-mesh.
+create an invite. Certificates last a year, and each node renews its own
+through the authority from 60 days before expiry, so an authority that is
+down for up to 60 days delays no renewal that matters. Removing a node deletes
+it from Headscale, takes it out of etcd's membership if it is a voter, then
+revokes its certificates in a new fleet document and deletes its etcd user,
+before anything else. Leaving does the same once the node has
+removed its own records. A removed node that comes back cannot reach the
+index or the mesh.
 
 **10. A partition never stops a node serving what it owns.** With one owner
 per project, nothing else can take a project over without an operator act. A
@@ -194,6 +221,9 @@ exactly as today. The index holds no data, so leaving needs nothing from it.
 - **Signed identity tokens checked without asking anyone.** They stay valid
   until they expire, so removing a person would not be immediate, which ADR
   0026 requires.
+- **etcd's HTTP/JSON gateway.** It ignores a client certificate's common
+  name, so it cannot carry a per-node etcd user. The daemon uses etcd's gRPC
+  API, which does (checked locally in F0 on 2026-12-09).
 - **Raft embedded in the daemon.** No production-grade Raft exists in
   TypeScript. Owning a consensus implementation is a project of its own.
 - **Postgres as the shared store.** Circular: the store that decides who owns
@@ -227,19 +257,36 @@ exactly as today. The index holds no data, so leaving needs nothing from it.
   there, so while it is down no person can sign in or act over the network on
   any node. The box owner (the unix socket, the operator password and legacy
   tokens) keeps working on every node, for that node's own projects.
-- **Changing a project on another node needs Phase E of ADR 0026.** Until the
-  CLI can sign in as a person, a project is changed on its own node. Listing
-  and status work across the fleet from the start.
+- **Reading or changing a project on another node needs Phase E of ADR
+  0026.** Until the CLI can sign in as a person, a project's logs, status,
+  tables and changes are reached on its own node. The fleet-wide list of
+  projects and owners, and fleet status, work for the box owner from the
+  start.
+- **A name conflict blocks changes to that project until it is repaired.**
+  A project lives on one node, so two records for one name is a fault to
+  repair, not a state to work around. Its owner keeps serving it. Uzair
+  accepted this on 2026-12-09.
+- **Going from one voter to three passes through two,** for as long as one
+  promotion takes, and losing either voter then freezes the index until it
+  returns or `hobby fleet recover` runs. etcd allows no way round it, since it
+  changes membership one member at a time.
 - **etcd is sensitive to slow disks and slow links.** Timeouts need tuning,
   and the spec has to show it stays stable on the boxes this project targets.
 - **Losing the authority** stops joins, signing and mesh changes until it is
   restored from an export onto a new box under the same DNS name. Every
   project keeps working, and so does the index once three voters exist.
-- **A compromised node can squat or redirect a name,** and a compromised
-  voter can corrupt or freeze the whole index. Either is a denial, visible in
-  `hobby fleet status`, and undone by removing the node and repairing names
-  from the project records. Neither can add a node, un-revoke one, gain a
-  person's credential, or change a project.
+  Certificate renewal waits too, which matters only after 60 days, when the
+  first certificates start to expire.
+- **A compromised node can squat, redirect or delete names,** all of them at
+  once, and a compromised voter can corrupt or freeze the whole index.
+  Either is a denial, visible in `hobby fleet status`, and undone by
+  removing the node and repairing names from the project records. Neither
+  can add a node, un-revoke one, or change a project on another node. A
+  compromised node does see the token of every person who signs in on it,
+  and that token works on every node, as it would on any box the person
+  trusts with it. A compromised voter could also send itself requests meant
+  for a project's owner, from nodes that never saw the real owner, until the
+  conflict is reported.
 - **A compromised identity node controls the fleet,** since it decides every
   person's access. That is ADR 0026 on one box, extended to every node.
 - **Org admins act on every node,** including a box that was solo before it

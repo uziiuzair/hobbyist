@@ -19,6 +19,7 @@ host. `50-headscale.sh` and the `vps/` scripts need `python3` for JSON.
 | `20-etcd-client-bun.sh` | 3, 4 | The same through `etcd3` (gRPC) and the HTTP/JSON gateway with `fetch`, under Bun 1.3.5, with Ed25519 and with ECDSA certificates; the F4 create flow, a lost lease, a process killed after step 1 |
 | `30-etcd-peer-trust.sh` | 5 | Peer port with a separate peer CA, `--peer-cert-allowed-cn hobby-voter`, `--peer-crl-file`: client cert, wrong CN, revoked cert, rogue members, reloading the list, revoking a running voter |
 | `40-etcd-voters.sh` | (F3, F7) | 1 to 3 voters through learners, the two-voter window, removal, majority loss, leases across a leader change, 3 to 1, restore from a snapshot |
+| `45-etcd-voter-window.sh` | (F3) | How long the fleet sits at two voters going from one to three, with default etcd and with `--max-learners 2` |
 | `50-headscale.sh` | 6, 7 | Single-use and expired pre-auth keys, client versions, direct versus relayed in `tailscale status --json`, key expiry, deleting a node, ACLs |
 | `run-local.sh` | | All of the above, one summary line each |
 

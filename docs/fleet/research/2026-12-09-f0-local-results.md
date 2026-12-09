@@ -44,6 +44,7 @@ lines, so v3.6.17 is the scripts' default.
 | F3: 1 to 3 voters through learners, in sequence | PASS |
 | F3: the two-voter window, one down, stuck until `recover` | PASS (confirmed) |
 | F3: the second promotion fails, so remove the first | PASS, needs a retry |
+| F3: the two-voter window, timed, with default etcd and with `--max-learners 2` | PASS: 5.6 to 33 s by default, 1.5 to 1.7 s with both learners caught up first (added later the same day) |
 | F7: losing the majority, healing, recovering from a snapshot with users and roles | PASS |
 | F0 item 7: key expiry can be disabled for one node | PASS |
 | F0 item 7: which Tailscale clients v0.29.7 supports | PASS: 1.80.0 and 1.104.7 join, 1.78.1 is refused |
@@ -247,6 +248,27 @@ starting as the only voter.
 - Recover (F7): `etcdctl snapshot save` as root, `etcdutl snapshot restore`,
   a new one-member cluster: data, roles and `auth enable` all survive.
 
+### The two-voter window, timed (added later on 2026-12-09)
+
+Script: `scripts/fleet-f0/45-etcd-voter-window.sh`, written after the review
+on PR #230 asked how long the fleet sits at two voters. It times the commit
+of node-a's promotion to the commit of node-b's, 20 keys in the index. Every
+`etcdctl` call is a fresh container, so these are upper bounds that include
+about a second of Docker overhead per call.
+
+| Sequence | v3.6.17 | v3.7.4 |
+|---|---|---|
+| Default (`--max-learners 1`): promote node-a, then add, start and promote node-b | 5.6 s and 33.0 s in two runs | 6.6 s |
+| `--max-learners 2` on every member: both learners added and started first, then promoted back to back | 1.6 s and 1.7 s in two runs | 1.5 s |
+
+**PASS.** With `--max-learners 2` set on every member, a second learner is
+accepted, and both promote cleanly. The first promotion was refused as not
+yet in sync for a few tries (7 and 11) while the learners caught up, which
+is before the window opens. The second promotion went through on its first
+try. *Spec change:* F3 runs every member with `--max-learners 2` and
+promotes two caught-up learners back to back. F0 item 9 times it on real
+boxes.
+
 ## Headscale (F0 items 6 and 7, F2, F6)
 
 Script: `scripts/fleet-f0/50-headscale.sh`. Headscale over TLS from a
@@ -309,6 +331,8 @@ and can reach the others only through Headscale's relay.
    the majority" accordingly.
 4. F3 snapshots: the authority takes them, or voters need root.
 5. F3 membership changes: retry on `unhealthy cluster` for up to a minute.
+   F3 promotion: `--max-learners 2` on every member, both learners caught
+   up before either is promoted (added later the same day).
 6. F4 leases: TTLs are "after the last keepalive, longer across a leader
    change".
 7. F3 permissions table and Security: a node can delete every name at once,
