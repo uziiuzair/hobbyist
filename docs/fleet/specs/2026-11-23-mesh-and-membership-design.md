@@ -67,7 +67,7 @@ are data nodes, and node-a is the identity node.
 | Proxy routes to loopback | `packages/cli/src/daemon/proxy-resolve.ts` `targetFor`, `ProxyTarget.host` in `packages/proxy/src/proxy.ts` | Unchanged. Routing traffic to another node is the front door design. |
 | API on `127.0.0.1:apiPort` only | `packages/cli/src/daemon/server.ts` (`listen(tcpServer, { port: opts.apiPort, host: '127.0.0.1' })`) | Unchanged. A separate fleet listener is added on the mesh address (F5). |
 | Supervised child process | `packages/cli/src/daemon/proxy-supervisor.ts` `superviseProxy` | The same pattern supervises Headscale and etcd. |
-| Connection strings carry the password | `connectionRoute`, built from `resource.config.password` (`packages/pg/src/connstring.ts`) | Unchanged on the owner. Across nodes, see F5. |
+| Connection strings carry the password | `connectionRoute` in `packages/cli/src/daemon/routes.ts`, built from `resource.config.password` | Unchanged on the owner. Across nodes, see F5. |
 | Eject | `packages/cli/src/daemon/routes.ts` `ejectRoute`, `renderCompose` | Unchanged. Per node. |
 
 ## F0. Measure and verify before building
