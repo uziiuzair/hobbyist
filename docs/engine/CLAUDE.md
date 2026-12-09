@@ -339,3 +339,24 @@ short:
 
 Covered by `packages/cli/test/restart-wait.test.ts`. Not run against real
 Docker.
+
+## Amendment, 2026-12-09: multi-node Postgres is PROPOSED here (ADR 0023)
+
+"Multi-node anything. One host." in the out-of-scope list above is reopened
+for one thing only, by ADR 0023
+(`docs/decisions/0023-multi-node-postgres-fenced-by-a-lease-and-a-term-in-the-index.md`,
+PROPOSED, not built): a project's Postgres with an operator-placed standby
+and read replicas on other nodes of an ADR 0024 fleet. `docs/fleet/CLAUDE.md`
+sends that design here, since it is about where a Postgres runs and how its
+data directory is kept, not about membership.
+
+| File | What |
+|---|---|
+| `specs/2026-12-09-multi-node-postgres-design.md` | The design, with the H0 gate. Nothing in it is built |
+| `research/2026-12-09-failover-tools-for-the-fleet.md` | Patroni, pg_auto_failover, stolon and CloudNativePG against the fleet, and why the logic sits in the daemon |
+| `research/2026-11-18-ha-prior-art.md` | How Neon, Supabase, Xata and the standard tools stay up. Filed from the #225 draft branch, unchanged |
+
+Everything else in this file still holds for every project that is not
+replicated, and the non-negotiable holds for every project: the standby and
+replicas run the same stock image, and every data directory stays a plain
+PGDATA.
