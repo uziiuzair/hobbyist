@@ -335,7 +335,10 @@ test('issue #10: a resource reconcile labelled failed after an unclean reboot st
   const { runtime, startCalls, fix } = breakableRuntime()
   fix()
   const upstream = await startServingUpstream()
-  const ctx = buildContext(runtime)
+  // The stand-in listens before the fake container starts, where docker
+  // would publish the port only on start, so the pre-start check that the
+  // port is free (issue #56) is told what docker would have shown it.
+  const ctx = { ...buildContext(runtime), isHostPortFree: async (): Promise<boolean> => true }
   const project = ctx.store.createProject({ name: 'blog', sleepAfterSeconds: 300 })
   const resource = ctx.store.createResource({
     projectId: project.id,

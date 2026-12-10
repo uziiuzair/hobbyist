@@ -792,3 +792,43 @@ The exit code or signal of a proxy this daemon spawned is in the log line
 
 Tests: `packages/cli/test/proxy-supervisor.test.ts`, with the real
 `bin/hobby-proxy.js` under Node. **Not verified** under Bun or with Docker.
+
+## Amendment, 2026-12-09: forwarding headers, a held port fails at once, Caddy's store persists (issues #69, #56, #18)
+
+- **The HTTP router sets `X-Forwarded-For` and `X-Forwarded-Proto` (#69).**
+  `withForwardingHeaders` (`packages/proxy/src/http.ts`), used by
+  `forwardableHeaders` and by `handleUpgrade`. `X-Forwarded-For` is appended
+  to, never replaced, so its last element is the peer this router received
+  the request from (Caddy's `127.0.0.1` behind Caddy), the reading
+  `throttleKey` (`packages/cli/src/daemon/studio/routes.ts`) already relies
+  on. `X-Forwarded-Proto` is kept only from a loopback peer, which is Caddy,
+  and is otherwise this hop's own `http`, so a client cannot claim https.
+  Tests: `packages/proxy/test/http.test.ts`.
+- **A host port held by another process fails the wake before `docker start`
+  (#56).** `hostPortHeldByAnother` (`packages/pg/src/postgres.ts`), called
+  first in `startPostgres`: one loopback bind, and only when that fails an
+  `inspect`, since a running container holds its own port through docker.
+  A held port with the container stopped is `wake_failed` at once, with no
+  readiness wait. Before, the probe reached the other process, was hung up
+  on, and read that as "not up yet" (a hang-up looks exactly like docker's
+  published port before postgres listens, the 2026-09-19 amendment), so the
+  client waited the whole `wakeTimeoutMs`. What remains of #56's general
+  case: a container that is running and genuinely hangs without exiting
+  still waits `wakeTimeoutMs`, and a probe that tells "answered, but not by
+  Postgres" from "not up yet" was not built, since the held port was the
+  only measured cause and no protocol-level signal separates the two
+  hang-up shapes. `DaemonContext.isHostPortFree`
+  (`packages/cli/src/daemon/context.ts`) is the test seam, as
+  `probeFactory` is. Tests: `packages/pg/test/postgres.test.ts`.
+- **Caddy's certificate store survives container replacement (#18).**
+  `createCaddyManager`'s `dataPath` (`packages/cli/src/daemon/caddy.ts`),
+  `$HOBBY_HOME/caddy/data` from `caddyHostPaths`, is bind-mounted over the
+  image's `/data` (its `XDG_DATA_HOME`, where the ACME store lives). This
+  closes the gap the 2026-08-14 amendment above names. An existing
+  `hobby-caddy` container is not recreated to gain the mount
+  (`ensureCreated` keeps what exists), so its next replacement is the last
+  one that issues afresh. Not verified against a real ACME endpoint. Tests:
+  `packages/cli/test/caddy.test.ts`. ADR 0019's "what would reopen this"
+  names a persistent Caddy store as one of two conditions for pointing
+  `proxyTls` at Caddy's files; Caddy is still off by default, so that is
+  not reopened here.
