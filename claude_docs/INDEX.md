@@ -68,7 +68,7 @@ longer in force.
 | `docs/decisions/0013` | Queues as a resource kind, with the broker held outside the runtime |
 | `docs/decisions/0014` | Resource records exist before code: creating an `app` or `worker` and deploying code into it are two acts, not one |
 | `docs/decisions/0016` | Project snapshots by quiesce and clone, and no point-in-time recovery |
-| `docs/decisions/0023` | PROPOSED. Multi-node Postgres, fenced by a lease and a term in the index (replaces the #225 standby-pair draft) |
+| `docs/decisions/0023` | PROPOSED. Multi-node Postgres with Patroni on the fleet index (replaces the #225 standby-pair draft) |
 | `docs/decisions/0024` | PROPOSED. A fleet of whole boxes, joined by a mesh and a shared index |
 
 **The numbering was reserved, not sequential.** Three sessions were filing an

@@ -34,9 +34,10 @@ holds pointers, never data.
 
 - **Replicating Postgres, standbys, read copies, failover.** That is the
   multi-node Postgres design, ADR 0023 (PROPOSED 2026-12-09), filed at
-  `docs/engine/specs/2026-12-09-multi-node-postgres-design.md`. It adds keys
-  under `ha/` to the index and lists the changes it needs from ADR 0024 in
-  its section "Changes to ADR 0024".
+  `docs/engine/specs/2026-12-09-multi-node-postgres-design.md`. It runs Patroni
+  with this folder's etcd as its store, under `/hobby/v1/patroni/`, and
+  lists the changes it needs from ADR 0024 in its section "Changes to ADR
+  0024".
 - **Getting public traffic to a live node:** DNS, floating IPs, Caddy
   upstreams on other nodes. That is the front door, filed under `proxy/`.
 - **Placement logic.** The operator places and Hobby obeys (ADR 0024 decision
