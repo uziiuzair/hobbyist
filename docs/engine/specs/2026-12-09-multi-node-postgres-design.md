@@ -121,7 +121,15 @@ accepted:
    a conflict when they name a role (`role: primary | standby | replica`)
    and the node is in the placement. `names/<name>` is updated by the
    primary's daemon after each change of primary, and routing never reads
-   it (H1, "Names and reconcile").
+   it (H1, "Names and reconcile"). Two F4 rules need an exception for a
+   replicated project, or every failover becomes a conflict: **"the owner
+   it last confirmed"** (a changed owner while the previous owner is still a
+   member is reported as a conflict) accepts a change of owner to another
+   node of the authority's placement record for that project, and
+   **`hobby fleet names repair`** (lowest create revision wins) takes a
+   replicated project's owner from its Patroni leader key, not from the
+   oldest record, which would point the name back at the creator or a
+   replica.
 5. **F3:** the authority refuses to go below three voters while a project is
    replicated, unless forced. **F6:** `hobby fleet leave` is refused while the
    node holds a copy; `hobby fleet remove` of such a node needs `--force`, and
@@ -132,7 +140,9 @@ accepted:
    authority's disk (and leaves them out of "make etcd's users match the
    fleet document"), and only then listens on the mesh, advertising its
    mesh client URL, and pushes the new fleet document (H1, "Losing the
-   majority"). **F3/F4 records:** a `removed` tombstone in a node's
+   majority"); and F7 reports to the authority when every old voter has
+   stopped its etcd or been removed, since `hobby ha resume` waits for
+   that. **F3/F4 records:** a `removed` tombstone in a node's
    `nodes/<id>/projects/<projectId>` record makes its daemon set the copy
    aside; deleting a copy or an aside needs a request the authority signs
    with F4's key, sent over the fleet listener (H1, "etcd").
@@ -158,9 +168,12 @@ Results go in `docs/engine/research/`, dated, with a script per check in
 `scripts/ha-h0/`. H0 needs ADR 0024's F0 to have passed.
 
 **Checked locally on 2026-12-14** (Docker Desktop 28.4, arm64, etcd 3.6.17,
-Patroni 4.1.5, Postgres 18.7, two full runs on the Debian image and one on
-the Alpine image, every check passing; `scripts/ha-h0/patroni-local.sh`;
-results in the research note). On Alpine, Patroni's Python 3.14 refused
+Patroni 4.1.5, Postgres 18.7; `scripts/ha-h0/patroni-local.sh`; results in
+the research note). The first two Debian runs and the Alpine run used
+`use_pg_rewind: true` and a `bootstrap: {}` section; **the last Debian run
+used this design's configuration** (rewind off, both
+`remove_data_directory_*` off, no `bootstrap` section) and passed all 26
+checks, so items 3, 5, 7 and 13 below hold for the design as written. On Alpine, Patroni's Python 3.14 refused
 certificates that lacked `authorityKeyIdentifier` or a CA `keyUsage`
 (Changes to ADR 0024, item 8):
 
@@ -176,19 +189,31 @@ certificates that lacked `authorityKeyIdentifier` or a CA `keyUsage`
    outside the data directory and `custom_conf` naming the data directory's
    own `postgresql.conf`, that file, `pg_hba.conf` and `postgresql.auto.conf`
    are byte-identical afterwards. Patroni adds `patroni.dynamic.json` to the
-   data directory, and `standby.signal` on a standby.
+   data directory, and `standby.signal` on a standby. No `bootstrap`
+   section is needed for the take-over.
 4. A second node clones from it, becomes the synchronous standby
    (`synchronous_standby_names` is `"node-b"`, `/sync` names it), and the
    REST endpoints answer as documented. An unsafe call without the REST
    password gets `401`.
 5. Killing the primary's container: the standby is promoted after 23 to
-   41 s, with every acknowledged row. The old primary rejoins as a replica.
+   41 s, with every acknowledged row. With rewind off, the old primary
+   rejoined as a streaming replica in that run, since it had not written
+   past the fork; one that has is item 7.
 6. etcd stopped, failsafe off: the primary demotes to read-only after 14 to
    25 s, and serves again within a second of etcd returning.
 7. Patroni frozen with `SIGSTOP` on the primary: the standby is promoted
    after 33 to 42 s, and the frozen side's Postgres is still a primary that
-   accepts a local commit. On `SIGCONT` Patroni demotes and rewinds it, and
-   that commit is gone. This is what decision 6's guard is for.
+   accepts a local commit. This is what decision 6's guard is for. On
+   `SIGCONT`, with rewind off, Patroni demoted it and left it in recovery,
+   not streaming (Postgres: "new timeline 5 forked off current database
+   system timeline 4 before current recovery point"), with its data
+   directory and that commit kept; `/replica` still answered 200, since it
+   reports a running replica, not a streaming one (so routing reads the
+   body's `replication_state`). The daemon's procedure (clone from the
+   leader into a new directory, then move the old one aside and the new one
+   in) was run by the script: Patroni started on the result and streamed,
+   and the old directory was kept aside. (In the runs with rewind on,
+   Patroni rewound it and the commit was lost.)
 8. Eject: the stock image starts a data directory Patroni ran, as a primary,
    with every row. The replication slot Patroni made for the other member is
    left behind.
@@ -199,19 +224,20 @@ certificates that lacked `authorityKeyIdentifier` or a CA `keyUsage`
 
 **Still to run, locally:**
 
-- Patroni taking over an existing data directory with no `bootstrap`
-  section in its configuration, and an empty copy waiting, not running
-  `initdb`, when there is no leader (H1, "Patroni's local configuration").
+- An empty copy waiting, not running `initdb`, when there is no leader,
+  with no `bootstrap` section (H1, "Patroni's local configuration"). The
+  design never starts Patroni on an empty data directory, so this is a
+  safety net only.
 11. A replica with `nosync` connected while the standby is away in `strict`:
     does `synchronous_standby_names = '*'` let the replica's flush release
     commits (expected yes, from Patroni's source; ADR 0023 decision 4 says
     so).
 12. `pg_promote()` run by a client on a replica: Patroni demotes it, and the
     daemon's divergence check (H1) catches it before it streams again.
-13. `use_pg_rewind: false`: a diverged old primary stays a non-streaming
-    replica and does not follow the new timeline, so the daemon can set it
-    aside; and the daemon's divergence check does not fire while a copy is
-    being cloned.
+13. (The diverged old primary staying in recovery with rewind off was
+    checked under item 7.) Still to run: the daemon's divergence rules as
+    written (switch-point comparison, conflicting history entries, no
+    action while paused or leaderless, the leader re-read before the swap).
 14. `hobby fleet recover` with Patroni paused: with `/leader` deleted, a
     running primary takes the key again in pause and no copy changes role
     until `ha resume`; a second running primary is reported by `/primary`
@@ -283,10 +309,12 @@ are made by the box owner on the authority, and acts on a node by the box
 owner on that node, as 0024 F5 "Before Phase E" already does.
 
 Failover is automatic from the first release: it is Patroni's, not new code.
-`hobby ha auto shop off` sets the standby's `nofailover` tag. Patroni then
-also refuses a switchover or failover to it, so `ha switchover` and `ha
-failover` clear the tag for the length of the command and set it again
-afterwards.
+`hobby ha auto shop off` sets the standby's `nofailover` tag, and the
+choice is stored in the placement record. Patroni then also refuses a
+switchover or failover to it, so `ha switchover` and `ha failover` clear
+the tag for the length of the command and set it again afterwards; if the
+command is interrupted, the daemon's reconcile sets the tag again from the
+placement record, so automatic failover does not come back on silently.
 
 ### The image
 
@@ -351,10 +379,15 @@ daemon with:
 **Folders and owners.** `$HOBBY_HOME/ha/<resourceId>/` is the daemon user's,
 mode 0700. Inside it, `patroni/` is the daemon user's, mode 0711, and its
 files are owned by the image's Postgres uid, mode 0600, so Patroni can read
-them and nothing in the container can change them. `pgconf/` is owned by the
-Postgres uid, mode 0700. The daemon writes into `patroni/` by creating a new
-file with `O_CREAT | O_EXCL | O_NOFOLLOW` and renaming it over the old one,
-which is safe because no container can write that folder, and **never opens
+them and nothing in the container can change them (the bind is
+read-only). `pgconf/` is owned by the Postgres uid, mode 0700. A daemon
+that does not run as root (`scripts/hobby.service` allows that) cannot
+chown, so it writes a new file by streaming it into a one-off container
+that mounts `patroni/` and runs as root: the container creates it with
+`O_CREAT | O_EXCL | O_NOFOLLOW`, sets its owner and mode, and renames it
+over the old one. Docker access is already root on the host, so this
+grants nothing new, and it is safe because no copy's container can write
+that folder, and **never opens
 a path inside `pgconf/` or the data directory from the host**: every client
 is the superuser and can make links in both. That rule is the previous
 draft's blocker B2, and it still applies to everything the daemon does to a
@@ -461,8 +494,11 @@ Notes:
   forced failover, a `resume` with `--accept-data-loss`, a replica that
   released commits under `strict`'s `'*'`, a mode change mid-flight), which
   Patroni does not know and the daemon cannot tell Patroni in time: Patroni
-  applies a changed `/config` only after the cycle in which it may already
-  have rewound (`Patroni._run_cycle` in `patroni/__main__.py`). The cost is a
+  applies a changed `postgresql` section of `/config`, where
+  `use_pg_rewind` lives, only after the cycle in which it may already have
+  rewound (`Patroni._run_cycle` in `patroni/__main__.py`; global settings
+  such as `pause` apply at the start of a cycle, `global_config.update` in
+  `Ha._run_cycle`, `patroni/ha.py`). The cost is a
   full base backup of the old primary after a failover; a switchover needs
   none, since the old primary stops cleanly and follows without diverging.
 - **Every command Patroni would run is pinned empty**: `callbacks`,
@@ -539,7 +575,13 @@ client's connection instead of relaying a `CommandComplete` that follows a
 `NoticeResponse` from `SyncRepWaitForLSN`. A session that raises
 `client_min_messages` through dynamic SQL is still an exception, as is a
 role or database that lowers `synchronous_commit`; the daemon reports the
-latter every 30 s from `pg_db_role_setting`.
+latter every 30 s from `pg_db_role_setting`. The same check reads the
+effective values of the settings Patroni manages (`pg_settings`, `setting`
+and `sourcefile`) and reports any that come from somewhere other than
+Patroni's file: a superuser can write `postgresql.auto.conf` directly
+through `COPY ... TO PROGRAM`, which `allow_alter_system = off` does not
+stop, and so override `synchronous_standby_names` or `synchronous_commit`.
+It is reported, not undone: it is that person's own project.
 
 ### etcd
 
@@ -566,21 +608,68 @@ which cuts its Patroni off at once.
 
 The daemon on every node watches `/hobby/v1/patroni/` (read, through its
 node user, which 0024 F3 already lets read everything) for routing hints
-and status, and compares each project's `/config` with the last version the
-authority wrote, which the authority also stores under its own disk and in
-every export (0024 F7). A difference is reported in `hobby ha status` and
-`hobby fleet status` as `shop's Patroni configuration was changed outside
-the authority`. Since the local pins cannot close every route (above), the
-daemon on each placement node **stops its copy's container** (`docker
-stop`, then marks it so reconcile does not start it) when `/config`
-differs in any way from the version the authority last wrote (compared by
-content, not by etcd revision), when the leader's member key holds
-`restore_command` or `archive_cleanup_command`, or when a replica's member
-key carries a `clonefrom` tag or lacks `nofailover`, and says why in
-`hobby ha status`. This is a race with Patroni's next cycle (up to
-`loop_wait`, 10 s), so it narrows the window and does not close it
-(Security). Starting the copy again is `hobby ha rebuild` after the
-operator has checked the store.
+and status.
+
+**What the authority wrote, and how a daemon knows it.** etcd cannot be
+the reference, since a voter could forge both the value and any copy of it
+there. So before every write of a project's `/config` (`ha on`, `ha mode`,
+a settings change, the `pause` writes of `ha off`, `eject --release`,
+`delete`, `fleet recover` and `ha resume`), the authority sends every
+placement node's daemon, over 0024's fleet listener, the SHA-256 of the
+exact value it is about to write, signed with 0024 F4's key and carrying
+a sequence number, and writes only after every reachable node has
+acknowledged. Each daemon accepts only the digest with the highest
+sequence number it holds, and the one before it while that write is in
+flight (until the authority confirms the write), so an older legitimate
+value replayed into `/config` is treated as foreign. A daemon that was unreachable
+during a write, and every daemon after its own restart, asks the authority
+for the current signed digest before it acts on a mismatch; when the
+authority is unreachable it compares with the digests it stored. A
+legitimate write is therefore known to every reachable daemon before it
+can be seen, and a daemon that missed one asks before holding anything.
+The one case left is a node that missed a write while the authority is now
+down: it holds its copy until the authority returns, a denial on the safe
+side, reported as such.
+
+**Holds, not rebuilds.** Since the local pins cannot close every route
+(above), each daemon checks, on every change it sees:
+
+- **`/config` whose digest it does not hold** (and the authority, when
+  reachable, does not confirm): the daemon **holds** its copy: `pg_ctl stop
+  -m fast` inside it, then `docker stop`, and marks it `held` so reconcile
+  does not start it. This includes the leader's copy, since
+  `standby_cluster` runs its command on the leader. The data directory is
+  untouched. The project is down, which is the denial Security admits.
+- **The leader's member key holds `restore_command` or
+  `archive_cleanup_command`:** every copy that follows it is held; the
+  leader's own copy is not, since those keys run only where they are
+  followed.
+- **A replica's member key carries `clonefrom`, lacks `nofailover` or
+  `nosync`, or sets `sync_priority`:** that replica is **fenced**: the
+  authority deletes its Patroni etcd user for the project (its node's daemon
+  asks it to, and so may any other placement node's daemon), so its key
+  expires and it can write nothing more; its own daemon holds it. No other
+  copy is touched. (Patroni's own clone path, which `clonefrom` targets, is
+  never used: H1, "Divergence and asides".)
+
+Every hold is listed in `hobby ha status` with the trigger. **The exit is
+`hobby ha resume shop`** on the authority. Which path it takes is decided
+from the authority's own disk, never from `/config` in etcd, which may be
+the forged value: a scope the authority did not pause takes this path. For
+holds (no majority was lost), it rewrites `/config` from its own disk, unpaused, pushing the
+digest first; deletes the offending member keys and `/failover` (as
+`root`); recreates a fenced replica's user only if the operator says so;
+then has each daemon lift its hold and start its copy as it was, with no
+aside and no clone: the copy that last held the leader key first, the
+others once it serves as primary, so a lagging standby cannot win the
+race. Every copy was stopped cleanly, so Patroni elects a
+leader by its usual rules (`/sync`, `check_timeline`), and the guard and
+the watcher run as usual. `hobby ha rebuild` refuses a held copy (`node-a
+is held: <trigger>; run "hobby ha resume shop"`). Pause is not used here:
+in pause, "when Postgres is stopped, Patroni does not try to start it"
+(Patroni's pause documentation, `docs/pause.rst`).
+This is a race with Patroni's next cycle (up to `loop_wait`, 10 s), so it
+narrows the window and does not close it (Security).
 
 **Taking a copy away never destroys data on an etcd record alone.** When
 the authority takes a copy away (`delete`, `ha off`, `ha standby`
@@ -612,7 +701,9 @@ and the allowlist):
   1 s timeout, and `GET /replica` on each replica;
 - counts a check as passed only when the status is 200 **and** the JSON
   body Patroni sends with it says `"role": "primary"` and `"state":
-  "running"` (`/replica` already checks both itself). `/primary` alone
+  "running"`; for `/replica`, which answers 200 for any running replica,
+  streaming or not (a diverged copy is running too: H0 item 13), the body
+  must also say `"replication_state": "streaming"`. `/primary` alone
   answers 200 whenever Patroni believes it holds the lock (`ha.is_leader()`
   in `RestApiHandler.do_GET`, `patroni/api.py`), which includes the moments while Postgres is still
   promoting, or is down within `primary_start_timeout`;
@@ -623,7 +714,13 @@ and the allowlist):
   and `shop has no primary right now (failover in progress); retry`;
 - closes every session it relays to a member after two consecutive failed
   checks of that member;
-- routes `shop-ro` to a replica answering `/replica` 200 on this node if
+- holds every client of a scope the table marks `held`, which the daemon
+  sets whenever the authority pauses the scope (`ha off`, `eject
+  --release`, `delete`, `fleet recover` until `ha resume`): in pause with
+  no view of the store `/primary` answers 200 for any Postgres running as
+  primary, lock or not (`RestApiHandler.do_GET`, `patroni/api.py`), so the
+  check cannot be trusted then;
+- routes `shop-ro` to a replica whose `/replica` check passes on this node if
   there is one, else on another node, else refuses with `no read replica of
   shop is serving`. A read address never falls back to the primary (open
   question 6).
@@ -720,7 +817,9 @@ fix:
 Then:
 
 1. The authority creates the etcd users and roles, writes `/config` for the
-   mode, records the placement (on its own disk, in its exports, and as
+   mode (in `strict`, it first writes `sync` and switches to `strict` only
+   once `/sync` names the standby in step 4, since strict with no streaming
+   standby would block every write for the whole clone), records the placement (on its own disk, in its exports, and as
    `nodes/<id>/projects/<projectId>` records with their roles), reserves
    `names/shop-ro`, and sends each placement node its credentials and
    Patroni client certificate over the fleet listener.
@@ -745,7 +844,8 @@ Then:
    3), then start their HA container; Patroni follows and streams.
 4. The CLI waits for every member to report `streaming` (and, in `sync` and
    `strict`, for `/sync` to name node-b), removes node-a's old stock
-   container, then prints the measured round trip node-a to node-b, the
+   container, writes the `strict` `/config` if that was the mode asked
+   for, then prints the measured round trip node-a to node-b, the
    commit latency it adds, and the data loss the mode allows, in the words
    of ADR 0023 decision 4.
 
@@ -774,8 +874,14 @@ accept a candidate within `maximum_lag_on_failover`, and a candidate that
 is not connected when the old primary stops does not get its last records.
 In-flight sessions
 end; new connections are held by the proxy until `/primary` answers on the
-new member. No acknowledged write is lost in any mode, since a clean stop
-sends every record first.
+new member. A clean stop sends every record to every connected standby
+first. In `async` a candidate that disconnects during the shutdown is
+still accepted within `maximum_lag_on_failover`, so afterwards the daemon
+compares the new primary's switch point (from `/history`) with the old
+primary's shutdown checkpoint; if the old primary is ahead, it has
+diverged, is set aside with those records as usual, and the CLI says how
+many bytes were moved aside. In `sync` and `strict` the candidate is in
+`/sync`, so it has every acknowledged commit.
 
 ### Failover
 
@@ -785,7 +891,9 @@ is allowed (in `/sync` for `sync` and `strict`; within
 takes the key and promotes. Replicas never do (`nofailover`).
 
 **`hobby ha failover shop --to node-b [--accept-data-loss]`** for the case
-Patroni will not act on alone, through `POST /failover` with the candidate.
+Patroni will not act on alone, through `POST /failover` with the candidate
+(skipped, with `node-b is already shop's primary`, when node-b already holds
+the leader key, since Patroni rejects a candidate that is the leader).
 Hobbyist refuses it, before Patroni sees it:
 
 - if node-b's timeline (from its `GET /patroni`) is below the cluster's
@@ -821,37 +929,77 @@ configuration above). A copy can end up unable to follow:
   it; its own timeline may then carry a number a later real promotion also
   uses, which no timeline check can tell apart (H0 item 12).
 
-The daemon watches each local copy's `GET /patroni` every 5 s and acts on any
-of: the copy is a non-leader whose timeline differs from the leader's for
-60 s while Patroni reports it `running` (not `creating replica`, `starting`
-or `stopped`, so a base backup in progress is never mistaken for it) and not
-streaming; the copy's own timeline history (its `.history` files, read
-inside the container) disagrees with the cluster's `/history` at any switch
-point, **even when the timeline numbers are equal**, which is how a
-duplicated timeline number shows; or the copy reported role `primary` while
-the leader key, read linearizably at three checks 2 s apart, named another
-member (its store keeps that mark across restarts, and the guard sets it
-too). It never acts on a copy whose Patroni holds the leader key at the
-moment it would act. It then:
+**When the watcher runs.** Only while the scope is not paused, a leader key
+exists, the member it names reports `role: primary` and `state: running`,
+and `/history` matches that leader: its `GET /patroni` timeline is the
+last `/history` entry plus one, or the leader is on timeline 1 and
+`/history` is absent, which is then read as an empty history (Patroni
+never writes `/history` on timeline 1: `update_cluster_history` in
+`patroni/ha.py` only clears it there). In pause, with no leader, or while
+`/history` is missing or older than a leader beyond timeline 1 (as after
+`fleet recover`, which deletes it), the watcher does nothing and `hobby ha
+status` says it is suspended.
 
-1. stops the container: `docker exec ... pg_ctl stop -m fast` first if
-   Patroni is paused (a paused Patroni leaves Postgres running when it
-   exits), then `docker stop`;
-2. renames the resource's `dataDir` to
-   `<dataDir>.aside-<UTC time to the second>-<n>` on the host. That is a
-   rename of an entry in a daemon-owned folder, which follows no link inside
-   the data directory, and costs the same on ext4 as on XFS;
-3. creates an empty `dataDir` inside a one-off container as the Postgres
-   uid (so its owner is right and the host opens nothing inside it), then
-   **clones it from the leader itself**: `pg_basebackup` in a one-off
-   container of the HA image, as `hobby_replicator`, from the mesh address
-   of the member the leader key names, with `standby.signal` written; then
-   starts the container, and Patroni finds a data directory and follows.
-   Patroni's own clone path is never used, because it picks any running
-   member with a `clonefrom` tag over the leader
-   (`Cluster.get_clone_member`, `patroni/dcs/__init__.py`), and a member key
-   is all a compromised replica needs to offer itself. The same clone is
-   how a copy is first made at `ha on`, `ha standby` and `ha read add`.
+**What counts as diverged.** The daemon reads each local copy's
+`GET /patroni` every 5 s and its timeline history (its `.history` files,
+read inside the container) every minute. A copy is diverged when any of:
+
+- its own history and `/history` both have an entry for the same timeline
+  with a different switch position or parent. Missing entries are not a
+  conflict (a copy behind has fewer). This is how a duplicated timeline
+  number shows, even when the numbers are equal;
+- it is on a timeline `T` below the leader's, and its position on `T` is
+  past the position where `/history` says `T` ended: it wrote beyond the
+  fork, so Postgres will never follow (H0 item 13). A copy on an older
+  timeline that has not passed the switch point is not diverged: Postgres
+  follows it to the new timeline by itself (`recovery_target_timeline`
+  `latest`);
+- it reported role `primary` while the leader key, read linearizably at
+  three checks 2 s apart, named another member (its store keeps that mark
+  across restarts, and the guard sets it too).
+
+Separately, a copy that is **not diverged but has not streamed for 5
+minutes** while the leader runs (its WAL was removed past
+`max_slot_wal_keep_size`, say) is recloned the same way: it holds nothing
+the leader lacks, and the old directory still goes aside, which costs only
+a rename.
+
+**What the daemon does, in this order:**
+
+1. **clones first.** It creates `<dataDir>.new-<UTC time>-<n>` beside the
+   data directory, and in a one-off container of the HA image, as the
+   Postgres uid with that folder mounted where the data directory would be,
+   creates the data directory inside it and runs `pg_basebackup` as
+   `hobby_replicator` from the mesh address of the member the leader key
+   names, then writes `standby.signal`. If the clone fails, the new folder
+   is removed and nothing else changes; the copy stays as it was and is
+   retried.
+2. **stops the copy**: `pg_ctl stop -m fast` inside it, then `docker
+   stop`;
+3. **re-reads the leader key, linearizably.** If this copy's member now
+   holds it, if there is no leader, or if the leader changed since step 1,
+   it starts the copy again unchanged, deletes the new folder and stops
+   here;
+4. renames the resource's `dataDir` to
+   `<dataDir>.aside-<UTC time to the second>-<n>`, then the new folder to
+   `dataDir`. Both are renames of entries in a daemon-owned folder, which
+   follow no link inside a data directory and cost the same on ext4 as on
+   XFS. The aside is reported to the authority, which keeps the list of
+   every node holding an aside of the project;
+5. starts the container. Patroni finds a data directory and follows.
+
+**The daemon never starts Patroni on an empty or partial data directory**,
+so Patroni's own clone path never runs: it picks any running member with a
+`clonefrom` tag over the leader (`Cluster.get_clone_member`,
+`patroni/dcs/__init__.py`, used by `Ha.bootstrap` in `patroni/ha.py`), and a
+member key is all a compromised replica needs to offer itself. The same
+clone-then-start is how a copy is first made at `ha on`, `ha standby` and
+`ha read add`. With `use_pg_rewind` and both `remove_data_directory_*`
+settings off, Patroni itself never reclones or removes a diverged copy
+(`can_rewind_or_reinitialize_allowed` in `patroni/postgresql/rewind.py`); it
+leaves it running in recovery, not streaming, which is what the daemon
+looks for. `POST /reinitialize` would use Patroni's clone path; Security
+says who can call it.
 
 Asides are listed in `hobby ha status` with their size, why each was made,
 and the position it diverged at, which is where its own acknowledged-but-lost
@@ -859,7 +1007,8 @@ commits start. Only `hobby delete` removes them (open question 4). An aside
 is a plain data directory, which the stock image starts as it starts an
 ejected one, so the operator can read those commits back.
 
-`hobby ha rebuild shop --on node-b` runs the same three steps on request.
+`hobby ha rebuild shop --on node-b` runs the same steps on request, and is
+refused on the current primary and on a held copy.
 
 ### Changing a placement
 
@@ -1007,7 +1156,10 @@ authority writes `pause: true`, then sends every placement node a delete
 request it signs (0024 F4's key) over the fleet listener; each node stops
 its copy (`pg_ctl stop -m fast` inside it, then `docker stop`) and removes
 it (`destroyPostgres`), every aside of the project (listed before anything
-is removed) and its local rows, and confirms. The authority deletes the
+is removed) and its local rows, and confirms. The request also goes to
+every node on the authority's list of nodes holding an aside of the
+project (H1, "Divergence and asides"), placement or not, such as a
+replaced standby or a removed replica. The authority deletes the
 scope's keys, users, roles and names once every node confirmed; for a node
 that was down it keeps the signed request and sends it again when the
 node returns, which then lists and removes its copy. Nothing in etcd alone
@@ -1051,9 +1203,12 @@ deletes a copy or an aside (H1, "etcd").
 ### Losing the majority
 
 With `failsafe_mode`, a primary that cannot reach etcd keeps serving while
-every member of its placement answers its `POST /failsafe`, and demotes if
-one does not (H0 item 10). Replicas keep serving reads, going stale. A
-member that receives `POST /failsafe` does not start a leader race for `ttl`
+every member listed in the `/failsafe` key answers its `POST /failsafe`,
+and demotes if one does not (H0 item 10). That list is the members that
+had keys when the leader last wrote it (`_failsafe_config` and
+`check_failsafe_topology` in `patroni/ha.py`), which in steady state is
+every placement node. Replicas keep serving reads, going stale. A member
+that receives `POST /failsafe` does not start a leader race for `ttl`
 seconds, so no second primary appears while the first is confirmed alive by
 all. Patroni's documentation states the limit: a member terminated while
 etcd is down stops the primary until etcd returns.
@@ -1064,41 +1219,65 @@ recover` on the authority, then `hobby ha resume`. Leaving with the data
 needs none of this: `hobby eject --fork`.
 
 **`hobby fleet recover`** restores etcd from a snapshot that may be an hour
-old, so Patroni's `/leader`, `/sync` and `/history` can be stale, and a
-restored leader key's lease is renewed by etcd on restore. Every Patroni
-already holds the voters' addresses and a password the snapshot still
-accepts, and Patroni does not check etcd's cluster id, so it would act on
-the stale keys the moment it can connect. So the restored etcd first
-listens for clients **on loopback only** on the authority, where no Patroni
-can reach it. Through that, as `root`, the authority, for every replicated
-project, writes the `/config` it holds on its own disk with `pause: true`,
-deletes `/leader`, `/sync`, `/failover`, `/failsafe` and `members/`, and
-turns any placement record it no longer holds into a tombstone only if its
-own disk says the copy was taken away. It also **rebuilds every Patroni
-user, role and grant and every placement record from its own disk**, since
-the snapshot may predate an `ha on` or `ha standby`, or hold a tombstone
-for a node added back since; the users are kept out of 0024 F7's "make
-etcd's users match the fleet document", which would otherwise delete
-them. The authority's restored etcd advertises its mesh client URL, not
-the loopback one, once it moves to the mesh, so Patroni's member list never
-hands out `127.0.0.1`. Only then does etcd listen on the mesh and the new
-fleet document go out. In pause, Patroni changes no copy's role (H0 item 14). **`hobby ha resume shop [--primary node-b]
-[--accept-data-loss]`**, on the authority, reads every member's role,
-timeline, position and `pause` from its `GET /patroni` (relayed by each
-node's daemon), shows them, and refuses unless every pair member answered,
-every member that answered reports `pause: true` (so it reads the restored
-store: Patroni only warns on a changed etcd cluster id,
-`_check_cluster_raft_term` in `patroni/dcs/etcd.py`), and the chosen one is
-ahead of or equal to every other. `--accept-data-loss` (with the project
-name typed) waives the position check only: **a chosen member whose
-timeline is below the highest timeline any copy reports, replicas
-included, is refused with no override**, as in `ha failover`, since
-Postgres would give its promotion a timeline number another copy already
-used. The way out then is `ha off --keep <node> --accept-data-loss`. It
-then has the chosen node's daemon ask its Patroni to take the lead (`POST
-/failover` with the candidate, which Patroni allows in pause) and writes
-`pause: false`. A copy
-that turns out to be behind or diverged is handled as in "Divergence and
+old (with `etcdutl snapshot restore --bump-revision --mark-compacted`, so
+no watcher resumes from a revision the restore reused), so Patroni's keys
+can be stale, and a restored leader key's lease is renewed by etcd on
+restore. Every Patroni already holds the voters' addresses and a password
+the snapshot still accepts, and Patroni does not check etcd's cluster id,
+so it would act on the stale keys the moment it can connect. So the
+restored etcd first listens for clients **on loopback only** on the
+authority, where no Patroni can reach it. Through that, as `root`, the
+authority, for every replicated project, writes the `/config` it holds on
+its own disk with `pause: true` (pushing its digest first, H1, "etcd"), and
+deletes `/leader`, `/sync`, `/failover`, `/failsafe`, `/history`,
+`/status` and `members/`. `/history` goes too: an hour-old one would make
+every copy that has since moved to a newer timeline look diverged; the
+next leader rewrites it, and the divergence watcher is suspended until it
+has. It also **rebuilds every Patroni user, role and grant and every
+placement record from its own disk**, since the snapshot may predate an
+`ha on` or `ha standby`, or hold a tombstone for a node added back since;
+the users are kept out of 0024 F7's "make etcd's users match the fleet
+document", which would otherwise delete them. The authority's restored
+etcd advertises its mesh client URL, not the loopback one, once it moves
+to the mesh, so Patroni's member list never hands out `127.0.0.1`. Only
+then does etcd listen on the mesh and the new fleet document go out. In
+pause, Patroni changes no copy's role (H0 item 14), and the routing table
+marks every paused scope `held`, so proxies hold its clients instead of
+trusting `/primary`, which in pause with no store answers 200 for any
+running primary (`RestApiHandler.do_GET`, `patroni/api.py`).
+
+**`hobby ha resume shop [--primary node-b] [--accept-data-loss]`**, on the
+authority, is the exit from every pause and every hold. When the scope is
+not paused it only clears holds, as H1, "etcd" says. After `fleet recover`
+it reads every member's role, timeline,
+position, `pause` and timeline history (relayed by each node's daemon),
+shows them, and refuses unless:
+
+- every pair member answered;
+- every member that answered reports `pause: true`, **and** 0024 F7 has
+  confirmed that every old voter has stopped its etcd or been removed.
+  Patroni reads etcd serializably (`Etcd3Client.range` in
+  `patroni/dcs/etcd3.py`), so a member could read a lagging or old-cluster
+  voter, and it only warns on a changed cluster id
+  (`_check_cluster_raft_term` in `patroni/dcs/etcd.py`); with every old
+  voter's etcd stopped, `pause: true` can only come from the restored
+  store;
+- the chosen member is ahead of or equal to every other. A copy whose
+  timeline history conflicts with another's (a replica that ran
+  `pg_promote()`, say) is shown, excluded from this comparison, and set
+  aside after the resume.
+
+`--accept-data-loss` (with the project name typed) waives the position
+check only: **a chosen member whose timeline is below the highest timeline
+any non-conflicting copy reports, replicas included, is refused with no
+override**, as in `ha failover`, since Postgres would give its promotion a
+timeline number another copy already used. The way out then is `ha off
+--keep <node> --accept-data-loss`. Resume then has the chosen node's daemon
+ask its Patroni to take the lead (`POST /failover` with the candidate,
+which Patroni allows in pause; skipped if that member already holds the
+key, which Patroni would reject), pushes the digest of the unpaused
+`/config`, writes `pause: false`, and clears the routing hold. A copy that
+turns out to be behind or diverged is handled as in "Divergence and
 asides". This replaces the previous draft's `held` key and its 1000-term
 jump (the previous draft's S1).
 
@@ -1223,9 +1402,12 @@ empty (node-a is gone), so node-b acknowledges alone, as Patroni's sync mode
 does with no standby available; `hobby ha status` says `shop is not
 protected: node-a is not streaming`. When node-a returns, Patroni on it
 sees node-b as leader and starts it as a replica. If node-a's last records
-came after the fork (usual after a crash), it cannot follow; the daemon sets
-its data directory aside after 60 s, Patroni reclones it from node-b, and
-node-b's Patroni adds it to `/sync` once it streams. Ends well. In `sync`
+came after the fork (usual after a crash), Postgres cannot follow and
+Patroni leaves it in recovery; node-a's daemon sees it wrote past the
+point where its timeline ended, clones a new directory from node-b, stops
+node-a, checks node-b still holds the key, moves the old directory aside
+and the new one in, and starts it. node-b's Patroni adds it to `/sync`
+once it streams. Ends well. In `sync`
 the aside holds only commits nobody was told succeeded; in `async` it holds
 the writes node-a acknowledged that node-b never received, and `hobby ha
 status` gives the position they start at.
@@ -1322,7 +1504,7 @@ accept and open question 11 asks about.
 | Event | `sync` | `strict` | `async` |
 |---|---|---|---|
 | Standby dies | Commits wait until Patroni's next loop drops it from `/sync`; then unprotected, no automatic failover | Commits wait until it returns (or a replica's flush releases them, H0 item 11) | Nothing visible |
-| Primary's node dies | Failover in about 40 s, no acknowledged commit lost; the old primary is set aside and recloned when it returns | Same | Failover if within 1 MiB; recent writes lost from the live copy, kept in the aside |
+| Primary's node dies | Failover in about 40 s, no acknowledged commit lost; when the old primary returns, the daemon reclones it and sets the old directory aside if it wrote past the fork | Same | Failover if within 1 MiB; recent writes lost from the live copy, kept in the aside |
 | Primary cut off from majority and members | Demotes in about 25 s; nothing acknowledged lost | Same | Demotes in about 25 s; writes acknowledged meanwhile lost, kept in an aside |
 | Primary cut off from standby only | Drops it from `/sync`, keeps serving | Writes wait | Keeps serving |
 | Primary's Patroni crashes | Container exits, Postgres with it; daemon restarts it; failover if it does not return within `ttl` | Same | Same |
@@ -1333,10 +1515,11 @@ accept and open question 11 asks about.
 | Primary's Postgres will not start | Failover after `primary_start_timeout` (30 s) | Same | Same |
 | Majority lost, every member reachable | Failsafe keeps the primary serving | Same | Same |
 | Majority lost, a member unreachable | Primary demotes; replicas serve stale reads | Same | Same |
-| Authority down | No placement, mode or settings changes; failover unaffected | Same | Same |
+| Authority down | No placement, mode or settings changes. Failover still works while the other voters are a majority; in a three-voter fleet whose authority is a voter, losing the primary's node as well leaves one voter of three and no failover | Same | Same |
 | Replica dies | Off `shop-ro`; its slot keeps WAL up to `max_slot_wal_keep_size`, then it must be rebuilt | Same | Same |
 | A client runs `pg_promote()` on a replica | Patroni demotes it; the daemon sets it aside and reclones | Same | Same |
-| `/config` rewritten outside the authority | Reported; local pins hold; a `standby_cluster` key stops every copy (the daemon), unless Patroni ran its command first | Same | Same |
+| `/config` rewritten outside the authority | Every copy held, leader included, data untouched, unless Patroni ran a command first; `hobby ha resume` rewrites `/config` and starts them as they were | Same | Same |
+| A replica's member key lies (`clonefrom`, no `nofailover`) | That replica fenced (its etcd user deleted) and held; the rest unaffected | Same | Same |
 | A placement record missing (old snapshot restored) | The copy is stopped and kept as `orphaned`, never deleted | Same | Same |
 
 ## Security
@@ -1365,9 +1548,15 @@ accept and open question 11 asks about.
   as often and as large as etcd's request limit allows, and open leases.
   Enough of that fills etcd's space quota, and etcd then refuses writes for
   every project and for 0024's index, which is a fleet-wide denial from one
-  project's superuser. etcd has no per-user quota. The daemon reports a
-  project whose keys under the prefix exceed 1 MiB, and the authority can
-  delete that project's Patroni users at once; open question 13.
+  project's superuser. etcd has no per-user quota. With writes refused,
+  member keys, `/sync`, `/history` and any new leader key cannot be
+  written, so no failover can complete anywhere in the fleet; whether a
+  leader's lease keepalive (`_do_refresh_lease` in `patroni/dcs/etcd3.py`)
+  still succeeds under etcd's `NOSPACE` alarm is unverified (H0). The daemon reports a project whose keys under the prefix
+  exceed 1 MiB, and the authority can delete that project's Patroni users
+  at once; recovery then also needs the offending keys deleted, a
+  compaction, a defragmentation of every voter and the `NOSPACE` alarm
+  disarmed, which `hobby fleet` would have to run (open question 13).
 - **What a compromised pair node can do:** force a failover of the projects
   it is a pair node of, including to itself while behind, and so lose data
   in any mode (the lost commits stay in an aside). It holds their data
@@ -1550,3 +1739,14 @@ Patroni:
     which the daemon writes and which is stale while the daemon is down.
     Proposed: the proxy refuses both until the tie clears, rather than
     guess, if the table is older than `ttl`.
+18. **Three voters, one of them the authority.** In the smallest fleet the
+    pair nodes are two of the three voters, so the authority down and then
+    the primary's node lost leaves one voter and no failover. Proposed:
+    allow it and print it at `ha on`, and recommend a third data voter that
+    holds no copy, or five voters, for anyone who needs to survive both.
+19. **A hold stops the whole project.** A `/config` the authority did not
+    write holds every copy, the primary's included, which turns a
+    compromised voter's write into an outage instead of code execution when
+    the daemon wins the race, and leaves a project down until someone runs
+    `hobby ha resume`. Proposed: accept; the alternative, keeping the
+    primary running, keeps it exposed to `standby_cluster`.

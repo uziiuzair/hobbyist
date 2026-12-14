@@ -48,7 +48,11 @@ paths in that repository.
 | **Recovery settings among the server parameters replace `recovery_conf`:** Patroni rebuilds `recovery_conf` from any recovery parameter (`restore_command`, `archive_cleanup_command`, `recovery_end_command` and others) found in `parameters`, so a local `recovery_conf: {}` alone does not stop `/config` setting them; they must be pinned among the local parameters too. | `ConfigHandler._adjust_recovery_parameters` in `patroni/postgresql/config.py` |
 | **Clone source:** Patroni clones a new or reinitialized replica from a random running member tagged `clonefrom`, read from that member's key, before the leader. | `Cluster.get_clone_member` in `patroni/dcs/__init__.py`; `Ha.bootstrap`, `_do_reinitialize` in `patroni/ha.py` |
 | **`POST /reinitialize`** wipes and reclones a replica's data directory. | `Ha.reinitialize` in `patroni/ha.py`; `remove_data_directory` in `patroni/postgresql/bootstrap.py` |
-| **A changed `/config` is applied after the HA cycle,** not before it, so a cycle acts on the previous dynamic configuration. | `Patroni._run_cycle` in `patroni/__main__.py` |
+| **A changed `postgresql` section of `/config` is applied after the HA cycle,** so a cycle acts on the previous one; global settings (`pause`, `synchronous_mode`, `failsafe_mode`, `check_timeline`, `maximum_lag_on_failover`) apply at the start of the cycle. | `Patroni._run_cycle` in `patroni/__main__.py`; `global_config.update` in `Ha._run_cycle`, `patroni/ha.py` |
+| **Patroni reads etcd serializably** by default, so it can read a lagging member's state. | `Etcd3Client.range` in `patroni/dcs/etcd3.py` |
+| **Failsafe checks the members named in `/failsafe`,** which the leader writes from the members with keys at the time, not a configured list. | `_failsafe_config`, `check_failsafe_topology` in `patroni/ha.py` |
+| **In pause with no view of the store, `/primary` answers 200 for any Postgres running as primary,** lock or not. | `RestApiHandler.do_GET` in `patroni/api.py` |
+| **With `use_pg_rewind` and both `remove_data_directory_*` off, Patroni neither rewinds nor reclones a diverged copy;** it leaves it in recovery. | `can_rewind_or_reinitialize_allowed` in `patroni/postgresql/rewind.py` |
 | **Credentials:** `authentication.superuser`, `replication`, `rewind` (with `sslmode`, `sslcert` and others); the replication and rewind users are created only when Patroni runs `initdb`. `pg_hba` and `pg_ident` lists generate the files unless `hba_file` or `ident_file` is set. `use_unix_socket` and `use_unix_socket_repl`. `pgpass` must be writable. | YAML configuration page |
 | `config_dir` (defaults to the data directory, must be writable) and `custom_conf` (used instead of `postgresql.base.conf`, included from its location, not monitored or backed up). Without `custom_conf`, `postgresql.conf` is renamed to `postgresql.base.conf`. | YAML configuration and Patroni configuration pages |
 | **Memory:** Python 3.11+ under `vm.overcommit_memory=2` can hang on thread creation; 4.1.1+ starts every thread at startup; set `MALLOC_ARENA_MAX=1` and `PG_MALLOC_ARENA_MAX=` (empty); `thread_stack_size` default 512kB. No published resident-size figure. | `docs/index.rst` at v4.1.5 (the documentation's front page) |
@@ -147,6 +151,29 @@ in `/sync`, so Patroni rightly promoted nobody; the script now waits for
 - Check 7 again showed two primaries for a while: the frozen side's Postgres
   accepted a local commit after the other was promoted, and after `SIGCONT`
   Patroni demoted it.
+
+**With this design's configuration** (a third Debian run, 2026-12-14:
+`use_pg_rewind: false` in `/config` and locally, both
+`remove_data_directory_*` false, no `bootstrap` section, no rewind
+credentials): 26 checks passed, none failed.
+
+- The take-over of the stock data directory worked with no `bootstrap`
+  section (3 s).
+- After the primary's container was killed (node-b promoted after 25 s),
+  the old primary rejoined as a streaming replica without a rewind: it had
+  not written past the fork.
+- After Patroni was frozen on the primary and the other node promoted
+  (32 s), the frozen side took a local commit; on `SIGCONT` Patroni demoted
+  it and left it in recovery, not streaming, with that commit still in its
+  data directory. Postgres logged `new timeline 5 forked off current
+  database system timeline 4 before current recovery point`. Its
+  `/replica` still answered 200 with an empty `replication_state`: `/replica`
+  reports a running replica, not a streaming one.
+- The daemon's procedure, run by the script (stop, `pg_basebackup` from the
+  leader into a new directory in a one-off container, `standby.signal`,
+  move the old directory aside and the new one in, start): Patroni started
+  on the result as a streaming replica, and the aside was there.
+- Patroni's resident set: 41.3 and 41.7 MB.
 
 ## The other tools, briefly
 

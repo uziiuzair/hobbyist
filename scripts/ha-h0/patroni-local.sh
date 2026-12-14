@@ -126,7 +126,7 @@ for n in node-a node-b; do
   ctl user add "pg-$SCOPE-$n:pw-$n" >/dev/null
   for r in read pair $n; do ctl user grant-role pg-$SCOPE-$n pg-$SCOPE-$r >/dev/null; done
 done
-ctl put "$K/config" '{"ttl":30,"loop_wait":10,"retry_timeout":10,"maximum_lag_on_failover":1048576,"synchronous_mode":true,"synchronous_mode_strict":false,"check_timeline":true,"failsafe_mode":false,"postgresql":{"use_pg_rewind":true,"use_slots":true,"parameters":{"wal_log_hints":"on","max_wal_senders":10,"max_replication_slots":10,"wal_keep_size":"1GB","hot_standby":"on"}}}' >/dev/null
+ctl put "$K/config" '{"ttl":30,"loop_wait":10,"retry_timeout":10,"maximum_lag_on_failover":1048576,"synchronous_mode":true,"synchronous_mode_strict":false,"check_timeline":true,"failsafe_mode":false,"postgresql":{"use_pg_rewind":false,"use_slots":true,"parameters":{"wal_log_hints":"on","max_wal_senders":10,"max_replication_slots":10,"wal_keep_size":"1GB","hot_standby":"on"}}}' >/dev/null
 
 hdr "1. Patroni's etcd3 client against ADR 0024's etcd"
 gw() { # cert key -> http code of an authenticate call through the gateway
@@ -181,7 +181,6 @@ etcd3:
   key: /etc/hobby/patroni/patroni-nocn.key
   username: pg-$SCOPE-$n
   password: pw-$n
-bootstrap: {}
 postgresql:
   listen: 0.0.0.0:5432
   connect_address: $P-$n:5432
@@ -191,18 +190,16 @@ postgresql:
   bin_dir: $PGBIN
   pgpass: /tmp/pgpass
   use_unix_socket: true
-  use_pg_rewind: true
+  use_pg_rewind: false
   remove_data_directory_on_rewind_failure: false
   remove_data_directory_on_diverged_timelines: false
   authentication:
     superuser: {username: postgres}
     replication: {username: hobby_replicator, password: replpw}
-    rewind: {username: hobby_replicator, password: replpw}
   pg_hba:
     - local all all trust
     - local replication all trust
     - host replication hobby_replicator all scram-sha-256
-    - host postgres hobby_replicator all scram-sha-256
     - host all hobby_replicator all reject
     - host all all all scram-sha-256
   parameters:
@@ -218,8 +215,25 @@ runp() { # node
     -v $P-${1#node-}-data:/var/lib/postgresql -v $P-${1#node-}-conf:/var/lib/hobby-pgconf \
     -v "$W/$1":/etc/hobby/patroni:ro --entrypoint $PATRONI $IMAGE /etc/hobby/patroni/patroni.yml >/dev/null
 }
+# What the design's daemon does with a copy that cannot follow: stop it,
+# clone from the leader into a new directory with pg_basebackup in a one-off
+# container, and only on success move the old directory aside and the new one
+# into place. Patroni then finds a data directory and follows.
+reclone() { # node leader
+  docker stop $P-$1 >/dev/null
+  docker run --rm --network $NET --user postgres -e PGPASSWORD=replpw \
+    -v $P-${1#node-}-data:/var/lib/postgresql --entrypoint sh $IMAGE -c "
+      set -e; rm -rf $PGD.new; mkdir -m 700 $PGD.new
+      pg_basebackup -h $P-$2 -U hobby_replicator -D $PGD.new -X stream -c fast
+      touch $PGD.new/standby.signal
+      mv $PGD $PGD.aside-\$(date +%s); mv $PGD.new $PGD" >/dev/null 2>&1
+  docker start $P-$1 >/dev/null
+}
 api() { docker run --rm --network $NET curlimages/curl:8.11.1 -s -o /dev/null -w '%{http_code}' -m 3 "http://$P-$1:8008/$2" || true; }
 sql() { docker exec $P-$1 psql -h /var/run/postgresql -U postgres -tAc "$2" 2>&1; }
+# replication_state from GET /patroni: /replica answers 200 for any running
+# replica, streaming or not (a diverged copy is "running" too).
+repl() { docker run --rm --network $NET curlimages/curl:8.11.1 -s -m 3 "http://$P-$1:8008/patroni" | sed -n 's/.*"replication_state": *"\([^"]*\)".*/\1/p'; }
 wait_code() { # node path code seconds
   local i; for i in $(seq "$4"); do [ "$(api "$1" "$2")" = "$3" ] && { echo "$i"; return 0; }; sleep 1; done; echo "timeout"; return 1
 }
@@ -268,8 +282,18 @@ sql node-b "select timeline_id from pg_control_checkpoint()" | sed 's/^/        
 
 hdr "5b. the old primary returns and rejoins"
 docker rm $P-node-a >/dev/null; runp node-a
-if t=$(wait_code node-a replica 200 120); then pass "node-a rejoined as a replica (${t}s)"; else fail "node-a did not rejoin"; docker logs $P-node-a 2>&1 | tail -15; fi
-docker logs $P-node-a 2>&1 | grep -iE 'rewind|timeline' | head -4 | sed 's/^/        log: /' || true
+# use_pg_rewind is off: node-a either follows (its WAL did not pass the fork)
+# or stays a replica that does not stream, with its data directory kept.
+wait_code node-a replica 200 75 >/dev/null; sleep 10
+if [ "$(repl node-a)" = streaming ]; then pass "node-a rejoined as a streaming replica without a rewind (it had not written past the fork)"; else
+  ro=$(sql node-a "select pg_is_in_recovery()")
+  [ "$ro" = t ] && pass "node-a diverged: it stays in recovery, not streaming, and is not primary" || fail "node-a pg_is_in_recovery=$ro"
+  docker exec $P-node-a test -f $PGD/PG_VERSION && pass "Patroni kept node-a's data directory (no rewind, no removal)" || fail "node-a's data directory is gone"
+  reclone node-a node-b
+  wait_code node-a replica 200 90 >/dev/null; sleep 5
+  [ "$(repl node-a)" = streaming ] && pass "after the daemon-style reclone, Patroni started node-a on it and it streams" || { fail "node-a not streaming after reclone"; docker logs $P-node-a 2>&1 | tail -10; }
+fi
+docker logs $P-node-a 2>&1 | grep -iE 'rewind|timeline|diverg' | head -4 | sed 's/^/        log: /' || true
 
 hdr "6. etcd stopped (failsafe_mode off)"
 sql node-b "insert into t values (1000)" >/dev/null
@@ -302,12 +326,23 @@ docker exec $P-$prim kill -CONT "$ppid"
 sleep 15
 note "after SIGCONT: $prim pg_is_in_recovery=$(sql $prim 'select pg_is_in_recovery()'), /primary $(api $prim primary)"
 docker logs $P-$prim 2>&1 | tail -4 | sed 's/^/        log: /' || true
+# With rewind off the frozen side holds a commit the new primary never had:
+# it must not stream again, and Patroni must keep its data directory.
+sleep 30
+note "$prim: /replica $(api $prim replica) (200 means running, not streaming), replication_state '$(repl $prim)'"
+if [ "$(repl $prim)" = streaming ]; then fail "$prim streams again although it diverged"; else
+  [ "$(sql $prim 'select count(*) from t where id = 2000')" = 1 ] && pass "$prim diverged, does not stream, and still holds its own commit (nothing discarded)" || fail "$prim lost its own commit: $(sql $prim 'select pg_is_in_recovery()')"; fi
+reclone $prim $other
+wait_code $prim replica 200 90 >/dev/null; sleep 5
+[ "$(repl $prim)" = streaming ] && pass "after the daemon-style reclone, Patroni started $prim on it and it streams from $other" || fail "$prim not streaming after reclone ($(repl $prim))"
+n=$(docker run --rm --user postgres -v $P-${prim#node-}-data:/var/lib/postgresql --entrypoint sh $IMAGE -c "ls -d $PGD.aside-* | wc -l")
+[ "$n" -ge 1 ] && pass "the diverged data directory was kept aside ($n aside)" || fail "no aside"
 
 hdr "10. etcd stopped with failsafe_mode on"
 prim=node-b; [ "$(api node-a primary)" = 200 ] && prim=node-a
 other=node-a; [ $prim = node-a ] && other=node-b
 wait_code $other replica 200 120 >/dev/null || fail "$other not back as a replica"
-ctl put "$K/config" '{"ttl":30,"loop_wait":10,"retry_timeout":10,"maximum_lag_on_failover":1048576,"synchronous_mode":true,"synchronous_mode_strict":false,"check_timeline":true,"failsafe_mode":true,"postgresql":{"use_pg_rewind":true,"use_slots":true,"parameters":{"wal_log_hints":"on","max_wal_senders":10,"max_replication_slots":10,"wal_keep_size":"1GB","hot_standby":"on"}}}' >/dev/null
+ctl put "$K/config" '{"ttl":30,"loop_wait":10,"retry_timeout":10,"maximum_lag_on_failover":1048576,"synchronous_mode":true,"synchronous_mode_strict":false,"check_timeline":true,"failsafe_mode":true,"postgresql":{"use_pg_rewind":false,"use_slots":true,"parameters":{"wal_log_hints":"on","max_wal_senders":10,"max_replication_slots":10,"wal_keep_size":"1GB","hot_standby":"on"}}}' >/dev/null
 for _ in $(seq 40); do ctl get "$K/failsafe" --print-value-only 2>/dev/null | grep -q "$other" && break; sleep 1; done
 ctl get "$K/failsafe" --print-value-only | sed 's/^/        \/failsafe: /' || true
 docker stop $P-etcd >/dev/null

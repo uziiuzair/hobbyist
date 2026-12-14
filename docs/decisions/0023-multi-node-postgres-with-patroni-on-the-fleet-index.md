@@ -91,8 +91,7 @@ images, from PyPI with hashes on the default Alpine one), with Patroni as the
 container's main process under `docker run --init`, so a Patroni that exits
 takes its Postgres with it. Patroni elects the leader through etcd, demotes
 a primary that loses its leader key, keeps `synchronous_standby_names` and
-its `/sync` key in the order that prevents loss, reclones a returning copy
-from the leader, and refuses to promote a copy behind the cluster's timeline
+its `/sync` key in the order that prevents loss, and refuses to promote a copy behind the cluster's timeline
 (`check_timeline`). Hobbyist does not write the leader key, does not promote
 or demote Postgres itself, and has no failover logic of its own. Patroni's
 configuration directory lives outside the data directory (`config_dir`),
@@ -136,9 +135,10 @@ Every mode also sets `ttl: 30`, `loop_wait: 10`, `retry_timeout: 10`
 in the local file: a diverged copy is set aside and recloned instead
 (decision 7). In `sync` a rewind would usually discard only unacknowledged
 writes, but a forced failover, a forced resume, `strict`'s `*` and a mode
-change in flight each break that, and Patroni applies a changed `/config`
-only after the cycle in which it may already have rewound, so no rule
-written into `/config` could switch it off in time. Watchdog is off;
+change in flight each break that, and Patroni applies a changed
+`postgresql` section of `/config` only after the cycle in which it may
+already have rewound, so no rule written into `/config` could switch it
+off in time. Watchdog is off;
 decision 6 says what replaces it.
 
 **5. Clients reach the primary through any node's proxy, routed by
@@ -153,8 +153,8 @@ the leader key in etcd, which the daemon watches, only to break a tie. It
 closes sessions on a node after two failed checks. This is the HAProxy
 pattern Patroni documents, and it needs no Hobbyist process to be right:
 the answer comes from Patroni, and goes stale on its own when Patroni stops
-running or loses the lock. `shop-ro` routes to replicas answering
-`GET /replica`. Postgres listens on the node's mesh address on a port of its
+running or loses the lock. `shop-ro` routes to replicas whose
+`GET /replica` body says they are streaming. Postgres listens on the node's mesh address on a port of its
 own, so proxies connect to the primary directly over the mesh. A stable
 public name is still the front door ADR; until then a client lists several
 nodes, or uses any one.
@@ -176,8 +176,14 @@ running without a watchdog.
 `remove_data_directory_on_diverged_timelines` are off. A copy that cannot
 follow (a diverged old primary, in any mode, or a copy that left recovery
 on its own) is stopped by the daemon, its data directory renamed
-aside under a dated name (a rename, so it is cheap on every filesystem), and
-Patroni reclones it. Asides are listed in `hobby ha status`, and only
+aside under a dated name (a rename, so it is cheap on every filesystem),
+but only after the daemon has cloned a replacement from the leader into a
+new directory, so a failed clone changes nothing. Patroni with this
+configuration never reclones or removes a copy itself. The watcher that
+decides this is suspended while the project is paused or has no running
+leader, and "diverged" means a copy wrote past the point where its
+timeline ended, or its timeline history conflicts with the cluster's for
+the same timeline, never merely that entries are missing. Asides are listed in `hobby ha status`, and only
 `hobby delete` removes them, so writes a failover cost are never lost
 outright, only moved aside with the position they start at. Taking a copy
 away (`ha off`, a replaced standby, a removed replica) sets it aside too;
@@ -196,8 +202,10 @@ only on a lower timeline leaves the cluster through `ha off --keep`.
 **8. Three voters at least, and Patroni's failsafe mode on.** ADR 0024 makes
 the authority a voter, so auth plus two data nodes is the smallest fleet
 `ha on` accepts. When the etcd majority is lost, a primary with
-`failsafe_mode` keeps serving if it reaches every member of its placement
-through their REST APIs, and demotes if any one does not answer (checked
+`failsafe_mode` keeps serving if it reaches every member listed in the
+`/failsafe` key (the members that had keys when the leader last wrote it,
+in steady state every placement node) through their REST APIs, and
+demotes if any one does not answer (checked
 locally both ways). Without it, every replicated primary would demote within
 at most about 25 s of losing etcd (also checked). After `hobby fleet recover`, the
 restored etcd listens only on the authority's loopback until every
@@ -291,7 +299,7 @@ copy requires the project name as confirmation.
 - **Synchronous commit costs a mesh round trip per commit.** `ha on`
   measures and prints it.
 - **Losing the etcd majority takes a replicated project down** if its
-  primary cannot reach every member of its placement. This replaces ADR 0024
+  primary cannot reach every member listed in `/failsafe`. This replaces ADR 0024
   decision 10 for these projects only.
 - **Whoever holds a pair node's Patroni credentials for a project can force
   a failover of it,** including to a standby that is behind, and so lose
@@ -326,7 +334,16 @@ copy requires the project name as confirmation.
   `POST /reinitialize` from inside the other pair copy before the daemon
   sets it aside. Admitted, not blocked: it is that person's own project.
 - **Placement, mode and settings changes need the authority.** Failover,
-  switchover and serving do not.
+  switchover and serving do not need the authority's role, but they need
+  the etcd majority, and the authority is one of the voters. In the
+  smallest fleet (auth, node-a, node-b as the three voters), auth down and
+  then node-a lost leaves one voter of three: no failover, and node-b
+  waits. Surviving the authority's loss and a primary's loss together
+  needs five voters, or a third voter that holds no copy.
+- **A `/config` the authority did not write stops the project.** Every
+  copy is held, the leader's included, until `hobby ha resume` rewrites it.
+  That turns a compromised voter's write into an outage instead of code
+  execution, when the daemon wins the race.
 - **A diverged copy is recloned in full, in every mode,** not rewound, so
   that whatever it held beyond the fork is kept aside. That costs a full
   base backup of the old primary after every failover (not after a
