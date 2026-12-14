@@ -112,12 +112,18 @@ and two learners caught up and promoted back to back under `--max-learners
 2`) and the F4 create flow under a lease also ran and hold, with the
 findings written into F3 and F4.
 
+**Run on a real box on 2026-12-14** (DigitalOcean 1 vCPU, 1 GB, Ubuntu
+24.04, one hour idle; `docs/fleet/research/2026-12-14-f0-footprint-real-box.md`):
+
+1. **Footprint, in part.** Data node additions: PASS, `tailscaled` plus one
+   etcd member peaked at 67.8 MB. Authority helpers (Headscale, etcd,
+   `tailscaled`) peaked at 120.4 MB, inside 512 MB, but the daemon in
+   authority mode is not built and was not counted, and the box was 1 GB,
+   not 512 MB. Still to run: the authority with the daemon, on a 512 MB
+   box. `scripts/fleet-f0/vps/footprint.sh`.
+
 **Still to run on real boxes:**
 
-1. **Footprint.** On a 1 vCPU, 1 GB VPS: `tailscaled` plus one etcd member.
-   On a 1 vCPU, 512 MB VPS: the authority (Headscale, one etcd member, the
-   daemon in authority mode). Resident memory, idle CPU, disk writes per
-   minute. `scripts/fleet-f0/vps/footprint.sh`.
 2. **Stability.** Three etcd voters on three providers with direct mesh
    paths. Leader elections per hour at default timeouts and at heartbeat
    500 ms, election 5000 ms. `scripts/fleet-f0/vps/elections.sh`.

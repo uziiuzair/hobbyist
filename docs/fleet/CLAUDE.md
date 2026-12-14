@@ -11,6 +11,7 @@ is `research/2026-11-23-mesh-and-membership-prior-art.md`.
 | `specs/2026-11-23-mesh-and-membership-design.md` | The design, including the F0 gate |
 | `research/2026-11-23-mesh-and-membership-prior-art.md` | Prior art and the evidence behind the choices |
 | `research/2026-12-09-f0-local-results.md` | F0 checks run locally in Docker, per claim, with what the spec must change. Scripts in `scripts/fleet-f0/` |
+| `research/2026-12-14-f0-footprint-real-box.md` | F0 item 1 on a real 1 GB VPS: resident memory, CPU and disk writes of etcd, Tailscale and Headscale over an hour |
 
 ## The one thing this capability is for
 
