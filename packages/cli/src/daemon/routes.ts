@@ -9,6 +9,41 @@
 // a wire-shaped error response, so every route gets identical error
 // handling for free and none of them can accidentally diverge from it.
 
+import { callerOf, matchRoute, type ProjectFinder, type RouteAccess, type RouteDef, type RouteResult } from './route-table.js'
+import {
+  addPerson,
+  assertAdminInput,
+  countAdmins,
+  createAdmin,
+  createOrg,
+  getOrg,
+  listChanges,
+  listPeople,
+  recordChange,
+  type Access,
+  addProjectToAssignment,
+  assertAssignment,
+  type Assignment,
+  can,
+  canSeeProject,
+  describeAccess,
+  describeAccessInFull,
+  permissionInfo,
+  permissionsOf,
+  setAssignment,
+  dropProjectEverywhere,
+  type Permission,
+  removePerson,
+  resetPassword,
+  roleOf,
+  setAdmin,
+  setAdminByEmail,
+  setAdminPassword,
+  setCliAccess,
+  type Identity,
+} from '@hobby.sh/identity'
+import { ensureIdentity } from './identity.js'
+import { accessOfCaller } from './studio/authorize.js'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { existsSync } from 'node:fs'
 import { rmdir } from 'node:fs/promises'
@@ -88,6 +123,7 @@ import { treeOpsFor } from './tree-ops.js'
 import {
   deleteSnapshot,
   findSnapshot,
+  type SnapshotManifest,
   listSnapshots,
   onlineSnapshotRefusal,
   restoreSnapshot,
@@ -97,10 +133,6 @@ import {
 } from './snapshots.js'
 import { toWireResource, toWireResources, toWireSnapshotManifest, type WireResource } from './wire.js'
 
-interface RouteResult {
-  status: number
-  body: unknown
-}
 
 const MAX_BODY_BYTES = 64 * 1024
 // The enqueue route's own limit (issue #165): a single message may be
@@ -268,6 +300,7 @@ async function createProjectRoute(ctx: DaemonContext, req: IncomingMessage): Pro
     throw new HobbyError('usage', 'name is required', 'POST /v1/projects expects { "name": string }')
   }
   validateName(name)
+  refuseSleepPolicyForDeveloper(req, 'sleepAfterSeconds' in fields)
   const sleepAfterSeconds = parseSleepAfterSeconds(fields['sleepAfterSeconds'], 'POST /v1/projects')
   return ctx.store.createProject({
     name,
@@ -407,10 +440,10 @@ function readDatabaseBinding(ctx: DaemonContext, project: Project, fields: Recor
   return match.id
 }
 
-async function getProjectRoute(ctx: DaemonContext, name: string): Promise<RouteResult> {
+async function getProjectRoute(ctx: DaemonContext, req: IncomingMessage, name: string): Promise<RouteResult> {
   const project = getProjectByNameOrThrow(ctx, name)
   const resources = ctx.store.listResources(project.id)
-  return { status: 200, body: { project, resources: await toWireResources(ctx, resources) } }
+  return { status: 200, body: { project: projectFor(req, project), resources: await toWireResources(ctx, resources) } }
 }
 
 // Best-effort teardown, same shape as destroyPostgres's own contract: every
@@ -495,6 +528,7 @@ async function deleteProjectRoute(ctx: DaemonContext, name: string): Promise<Rou
   }
 
   ctx.store.deleteProject(project.id)
+  await forgetProjectInLists(ctx, project.id)
 
   if (failures.length > 0) {
     throw new HobbyError(
@@ -541,6 +575,7 @@ async function forgetReleasedProject(
     failures.push(`remove network ${project.networkName}: ${errorMessage(err)}`)
   }
   ctx.store.deleteProject(project.id)
+  await forgetProjectInLists(ctx, project.id)
 
   const kept = join(ctx.paths.projectsDir, project.name)
   if (failures.length > 0) {
@@ -606,6 +641,14 @@ async function resetBranchRoute(ctx: DaemonContext, req: IncomingMessage, name: 
   const body = await readJsonBody(req)
   const fields = isRecord(body) ? body : {}
   const allowPause = readOptionalBoolean(fields, 'allowPause', route)
+  // A reset replaces the branch's data with its parent's, and may pause the
+  // parent to copy it. The gate checked the branch. The parent has to be the
+  // caller's to see as well, or resetting would be a way to read, and stop,
+  // a project that is not in their list.
+  const parentId = ctx.store.getProjectByName(name)?.parentId
+  if (typeof parentId === 'string' && !canSeeProject(accessOfRequest(req), parentId)) {
+    throw new HobbyError('forbidden', 'the project this one was branched from is not one of yours', 'ask an admin to reset it, or to give you that project')
+  }
   const result = await resetBranch(ctx, name, { allowPause })
   return {
     status: 200,
@@ -650,6 +693,22 @@ async function diffSchemasRoute(ctx: DaemonContext, req: IncomingMessage, name: 
   const against = fields['against']
   if (against !== undefined && (typeof against !== 'string' || against.length === 0)) {
     throw new HobbyError('usage', 'against must be a project name', 'POST /v1/projects/:name/diff expects { "against"?: string }')
+  }
+  // The other side of the comparison is read too, so it has to be the
+  // caller's to see. A named one that is not answers as one that does not
+  // exist. The default, the project this was branched from, cannot be
+  // hidden that way (its id is on the branch), so it is refused plainly.
+  const access = accessOfRequest(req)
+  if (typeof against === 'string') {
+    const other = ctx.store.getProjectByName(against)
+    if (other !== null && !canSeeProject(access, other.id)) {
+      throw new HobbyError('project_not_found', `no project named ${against}`, 'run `hobby ls` to see what exists')
+    }
+  } else {
+    const parentId = ctx.store.getProjectByName(name)?.parentId
+    if (typeof parentId === 'string' && !canSeeProject(access, parentId)) {
+      throw new HobbyError('forbidden', 'the project this one was branched from is not one of yours', 'name a project to compare against, or ask an admin')
+    }
   }
   return { status: 200, body: await diffSchemas(ctx, name, against) }
 }
@@ -892,6 +951,13 @@ async function createResourceRoute(
     )
   }
 
+  // Creating an app or a worker builds and runs it in the same call, so it
+  // takes the permission to run code as well as the route's own. A database
+  // or a queue does not.
+  if (kind === 'app' || kind === 'worker') {
+    requirePermission(req, 'app.deploy', project.id, 'Creating an app or a worker')
+  }
+
   if (kind === 'postgres') {
     const extensions =
       fields['extensions'] === undefined
@@ -903,12 +969,15 @@ async function createResourceRoute(
 
   if (kind === 'app') {
     const input = readSourceInput(fields)
+    refuseServerPathForDeveloper(req, input !== null)
     const source = input === null ? null : appSourceFrom(input, null)
     const image = typeof fields['image'] === 'string' && fields['image'].length > 0 ? fields['image'] : null
     const rawPort = fields['port']
     const containerPort = typeof rawPort === 'number' && Number.isInteger(rawPort) ? rawPort : DEFAULT_APP_PORT
-    const databaseResourceId =
-      typeof fields['databaseResourceId'] === 'string' ? fields['databaseResourceId'] : null
+    // A database in this same project, and no other: bound by id from
+    // anywhere on the box, an app would be handed another project's
+    // superuser connection string.
+    const databaseResourceId = readDatabaseBinding(ctx, project, fields) ?? null
 
     // The build output rides on the response the same way a redeploy's
     // does (deployResourceRoute), so `hobby deploy --verbose` can print it
@@ -936,8 +1005,11 @@ async function createResourceRoute(
     // already returns null when no source was given, so there is nothing
     // left to reject here.
     const source = readSourceInput(fields)
-    const databaseResourceId =
-      typeof fields['databaseResourceId'] === 'string' ? fields['databaseResourceId'] : null
+    refuseServerPathForDeveloper(req, source !== null)
+    // A database in this same project, and no other: bound by id from
+    // anywhere on the box, an app would be handed another project's
+    // superuser connection string.
+    const databaseResourceId = readDatabaseBinding(ctx, project, fields) ?? null
 
     // A worker created WITH a source builds and deploys in this one call
     // (createWorkerResource, packages/worker/src/worker.ts), never through
@@ -1185,6 +1257,7 @@ async function deployResourceRoute(ctx: DaemonContext, req: IncomingMessage, id:
   const resource = getResourceOrThrow(ctx, id)
   const body = await readJsonBody(req)
   const source = isRecord(body) ? readSourceInput(body) : null
+  refuseServerPathForDeveloper(req, source !== null)
 
   if (resource.kind === 'app') {
     const fields = isRecord(body) ? body : {}
@@ -2643,9 +2716,13 @@ async function takeSnapshotRoute(ctx: DaemonContext, req: IncomingMessage, name:
 // they outlive it, and "I deleted the project, what can I get back" is the
 // question this route is most needed for. validateName still runs, because
 // the name is joined into a path.
-async function listSnapshotsRoute(ctx: DaemonContext, name: string): Promise<RouteResult> {
+async function listSnapshotsRoute(ctx: DaemonContext, req: IncomingMessage, name: string): Promise<RouteResult> {
   validateName(name)
-  const snapshots = await listSnapshots(ctx, name)
+  const access = accessOfRequest(req)
+  // Snapshots are filed by name, so this directory can hold ones taken of an
+  // earlier project that had this name. Someone with every project sees
+  // them all, as before. Someone with a list sees the ones that are theirs.
+  const snapshots = (await listSnapshots(ctx, name)).filter((manifest) => can(access, 'project.read', projectOfSnapshot(ctx, manifest)))
   return { status: 200, body: { snapshots: snapshots.map(toWireSnapshotManifest) } }
 }
 
@@ -2949,6 +3026,895 @@ async function setRetentionRoute(ctx: DaemonContext, req: IncomingMessage, id: s
   return { status: 200, body: { resource: await toWireResource(ctx, getResourceOrThrow(ctx, id)) } }
 }
 
+function requireIdentity(ctx: DaemonContext): Identity {
+  if (ctx.identity === undefined) {
+    throw new HobbyError('conflict', 'this box has no accounts yet', 'run `hobby auth admin create` on the box first')
+  }
+  return ctx.identity
+}
+
+// People belong to an org. Without one there is nobody to list, add or
+// change: in particular nobody can be given CLI access on a box with accounts
+// and no org, where it would lie dormant and switch itself on the day the
+// org is made.
+async function requireOrgIdentity(ctx: DaemonContext): Promise<Identity> {
+  const identity = requireIdentity(ctx)
+  if ((await getOrg(identity)) === null) {
+    throw new HobbyError('conflict', 'this box has no Organization yet', 'run `hobby create org` on the box first')
+  }
+  return identity
+}
+
+// Who is an admin is for admins to decide, signed in as themselves, or for
+// someone with a shell on the box. Not for the box password or a token made
+// with it, even though those are the box owner everywhere else: a leaked one
+// could otherwise make an admin account that goes on working after the token
+// is revoked and the password changed (review of Phase C, finding 2).
+function requireAdminAccount(req: IncomingMessage, what: string): void {
+  const caller = callerOf(req)
+  if (caller.kind === 'socket' || (caller.kind === 'account' && caller.role === 'admin')) {
+    return
+  }
+  throw new HobbyError(
+    'forbidden',
+    `${what} needs an admin signed in with their own account`,
+    'the box password and tokens made with it cannot do this. Sign in to Studio as an admin, or use `hobby auth admin` on the box'
+  )
+}
+
+// --- the record of changes ---------------------------------------------------
+
+// What a person holds right now, in the words the record keeps, and their
+// name. Null when there is no such person.
+async function snapshotOf(identity: Identity, accountId: string): Promise<{ name: string; access: string } | null> {
+  const person = (await listPeople(identity)).find((p) => p.id === accountId)
+  if (person === undefined) {
+    return null
+  }
+  // The full form, so a row shows everything that changed, and two states
+  // that differ at all read differently.
+  const held: Access = person.assignment === null ? { kind: 'everything' } : { kind: 'assigned', assignment: person.assignment }
+  return { name: person.name, access: describeAccessInFull(held) }
+}
+
+// Writes one row to the record (packages/identity/src/changes.ts). Called
+// after a change has happened, never before, so a refused change leaves
+// nothing behind.
+async function logChange(
+  identity: Identity,
+  req: IncomingMessage,
+  about: { id: string; name: string },
+  what: 'added' | 'removed' | 'access' | 'admin' | 'password-reset',
+  before: string,
+  after: string
+): Promise<void> {
+  const caller = callerOf(req)
+  const who =
+    caller.kind === 'account'
+      ? { by: caller.account.id, byName: caller.account.name }
+      : caller.kind === 'box-owner'
+        ? { by: 'box-owner', byName: 'The box password, or a token made with it' }
+        : { by: 'box', byName: 'A command run on the box' }
+  await recordChange(identity, { ...who, about: about.id, aboutName: about.name, what, before, after })
+}
+
+// Runs a change to one person's access and records it: what they held
+// before, what they hold after.
+async function changeAndLog(
+  identity: Identity,
+  req: IncomingMessage,
+  accountId: string,
+  what: 'access' | 'admin',
+  change: () => Promise<void>
+): Promise<void> {
+  const before = await snapshotOf(identity, accountId)
+  await change()
+  const after = await snapshotOf(identity, accountId)
+  if (before !== null && after !== null && before.access !== after.access) {
+    await logChange(identity, req, { id: accountId, name: after.name }, what, before.access, after.access)
+  }
+}
+
+// The answer the access routes give, for a person and for oneself.
+function renderAccess(role: string | null, held: Access, assignment: Assignment | null): RouteResult['body'] {
+  return {
+    role,
+    assignment,
+    description: describeAccess(held),
+    permissions: permissionsOf(held).map((name) => {
+      const info = permissionInfo(name)
+      return { name, covers: info.covers, scope: info.scope, contained: info.contained }
+    }),
+  }
+}
+
+async function accessAnswer(identity: Identity, accountId: string): Promise<RouteResult['body']> {
+  const person = (await listPeople(identity)).find((p) => p.id === accountId)
+  if (person === undefined) {
+    throw new HobbyError('usage', 'there is no such person')
+  }
+  const held: Access = person.assignment === null ? { kind: 'everything' } : { kind: 'assigned', assignment: person.assignment }
+  return renderAccess(person.role, held, person.assignment)
+}
+
+// What the caller of this request holds. The unix socket and the box owner
+// hold everything.
+function accessOfRequest(req: IncomingMessage): Access {
+  return accessOfCaller(callerOf(req))
+}
+
+// A project as this caller may see it. The address allowlist is a network
+// control that needs box.manage to read by its own route, so it is not
+// handed to everyone who can read the project.
+function projectFor(req: IncomingMessage, project: Project): Project {
+  if (can(accessOfRequest(req), 'box.manage', null)) {
+    return project
+  }
+  const { allowlist: _hidden, ...rest } = project as Project & { allowlist?: unknown }
+  return rest as Project
+}
+
+// The projects in a list that this caller may see. The one place a
+// permission reaches into a handler: a route that spans projects lets
+// through anyone who can read any, and shows each caller their own.
+function visibleProjects(req: IncomingMessage, projects: Project[]): Project[] {
+  const access = accessOfRequest(req)
+  return projects.filter((project) => canSeeProject(access, project.id))
+}
+
+// A project that is gone leaves every person's list. Called wherever a
+// project row is deleted, so the expiry sweep and an import that rolls back
+// prune too, and so does a delete whose teardown then reports a failure.
+async function forgetProjectInLists(ctx: DaemonContext, projectId: string): Promise<void> {
+  if (ctx.identity !== undefined) {
+    await dropProjectEverywhere(ctx.identity, projectId)
+  }
+}
+
+// A project someone just made is theirs to see. Without this a developer
+// limited to a list would create a project, or a branch, and lose sight of
+// it at once.
+async function joinCallerToProject(ctx: DaemonContext, req: IncomingMessage, projectId: string | undefined): Promise<void> {
+  const caller = callerOf(req)
+  if (projectId === undefined || caller.kind !== 'account' || ctx.identity === undefined) {
+    return
+  }
+  await addProjectToAssignment(ctx.identity, caller.account.id, projectId)
+}
+
+// A second permission a handler needs, beyond the one its route names, once
+// it has read enough of the request to know. Refused with 403.
+function requirePermission(req: IncomingMessage, permission: Permission, projectId: string | null, what: string): void {
+  if (!can(accessOfRequest(req), permission, projectId)) {
+    throw new HobbyError('forbidden', `${what} needs a permission you do not have: ${permissionInfo(permission).covers.toLowerCase()}`, 'an admin of this box decides who may do what')
+  }
+}
+
+// Pinning a project awake spends the box's memory for everyone, which is why
+// changing a project's sleep policy needs box.manage. Creating a project
+// takes the same field, so it needs it there too.
+function refuseSleepPolicyForDeveloper(req: IncomingMessage, given: boolean): void {
+  if (given) {
+    requirePermission(req, 'box.manage', null, 'Choosing how long a project stays awake')
+  }
+}
+
+// A developer may not have the daemon build from a path on this machine
+// (design 17.1). They can deploy code, which is already code execution here,
+// but naming a server path is the easy way to more: build with HOBBY_HOME as
+// the context and every database password is in the image. The box owner
+// and admins may, as before, and so may the unix socket.
+//
+// Uploading code from another machine is not built (Phase F of the plan).
+// Until it is, a developer can deploy an app from an image reference and
+// nothing that has to be built here. The message says what they can do,
+// not what is missing.
+function refuseServerPathForDeveloper(req: IncomingMessage, hasSource: boolean): void {
+  const caller = callerOf(req)
+  if (hasSource && caller.kind === 'account' && caller.role !== 'admin') {
+    throw new HobbyError(
+      'forbidden',
+      'a deploy from a folder on the server needs an admin',
+      'deploy an app from an image, or ask an admin to run this deploy'
+    )
+  }
+}
+
+// --- who may call what -------------------------------------------------------
+
+function guard(permission: Permission, project?: ProjectFinder): RouteAccess {
+  return project === undefined ? { class: 'guarded', permission } : { class: 'guarded', permission, project }
+}
+
+// The three ways a route names its project. Each returns the error its own
+// handlers raise for a thing that does not exist (see ProjectFinder).
+const byName: ProjectFinder = (ctx, params) => ({
+  id: ctx.store.getProjectByName(params['name'] as string)?.id ?? null,
+  missing: new HobbyError('project_not_found', `no project named ${params['name']}`),
+})
+
+// The snapshot routes under a project raise the same error with a hint.
+const byNameForSnapshots: ProjectFinder = (ctx, params) => ({
+  id: ctx.store.getProjectByName(params['name'] as string)?.id ?? null,
+  missing: new HobbyError('project_not_found', `no project named ${params['name']}`, 'run `hobby ls` to see what exists'),
+})
+
+const byResource: ProjectFinder = (ctx, params) => ({
+  id: ctx.store.getResource(params['id'] as string)?.projectId ?? null,
+  missing: new HobbyError('resource_not_found', `no resource with id ${params['id']}`),
+})
+
+// A snapshot is filed under its project's name and outlives the project,
+// and a name can be reused. So whose it is comes from the project id written
+// into it when it was taken, never from the name: otherwise whoever next
+// holds that name would hold a deleted project's data. If that project is
+// gone, or the snapshot predates the id being recorded, it is in nobody's
+// list and only someone with every project may touch it.
+function projectOfSnapshot(ctx: DaemonContext, manifest: SnapshotManifest): string | null {
+  const id = manifest.project.id
+  return typeof id === 'string' && ctx.store.getProject(id) !== null ? id : null
+}
+
+const bySnapshot: ProjectFinder = async (ctx, params) => {
+  const found = await findSnapshot(ctx, params['id'] as string)
+  return {
+    id: found === null ? null : projectOfSnapshot(ctx, found.manifest),
+    missing: new HobbyError('resource_not_found', `no snapshot ${params['id']}`, 'run `hobby snapshot ls <project>`'),
+  }
+}
+
+// Every route the control plane serves, in one list (route-table.ts explains
+// why it is a list). The order is the order the old if-chain tried them in,
+// and it does not matter: route-table.test.ts and
+// route-classification.test.ts require that no two entries can match the same
+// request.
+//
+// `access` says who may call a route over the network: the permission it
+// needs and how to find the project it is about. It is read by the gate on
+// the network listener (studio/authorize.ts) and by nothing here: the unix
+// socket serves every entry to whoever can open it.
+export const ROUTES: readonly RouteDef[] = [
+  {
+    method: 'GET',
+    pattern: 'v1/health',
+    access: { class: 'open' },
+    // With the proxy as its own process, its supervisor's state too
+    // (proxy-supervisor.ts): `failed` after a crash loop it gave up on, when
+    // every database is unreachable, which makes the daemon `degraded`. Only
+    // the state word, no pid or reason: this route is unauthenticated on the
+    // studio listener. The detail is in GET /v1/preflight (`hobby init`).
+    handler: (ctx) => {
+      const proxy = ctx.proxyHealth?.().state
+      if (proxy === undefined) return { status: 200, body: { status: 'ok' } }
+      return { status: 200, body: { status: proxy === 'failed' ? 'degraded' : 'ok', proxy } }
+    },
+  },
+  {
+    // Its own route, not a field on /v1/health, because health is the one
+    // path the studio listener answers without a session (studio/routes.ts)
+    // and that listener faces the network (ADR 0008). A version string is
+    // small, but telling an unauthenticated caller exactly which build is
+    // listening is the kind of disclosure the gate exists to prevent. Here
+    // it sits behind the gate like every other route, and `hobby version`
+    // reads it over the unix socket or an authenticated remote (ADR 0018).
+    method: 'GET',
+    pattern: 'v1/version',
+    access: guard('box.read'),
+    handler: () => ({ status: 200, body: { version: CLI_VERSION } }),
+  },
+  {
+    // POST /v1/identity/admins: create an admin account (ADR 0026). The first
+    // call on a box also creates identity.db and its secret.
+    //
+    // Socket-only. The network listener answers 404 for this path to every
+    // caller, the box owner included: whoever can make an admin owns the box,
+    // so it takes a shell on the box, which is the root of trust (ADR 0008).
+    // The password arrives in the body and nothing here logs or echoes it.
+    method: 'POST',
+    pattern: 'v1/identity/admins',
+    access: { class: 'socket-only' },
+    handler: async (ctx, req) => {
+      const body = await readJsonBody(req)
+      const name = isRecord(body) ? body['name'] : undefined
+      const email = isRecord(body) ? body['email'] : undefined
+      const password = isRecord(body) ? body['password'] : undefined
+      if (typeof name !== 'string' || typeof email !== 'string' || typeof password !== 'string') {
+        throw new HobbyError('usage', 'name, email and password are required', 'POST /v1/identity/admins expects { "name": string, "email": string, "password": string }')
+      }
+      // Checked before the database is created, so a refused first admin does
+      // not leave an empty identity.db behind.
+      assertAdminInput({ name, email, password })
+      const identity = await ensureIdentity(ctx)
+      const admin = await createAdmin(identity, { name, email, password })
+      await logChange(identity, req, admin, 'added', 'No account', 'Everything')
+      return { status: 201, body: { admin: { id: admin.id, name: admin.name, email: admin.email } } }
+    },
+  },
+  {
+    // POST /v1/identity/admins/password: set an admin's password, by email.
+    // For the admin who has lost theirs. Socket-only for the same reason
+    // creating one is.
+    method: 'POST',
+    pattern: 'v1/identity/admins/password',
+    access: { class: 'socket-only' },
+    handler: async (ctx, req) => {
+      const body = await readJsonBody(req)
+      const email = isRecord(body) ? body['email'] : undefined
+      const password = isRecord(body) ? body['password'] : undefined
+      if (typeof email !== 'string' || typeof password !== 'string') {
+        throw new HobbyError('usage', 'email and password are required')
+      }
+      const admin = await setAdminPassword(requireIdentity(ctx), email, password)
+      return { status: 200, body: { admin: { id: admin.id, name: admin.name, email: admin.email } } }
+    },
+  },
+
+  {
+    // POST /v1/identity/admins/role: make someone an admin, or unmake one, by
+    // email, from the box. The same thing an admin does in Studio
+    // (POST /v1/people/:id/admin), for when there is no admin who can: the
+    // only admin has left, or nobody can sign in. Socket-only.
+    method: 'POST',
+    pattern: 'v1/identity/admins/role',
+    access: { class: 'socket-only' },
+    handler: async (ctx, req) => {
+      const body = await readJsonBody(req)
+      const email = isRecord(body) ? body['email'] : undefined
+      const admin = isRecord(body) ? body['admin'] : undefined
+      if (typeof email !== 'string' || typeof admin !== 'boolean') {
+        throw new HobbyError('usage', 'email and admin are required', 'expects { "email": string, "admin": true } or { ..., "admin": false }')
+      }
+      const identity = requireIdentity(ctx)
+      const account = await setAdminByEmail(identity, email, admin)
+      const after = await snapshotOf(identity, account.id)
+      await logChange(identity, req, account, 'admin', admin ? 'Not an admin' : 'Everything', after?.access ?? (admin ? 'Everything' : 'No longer an admin'))
+      return { status: 200, body: { account: { id: account.id, name: account.name, email: account.email, isAdmin: account.isAdmin } } }
+    },
+  },
+
+  // --- the org, and its people ------------------------------------------------
+
+  {
+    // Whether this box has an org, and how many admins. The CLI asks this
+    // before `hobby create org`, over the socket.
+    method: 'GET',
+    pattern: 'v1/org',
+    access: guard('people.read'),
+    handler: async (ctx) => {
+      if (ctx.identity === undefined) {
+        return { status: 200, body: { org: null, admins: 0 } }
+      }
+      return { status: 200, body: { org: await getOrg(ctx.identity), admins: await countAdmins(ctx.identity) } }
+    },
+  },
+  {
+    // POST /v1/org: make this box's one Organization (ADR 0025). Socket-only:
+    // it changes what kind of box this is, once, and there is no way back in
+    // this build.
+    method: 'POST',
+    pattern: 'v1/org',
+    access: { class: 'socket-only' },
+    handler: async (ctx, req) => {
+      const body = await readJsonBody(req)
+      const name = isRecord(body) ? body['name'] : undefined
+      if (typeof name !== 'string') {
+        throw new HobbyError('usage', 'name is required', 'POST /v1/org expects { "name": string }')
+      }
+      return { status: 201, body: { org: await createOrg(requireIdentity(ctx), { name }) } }
+    },
+  },
+  {
+    method: 'GET',
+    pattern: 'v1/people',
+    access: guard('people.read'),
+    handler: async (ctx) => ({ status: 200, body: { people: await listPeople(await requireOrgIdentity(ctx)) } }),
+  },
+  {
+    // The record of changes to who can do what, newest first. Nothing can
+    // be edited or removed through any route.
+    method: 'GET',
+    pattern: 'v1/people/changes',
+    access: guard('people.read'),
+    handler: async (ctx, _req, _params, url) => {
+      const limit = Number(url.searchParams.get('limit') ?? '')
+      return {
+        status: 200,
+        body: { changes: await listChanges(await requireOrgIdentity(ctx), Number.isInteger(limit) && limit > 0 ? limit : undefined) },
+      }
+    },
+  },
+  {
+    // Adds a person and answers with the one-time link that lets them set a
+    // password. The link is in this response and nowhere else, ever.
+    method: 'POST',
+    pattern: 'v1/people',
+    access: guard('people.manage'),
+    handler: async (ctx, req) => {
+      const body = await readJsonBody(req)
+      const name = isRecord(body) ? body['name'] : undefined
+      const email = isRecord(body) ? body['email'] : undefined
+      if (typeof name !== 'string' || typeof email !== 'string') {
+        throw new HobbyError('usage', 'name and email are required', 'POST /v1/people expects { "name": string, "email": string }')
+      }
+      const identity = await requireOrgIdentity(ctx)
+      const { account, link } = await addPerson(identity, { name, email })
+      await logChange(identity, req, account, 'added', 'Not in the Organization', 'No Studio access')
+      return { status: 201, body: { person: { ...account, role: 'member', hasPassword: false }, link } }
+    },
+  },
+  {
+    // Makes or unmakes an admin. An admin's own account, and nobody else
+    // over the network: see requireAdminAccount.
+    method: 'POST',
+    pattern: 'v1/people/:id/admin',
+    access: guard('admins.manage'),
+    handler: async (ctx, req, { id }) => {
+      requireAdminAccount(req, 'Making or unmaking an admin')
+      const body = await readJsonBody(req)
+      const admin = isRecord(body) ? body['admin'] : undefined
+      if (typeof admin !== 'boolean') {
+        throw new HobbyError('usage', 'admin is required', 'expects { "admin": true } or { "admin": false }')
+      }
+      const identity = await requireOrgIdentity(ctx)
+      await changeAndLog(identity, req, id as string, 'admin', () => setAdmin(identity, id as string, admin))
+      return { status: 200, body: { ok: true } }
+    },
+  },
+  {
+    // CLI access: whether this person may use the CLI and Studio. That is
+    // code execution on this machine, and the screen that calls this says so.
+    method: 'POST',
+    pattern: 'v1/people/:id/cli-access',
+    access: guard('people.manage'),
+    handler: async (ctx, req, { id }) => {
+      const body = await readJsonBody(req)
+      const enabled = isRecord(body) ? body['enabled'] : undefined
+      if (typeof enabled !== 'boolean') {
+        throw new HobbyError('usage', 'enabled is required', 'expects { "enabled": true } or { "enabled": false }')
+      }
+      const identity = await requireOrgIdentity(ctx)
+      await changeAndLog(identity, req, id as string, 'access', () => setCliAccess(identity, id as string, enabled))
+      return { status: 200, body: { ok: true } }
+    },
+  },
+  {
+    // What a person holds: their role, what narrows it, the few words for
+    // it, and every permission that follows, each with whether it can be
+    // contained.
+    method: 'GET',
+    pattern: 'v1/people/:id/access',
+    access: guard('people.read'),
+    handler: async (ctx, _req, { id }) => ({ status: 200, body: await accessAnswer(await requireOrgIdentity(ctx), id as string) }),
+  },
+  {
+    // Sets what a person holds. The body is an assignment (access.ts).
+    method: 'POST',
+    pattern: 'v1/people/:id/access',
+    access: guard('people.manage'),
+    handler: async (ctx, req, { id }) => {
+      const identity = await requireOrgIdentity(ctx)
+      const assignment = assertAssignment(await readJsonBody(req))
+      // A list may only name projects that exist: a typo must not become a
+      // grant on whatever project is one day given that id.
+      if (assignment.projects !== 'all') {
+        for (const projectId of assignment.projects) {
+          if (ctx.store.getProject(projectId) === null) {
+            throw new HobbyError('usage', `there is no project with the id ${projectId}`, 'projects are listed by id, as GET /v1/projects gives them')
+          }
+        }
+      }
+      await changeAndLog(identity, req, id as string, 'access', () => setAssignment(identity, id as string, assignment))
+      return { status: 200, body: await accessAnswer(identity, id as string) }
+    },
+  },
+  {
+    // What an assignment would give, without setting it on anyone. Studio
+    // asks this while an admin is choosing, so the dialog can list every
+    // permission the choice gives before it is saved, from the one catalogue
+    // there is.
+    method: 'POST',
+    pattern: 'v1/people/access/preview',
+    access: guard('people.read'),
+    handler: async (_ctx, req) => {
+      const assignment = assertAssignment(await readJsonBody(req))
+      return { status: 200, body: renderAccess(assignment.role, { kind: 'assigned', assignment }, assignment) }
+    },
+  },
+  {
+    // The caller's own access. Anyone signed in may read what they hold.
+    method: 'GET',
+    pattern: 'v1/access',
+    access: { class: 'signed-in' },
+    handler: (_ctx, req) => {
+      const caller = callerOf(req)
+      const held = accessOfCaller(caller)
+      // The box password and tokens are not an account and have no role.
+      const role = caller.kind === 'account' ? caller.role : null
+      const assignment = held.kind === 'assigned' ? held.assignment : null
+      return { status: 200, body: renderAccess(role, held, assignment) }
+    },
+  },
+  {
+    method: 'POST',
+    pattern: 'v1/people/:id/reset-password',
+    access: guard('people.manage'),
+    handler: async (ctx, req, { id }) => {
+      const caller = callerOf(req)
+      const identity = await requireOrgIdentity(ctx)
+      const link = await resetPassword(identity, caller.kind === 'account' ? caller.account : null, id as string)
+      const person = await snapshotOf(identity, id as string)
+      if (person !== null) {
+        await logChange(identity, req, { id: id as string, name: person.name }, 'password-reset', 'Password in use', 'Password taken away, a new link made')
+      }
+      return { status: 200, body: { link } }
+    },
+  },
+  {
+    method: 'DELETE',
+    pattern: 'v1/people/:id',
+    access: guard('people.manage'),
+    handler: async (ctx, req, { id }) => {
+      const identity = await requireOrgIdentity(ctx)
+      // Removing an admin is unmaking one by another name.
+      if ((await roleOf(identity, id as string)) === 'admin') {
+        requireAdminAccount(req, 'Removing an admin')
+      }
+      const before = await snapshotOf(identity, id as string)
+      await removePerson(identity, id as string)
+      if (before !== null) {
+        await logChange(identity, req, { id: id as string, name: before.name }, 'removed', before.access, 'Removed')
+      }
+      return { status: 200, body: { deleted: true } }
+    },
+  },
+
+  {
+    // POST /v1/import: copy an existing Postgres into a hobby resource
+    // (import.ts). The body carries the source connection string, which is a
+    // credential: no route echoes a request body, and runImport redacts
+    // everything it surfaces.
+    //
+    // Admin, not developer: it reaches services on the host's loopback
+    // (design 17.1).
+    method: 'POST',
+    pattern: 'v1/import',
+    access: guard('box.manage'),
+    handler: async (ctx, req) => {
+      const request = readImportRequest(await readJsonBody(req))
+      return { status: 200, body: { import: await runImport(ctx, request, { deleteProject }) } }
+    },
+  },
+  {
+    method: 'GET',
+    pattern: 'v1/preflight',
+    access: guard('box.read'),
+    handler: async (ctx) => ({ status: 200, body: await runPreflight(ctx) }),
+  },
+
+  // --- projects -------------------------------------------------------------
+
+  {
+    // defaultSleepAfterSeconds is the daemon's own default, so a client
+    // can say which projects differ from it (issue #111: `hobby ls`
+    // marks a pinned project and a non-default threshold) without
+    // guessing from its own config, which may not match (issue #110).
+    method: 'GET',
+    pattern: 'v1/projects',
+    access: { class: 'guarded', permission: 'project.read', acrossProjects: true },
+    handler: (ctx, req) => ({
+      status: 200,
+      body: {
+        projects: visibleProjects(req, ctx.store.listProjects()).map((project) => projectFor(req, project)),
+        defaultSleepAfterSeconds: ctx.config.sleepAfterSeconds,
+      },
+    }),
+  },
+  {
+    method: 'POST',
+    pattern: 'v1/projects',
+    access: guard('project.create'),
+    handler: async (ctx, req) => {
+      const project = await createProjectRoute(ctx, req)
+      await joinCallerToProject(ctx, req, project.id)
+      return { status: 201, body: { project } }
+    },
+  },
+  {
+    method: 'GET',
+    pattern: 'v1/projects/:name',
+    access: guard('project.read', byName),
+    handler: (ctx, req, { name }) => getProjectRoute(ctx, req, name as string),
+  },
+  {
+    method: 'DELETE',
+    pattern: 'v1/projects/:name',
+    access: guard('project.delete', byName),
+    handler: (ctx, _req, { name }) => deleteProjectRoute(ctx, name as string),
+  },
+  {
+    // Creating an app or a worker builds and runs it in the same call.
+    method: 'POST',
+    pattern: 'v1/projects/:name/resources',
+    access: guard('resource.manage', byName),
+    handler: async (ctx, req, { name }) => {
+      const created = await createResourceRoute(ctx, req, name as string)
+      const url = publicUrl(ctx, created.resource)
+      return {
+        status: 201,
+        body: {
+          resource: await toWireResource(ctx, created.resource),
+          ignored: created.ignored,
+          logs: created.logs,
+          ...(url === undefined ? {} : { url }),
+        },
+      }
+    },
+  },
+  {
+    // GET /v1/projects/:name/crons: every worker schedule in the project,
+    // with its next and last firing (issue #75). Read-only; the scheduler
+    // itself is not driven through the API.
+    method: 'GET',
+    pattern: 'v1/projects/:name/crons',
+    access: guard('project.read', byName),
+    handler: (ctx, _req, { name }) => {
+      getProjectByNameOrThrow(ctx, name as string)
+      return { status: 200, body: { crons: listCrons(ctx, name as string) } }
+    },
+  },
+  {
+    // The allowlist decides which addresses may reach a project's databases
+    // through the proxy. Admin: it is a network control, not project work.
+    method: 'GET',
+    pattern: 'v1/projects/:name/allowlist',
+    access: guard('box.manage'),
+    handler: (ctx, _req, { name }) => ({ status: 200, body: { project: getProjectByNameOrThrow(ctx, name as string) } }),
+  },
+  {
+    method: 'POST',
+    pattern: 'v1/projects/:name/allowlist',
+    access: guard('box.manage'),
+    handler: (ctx, req, { name }) => setAllowlistRoute(ctx, req, name as string),
+  },
+  {
+    method: 'DELETE',
+    pattern: 'v1/projects/:name/allowlist',
+    access: guard('box.manage'),
+    handler: (ctx, _req, { name }) => {
+      const project = getProjectByNameOrThrow(ctx, name as string)
+      ctx.store.setProjectAllowlist(project.id, null)
+      return { status: 200, body: { project: ctx.store.getProject(project.id) } }
+    },
+  },
+  {
+    // Admin: pinning a project awake spends the box's memory for everyone.
+    method: 'POST',
+    pattern: 'v1/projects/:name/sleep-policy',
+    access: guard('box.manage'),
+    handler: (ctx, req, { name }) => setSleepPolicyRoute(ctx, req, name as string),
+  },
+  {
+    method: 'POST',
+    pattern: 'v1/projects/:name/branch',
+    access: guard('data.branch', byName),
+    handler: async (ctx, req, { name }) => {
+      const result = await branchProjectRoute(ctx, req, name as string)
+      await joinCallerToProject(ctx, req, (result.body as { project?: { id?: string } }).project?.id)
+      return result
+    },
+  },
+  {
+    method: 'POST',
+    pattern: 'v1/projects/:name/reset',
+    access: guard('data.branch', byName),
+    handler: (ctx, req, { name }) => resetBranchRoute(ctx, req, name as string),
+  },
+  {
+    method: 'POST',
+    pattern: 'v1/projects/:name/expiry',
+    access: guard('data.branch', byName),
+    handler: (ctx, req, { name }) => setExpiryRoute(ctx, req, name as string),
+  },
+  {
+    method: 'POST',
+    pattern: 'v1/projects/:name/diff',
+    access: guard('data.branch', byName),
+    handler: (ctx, req, { name }) => diffSchemasRoute(ctx, req, name as string),
+  },
+  {
+    // Eject hands back a compose file with every credential in it. With
+    // release=true it also stops managing the project, which is an admin's
+    // call. Opt-in by an explicit query parameter: the destructive reading
+    // of a verb is never the one a bare request gets.
+    method: 'POST',
+    pattern: 'v1/projects/:name/eject',
+    access: guard('secrets.read', byName),
+    accessFor: (url) => (url.searchParams.get('release') === 'true' ? guard('box.manage') : null),
+    handler: (ctx, _req, { name }, url) => ejectRoute(ctx, name as string, url.searchParams.get('release') === 'true'),
+  },
+  {
+    method: 'POST',
+    pattern: 'v1/projects/:name/adopt',
+    access: guard('box.manage'),
+    handler: (ctx, _req, { name }) => adoptRoute(ctx, name as string),
+  },
+  {
+    method: 'GET',
+    pattern: 'v1/projects/:name/queues',
+    access: guard('project.read', byName),
+    handler: (ctx, _req, { name }) => listQueuesRoute(ctx, name as string),
+  },
+  {
+    method: 'POST',
+    pattern: 'v1/projects/:name/snapshots',
+    access: guard('data.branch', byNameForSnapshots),
+    handler: (ctx, req, { name }) => takeSnapshotRoute(ctx, req, name as string),
+  },
+  {
+    method: 'GET',
+    pattern: 'v1/projects/:name/snapshots',
+    access: guard('project.read', byNameForSnapshots),
+    handler: (ctx, req, { name }) => listSnapshotsRoute(ctx, req, name as string),
+  },
+
+  // --- snapshots ------------------------------------------------------------
+  //
+  // /v1/snapshots/:id, addressed by id alone: ids are unique across the
+  // install (snapshotId, snapshots.ts), and a snapshot must stay reachable
+  // after the project it was taken of has been deleted.
+
+  {
+    method: 'DELETE',
+    pattern: 'v1/snapshots/:id',
+    access: guard('data.branch', bySnapshot),
+    handler: (ctx, _req, { id }) => deleteSnapshotRoute(ctx, id as string),
+  },
+  {
+    method: 'POST',
+    pattern: 'v1/snapshots/:id/restore',
+    access: guard('data.branch', bySnapshot),
+    handler: async (ctx, req, { id }) => {
+      const result = await restoreSnapshotRoute(ctx, req, id as string)
+      const restored = (result.body as { project?: Project | null }).project
+      // A snapshot of a pinned project restores as a pinned project. Pinning
+      // needs box.manage everywhere else, so here too: without it the
+      // restored project gets the box's usual sleep time.
+      if (restored !== null && restored !== undefined && restored.sleepAfterSeconds === null && !can(accessOfRequest(req), 'box.manage', null)) {
+        ctx.store.setProjectSleepAfterSeconds(restored.id, ctx.config.sleepAfterSeconds)
+        ;(result.body as { project?: Project | null }).project = ctx.store.getProject(restored.id)
+      }
+      await joinCallerToProject(ctx, req, restored?.id)
+      return result
+    },
+  },
+
+  // --- resources ------------------------------------------------------------
+
+  {
+    method: 'GET',
+    pattern: 'v1/resources/:id',
+    access: guard('project.read', byResource),
+    handler: async (ctx, _req, { id }) => ({
+      status: 200,
+      body: { resource: await toWireResource(ctx, getResourceOrThrow(ctx, id as string)) },
+    }),
+  },
+  {
+    method: 'DELETE',
+    pattern: 'v1/resources/:id',
+    access: guard('resource.manage', byResource),
+    handler: (ctx, _req, { id }) => destroyResourceRoute(ctx, id as string),
+  },
+  {
+    method: 'POST',
+    pattern: 'v1/resources/:id/start',
+    access: guard('resource.manage', byResource),
+    handler: (ctx, _req, { id }) => startResourceRoute(ctx, id as string),
+  },
+  {
+    method: 'POST',
+    pattern: 'v1/resources/:id/stop',
+    access: guard('resource.manage', byResource),
+    handler: (ctx, req, { id }) => stopResourceRoute(ctx, req, id as string),
+  },
+  {
+    // A connection string, password included.
+    method: 'GET',
+    pattern: 'v1/resources/:id/connection',
+    access: guard('secrets.read', byResource),
+    handler: (ctx, _req, { id }) => connectionRoute(ctx, id as string),
+  },
+  {
+    // Logs print whatever the program printed, which is often a secret.
+    method: 'GET',
+    pattern: 'v1/resources/:id/logs',
+    access: guard('secrets.read', byResource),
+    handler: (ctx, _req, { id }, url) => logsRoute(ctx, id as string, url),
+  },
+  {
+    // SQL, as a Postgres superuser.
+    method: 'POST',
+    pattern: 'v1/resources/:id/query',
+    access: guard('database.query', byResource),
+    handler: (ctx, req, { id }) => queryRoute(ctx, req, id as string),
+  },
+  {
+    // Reading extensions wakes the database to ask it, so it is not a
+    // read that changes nothing, and is not a viewer's.
+    method: 'GET',
+    pattern: 'v1/resources/:id/extensions',
+    access: guard('resource.manage', byResource),
+    handler: (ctx, _req, { id }) => getExtensionsRoute(ctx, id as string),
+  },
+  {
+    method: 'POST',
+    pattern: 'v1/resources/:id/extensions',
+    access: guard('resource.manage', byResource),
+    handler: (ctx, req, { id }) => setExtensionsRoute(ctx, req, id as string),
+  },
+  {
+    method: 'GET',
+    pattern: 'v1/resources/:id/settings',
+    access: guard('project.read', byResource),
+    handler: (ctx, _req, { id }) => getSettingsRoute(ctx, id as string),
+  },
+  {
+    method: 'POST',
+    pattern: 'v1/resources/:id/settings',
+    access: guard('resource.manage', byResource),
+    handler: (ctx, req, { id }) => setSettingsRoute(ctx, req, id as string),
+  },
+  {
+    // Builds and runs the caller's code on this machine.
+    method: 'POST',
+    pattern: 'v1/resources/:id/deploy',
+    access: guard('app.deploy', byResource),
+    handler: (ctx, req, { id }) => deployResourceRoute(ctx, req, id as string),
+  },
+  {
+    // Sets env values and restarts what runs with them. It reads no secret
+    // (it answers with names only) and changes what a program runs with,
+    // which is the nearest thing to deploying without deploying.
+    method: 'POST',
+    pattern: 'v1/resources/:id/env',
+    access: guard('app.deploy', byResource),
+    handler: (ctx, req, { id }) => envRoute(ctx, req, id as string),
+  },
+
+  // /v1/resources/:id/queue/messages and /v1/resources/:id/queue/retention.
+  // A resource id, not a project+name pair, addresses a queue the same way
+  // it already addresses every other resource-scoped route above; the CLI
+  // and MCP resolve a `project`/`project/name` target to an id first (see
+  // resolveQueueTarget, packages/cli/src/cli/commands.ts), exactly as they
+  // already do for sleep/wake/logs.
+  {
+    // Peeking returns message bodies in full. They are the project's data,
+    // and often carry tokens.
+    method: 'GET',
+    pattern: 'v1/resources/:id/queue/messages',
+    access: guard('secrets.read', byResource),
+    handler: (ctx, _req, { id }, url) => peekQueueRoute(ctx, id as string, url),
+  },
+  {
+    method: 'POST',
+    pattern: 'v1/resources/:id/queue/messages',
+    access: guard('queue.write', byResource),
+    handler: (ctx, req, { id }) => enqueueRoute(ctx, req, id as string),
+  },
+  {
+    method: 'DELETE',
+    pattern: 'v1/resources/:id/queue/messages',
+    access: guard('queue.write', byResource),
+    handler: (ctx, _req, { id }) => purgeQueueRoute(ctx, id as string),
+  },
+  {
+    method: 'POST',
+    pattern: 'v1/resources/:id/queue/retention',
+    access: guard('resource.manage', byResource),
+    handler: (ctx, req, { id }) => setRetentionRoute(ctx, req, id as string),
+  },
+]
+
 async function dispatch(ctx: DaemonContext, req: IncomingMessage): Promise<RouteResult> {
   const method = req.method ?? 'GET'
   const url = new URL(req.url ?? '/', 'http://localhost')
@@ -2960,201 +3926,17 @@ async function dispatch(ctx: DaemonContext, req: IncomingMessage): Promise<Route
     throw new HobbyError('not_found', `unknown route: ${method} ${url.pathname}`)
   }
 
-  if (method === 'GET' && segments.length === 2 && segments[1] === 'health') {
-    // With the proxy as its own process, its supervisor's state too
-    // (proxy-supervisor.ts): `failed` after a crash loop it gave up on, when
-    // every database is unreachable, which makes the daemon `degraded`. Only
-    // the state word, no pid or reason: this route is unauthenticated on the
-    // studio listener. The detail is in GET /v1/preflight (`hobby init`).
-    const proxy = ctx.proxyHealth?.().state
-    if (proxy === undefined) return { status: 200, body: { status: 'ok' } }
-    return { status: 200, body: { status: proxy === 'failed' ? 'degraded' : 'ok', proxy } }
+  const found = matchRoute(ROUTES, method, segments)
+  if (found === null) {
+    throw new HobbyError('not_found', `unknown route: ${method} ${url.pathname}`, 'see docs/api/openapi.yaml for the route list')
   }
 
-  // Its own route, not a field on /v1/health, because health is the one
-  // path the studio listener answers without a session (studio/routes.ts)
-  // and that listener faces the network (ADR 0008). A version string is
-  // small, but telling an unauthenticated caller exactly which build is
-  // listening is the kind of disclosure the gate exists to prevent. Here
-  // it sits behind the gate like every other route, and `hobby version`
-  // reads it over the unix socket or an authenticated remote (ADR 0018).
-  if (method === 'GET' && segments.length === 2 && segments[1] === 'version') {
-    return { status: 200, body: { version: CLI_VERSION } }
+  // Decoded here, once, for every route, as the old chain did per branch.
+  const params: Record<string, string> = {}
+  for (const [key, value] of Object.entries(found.params)) {
+    params[key] = decodeURIComponent(value)
   }
-
-  // POST /v1/import: copy an existing Postgres into a hobby resource
-  // (import.ts). The body carries the source connection string, which is a
-  // credential: no route echoes a request body, and runImport redacts
-  // everything it surfaces.
-  if (method === 'POST' && segments.length === 2 && segments[1] === 'import') {
-    const request = readImportRequest(await readJsonBody(req))
-    return { status: 200, body: { import: await runImport(ctx, request, { deleteProject }) } }
-  }
-
-  if (method === 'GET' && segments.length === 2 && segments[1] === 'preflight') {
-    return { status: 200, body: await runPreflight(ctx) }
-  }
-
-  if (segments[1] === 'projects') {
-    if (segments.length === 2) {
-      // defaultSleepAfterSeconds is the daemon's own default, so a client
-      // can say which projects differ from it (issue #111: `hobby ls`
-      // marks a pinned project and a non-default threshold) without
-      // guessing from its own config, which may not match (issue #110).
-      if (method === 'GET') {
-        return {
-          status: 200,
-          body: { projects: ctx.store.listProjects(), defaultSleepAfterSeconds: ctx.config.sleepAfterSeconds },
-        }
-      }
-      if (method === 'POST') return { status: 201, body: { project: await createProjectRoute(ctx, req) } }
-    }
-
-    if (segments.length === 3) {
-      const name = decodeURIComponent(segments[2] as string)
-      if (method === 'GET') return await getProjectRoute(ctx, name)
-      if (method === 'DELETE') return deleteProjectRoute(ctx, name)
-    }
-
-    if (segments.length === 4 && method === 'POST' && segments[3] === 'resources') {
-      const name = decodeURIComponent(segments[2] as string)
-      const created = await createResourceRoute(ctx, req, name)
-      const url = publicUrl(ctx, created.resource)
-      return {
-        status: 201,
-        body: {
-          resource: await toWireResource(ctx, created.resource),
-          ignored: created.ignored,
-          logs: created.logs,
-          ...(url === undefined ? {} : { url }),
-        },
-      }
-    }
-
-    // GET /v1/projects/:name/crons: every worker schedule in the project,
-    // with its next and last firing (issue #75). Read-only; the scheduler
-    // itself is not driven through the API.
-    if (segments.length === 4 && method === 'GET' && segments[3] === 'crons') {
-      const name = decodeURIComponent(segments[2] as string)
-      getProjectByNameOrThrow(ctx, name)
-      return { status: 200, body: { crons: listCrons(ctx, name) } }
-    }
-
-    if (segments.length === 4 && segments[3] === 'allowlist') {
-      const name = decodeURIComponent(segments[2] as string)
-      if (method === 'GET') {
-        return { status: 200, body: { project: getProjectByNameOrThrow(ctx, name) } }
-      }
-      if (method === 'POST') {
-        return await setAllowlistRoute(ctx, req, name)
-      }
-      if (method === 'DELETE') {
-        const project = getProjectByNameOrThrow(ctx, name)
-        ctx.store.setProjectAllowlist(project.id, null)
-        return { status: 200, body: { project: ctx.store.getProject(project.id) } }
-      }
-    }
-
-    if (segments.length === 4 && method === 'POST' && segments[3] === 'sleep-policy') {
-      const name = decodeURIComponent(segments[2] as string)
-      return await setSleepPolicyRoute(ctx, req, name)
-    }
-
-    if (segments.length === 4 && method === 'POST' && segments[3] === 'branch') {
-      const name = decodeURIComponent(segments[2] as string)
-      return await branchProjectRoute(ctx, req, name)
-    }
-
-    if (segments.length === 4 && method === 'POST' && segments[3] === 'reset') {
-      return await resetBranchRoute(ctx, req, decodeURIComponent(segments[2] as string))
-    }
-
-    if (segments.length === 4 && method === 'POST' && segments[3] === 'expiry') {
-      return await setExpiryRoute(ctx, req, decodeURIComponent(segments[2] as string))
-    }
-
-    if (segments.length === 4 && method === 'POST' && segments[3] === 'diff') {
-      return await diffSchemasRoute(ctx, req, decodeURIComponent(segments[2] as string))
-    }
-
-    if (segments.length === 4 && method === 'POST' && segments[3] === 'eject') {
-      const name = decodeURIComponent(segments[2] as string)
-      // Opt-in by an explicit query parameter: the destructive reading of a
-      // verb is never the one a bare request gets.
-      return await ejectRoute(ctx, name, url.searchParams.get('release') === 'true')
-    }
-
-    if (segments.length === 4 && method === 'POST' && segments[3] === 'adopt') {
-      const name = decodeURIComponent(segments[2] as string)
-      return adoptRoute(ctx, name)
-    }
-
-    if (segments.length === 4 && method === 'GET' && segments[3] === 'queues') {
-      const name = decodeURIComponent(segments[2] as string)
-      return await listQueuesRoute(ctx, name)
-    }
-
-    if (segments.length === 4 && segments[3] === 'snapshots') {
-      const name = decodeURIComponent(segments[2] as string)
-      if (method === 'POST') return await takeSnapshotRoute(ctx, req, name)
-      if (method === 'GET') return await listSnapshotsRoute(ctx, name)
-    }
-  }
-
-  // /v1/snapshots/:id, addressed by id alone: ids are unique across the
-  // install (snapshotId, snapshots.ts), and a snapshot must stay reachable
-  // after the project it was taken of has been deleted.
-  if (segments[1] === 'snapshots') {
-    if (segments.length === 3 && method === 'DELETE') {
-      return await deleteSnapshotRoute(ctx, decodeURIComponent(segments[2] as string))
-    }
-    if (segments.length === 4 && method === 'POST' && segments[3] === 'restore') {
-      return await restoreSnapshotRoute(ctx, req, decodeURIComponent(segments[2] as string))
-    }
-  }
-
-  if (segments[1] === 'resources') {
-    if (segments.length === 3) {
-      const id = decodeURIComponent(segments[2] as string)
-      if (method === 'GET') {
-        return { status: 200, body: { resource: await toWireResource(ctx, getResourceOrThrow(ctx, id)) } }
-      }
-      if (method === 'DELETE') return destroyResourceRoute(ctx, id)
-    }
-
-    if (segments.length === 4) {
-      const id = decodeURIComponent(segments[2] as string)
-      const action = segments[3]
-      if (method === 'POST' && action === 'start') return startResourceRoute(ctx, id)
-      if (method === 'POST' && action === 'stop') return stopResourceRoute(ctx, req, id)
-      if (method === 'GET' && action === 'connection') return connectionRoute(ctx, id)
-      if (method === 'GET' && action === 'logs') return logsRoute(ctx, id, url)
-      if (method === 'POST' && action === 'query') return queryRoute(ctx, req, id)
-      if (method === 'GET' && action === 'extensions') return getExtensionsRoute(ctx, id)
-      if (method === 'POST' && action === 'extensions') return setExtensionsRoute(ctx, req, id)
-      if (method === 'GET' && action === 'settings') return getSettingsRoute(ctx, id)
-      if (method === 'POST' && action === 'settings') return setSettingsRoute(ctx, req, id)
-      if (method === 'POST' && action === 'deploy') return deployResourceRoute(ctx, req, id)
-      if (method === 'POST' && action === 'env') return envRoute(ctx, req, id)
-    }
-
-    // /v1/resources/:id/queue/messages and /v1/resources/:id/queue/retention.
-    // A resource id, not a project+name pair, addresses a queue the same way
-    // it already addresses every other resource-scoped route above; the CLI
-    // and MCP resolve a `project`/`project/name` target to an id first (see
-    // resolveQueueTarget, packages/cli/src/cli/commands.ts), exactly as they
-    // already do for sleep/wake/logs.
-    if (segments.length === 5 && segments[3] === 'queue') {
-      const id = decodeURIComponent(segments[2] as string)
-      const action = segments[4]
-      if (method === 'GET' && action === 'messages') return peekQueueRoute(ctx, id, url)
-      if (method === 'POST' && action === 'messages') return enqueueRoute(ctx, req, id)
-      if (method === 'DELETE' && action === 'messages') return purgeQueueRoute(ctx, id)
-      if (method === 'POST' && action === 'retention') return setRetentionRoute(ctx, req, id)
-    }
-  }
-
-  throw new HobbyError('not_found', `unknown route: ${method} ${url.pathname}`, 'see docs/api/openapi.yaml for the route list')
+  return await found.route.handler(ctx, req, params, url)
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {

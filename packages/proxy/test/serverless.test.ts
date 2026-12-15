@@ -259,12 +259,83 @@ test('bad requests get 400s with a message; preflight and unknown paths are answ
 
     const pre = await fetch(`http://127.0.0.1:${h.port}/sql`, { method: 'OPTIONS' })
     assert.equal(pre.status, 200)
-    assert.equal(pre.headers.get('access-control-allow-origin'), '*')
+    // Never a wildcard: see the browser origin test below.
+    assert.equal(pre.headers.get('access-control-allow-origin'), null)
     assert.match(pre.headers.get('access-control-allow-headers') ?? '', /Neon-Connection-String/)
     const other = await fetch(`http://127.0.0.1:${h.port}/`)
     assert.equal(other.status, 404)
     await other.text()
   } finally {
+    await h.close()
+  }
+})
+
+// The pen test finding this closes: with `Access-Control-Allow-Origin: *`, any
+// page in the operator's browser could post to this endpoint on loopback with
+// a wrong password and read back which projects exist, waking them as it went.
+test('a browser page is refused unless its origin is on the operator list, and nothing wakes', async () => {
+  const h = await harness()
+  try {
+    h.state.value = 'stopped'
+    const evil = 'http://evil.example'
+
+    const pre = await fetch(`http://127.0.0.1:${h.port}/sql`, {
+      method: 'OPTIONS',
+      headers: { Origin: evil, 'Access-Control-Request-Method': 'POST', 'Access-Control-Request-Headers': 'neon-connection-string' },
+    })
+    assert.equal(pre.status, 403)
+    assert.equal(pre.headers.get('access-control-allow-origin'), null)
+    await pre.text()
+
+    // What a page would get if it skipped the preflight: still refused, still
+    // unreadable, and the database it named was never woken.
+    const res = await fetch(`http://127.0.0.1:${h.port}/sql`, {
+      method: 'POST',
+      headers: { Origin: evil, 'Neon-Connection-String': url(h.port, 'wrong') },
+      body: JSON.stringify({ query: 'SELECT 1' }),
+    })
+    assert.equal(res.status, 403)
+    assert.equal(res.headers.get('access-control-allow-origin'), null)
+    assert.match(await res.text(), /HOBBY_PROXY_CORS_ORIGINS/)
+
+    const ws = await fetch(`http://127.0.0.1:${h.port}/v2`, {
+      headers: { Origin: evil, Connection: 'Upgrade', Upgrade: 'websocket', 'Sec-WebSocket-Version': '13', 'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==' },
+    }).catch((err: unknown) => err)
+    assert.ok(ws instanceof Response ? ws.status === 403 : true, 'a websocket upgrade from that origin is not accepted')
+
+    assert.deepEqual(h.wakes, [], 'a refused browser request must not wake anything')
+  } finally {
+    await h.close()
+  }
+})
+
+test('a browser origin the operator listed is served, and named back exactly', async () => {
+  const allowed = 'https://app.example.com'
+  process.env['HOBBY_PROXY_CORS_ORIGINS'] = ` ${allowed}/ , https://other.example.com`
+  const h = await harness()
+  try {
+    const pre = await fetch(`http://127.0.0.1:${h.port}/sql`, { method: 'OPTIONS', headers: { Origin: allowed } })
+    assert.equal(pre.status, 200)
+    assert.equal(pre.headers.get('access-control-allow-origin'), allowed)
+    assert.equal(pre.headers.get('vary'), 'Origin')
+    await pre.text()
+
+    const res = await fetch(`http://127.0.0.1:${h.port}/sql`, {
+      method: 'POST',
+      headers: { Origin: allowed, 'Neon-Connection-String': url(h.port) },
+      body: JSON.stringify({ query: 'SELECT 1', params: [] }),
+    })
+    // Reached the query path (the fake server's answer is not the point),
+    // and the page is allowed to read whatever came back.
+    assert.notEqual(res.status, 403)
+    assert.equal(res.headers.get('access-control-allow-origin'), allowed)
+    await res.text()
+
+    const stranger = await fetch(`http://127.0.0.1:${h.port}/sql`, { method: 'OPTIONS', headers: { Origin: 'https://app.example.com.evil.example' } })
+    assert.equal(stranger.status, 403)
+    await stranger.text()
+  } finally {
+    delete process.env['HOBBY_PROXY_CORS_ORIGINS']
     await h.close()
   }
 })

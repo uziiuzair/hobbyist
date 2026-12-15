@@ -52,6 +52,31 @@ export interface ContainerStatus {
   exists: boolean
   running: boolean
   exitCode: number | null
+  // Frozen: the processes exist and hold their memory, sockets and port
+  // bindings, and none of them is scheduled. Docker reports such a container
+  // as `Running=true Paused=true`, so `running` alone cannot tell a frozen
+  // container from a serving one, and every reader that means "is it
+  // serving" must check this too (reconcile.ts does). Optional so the many
+  // status literals that predate freezing need not name it; absent means not
+  // paused.
+  paused?: boolean
+}
+
+// What freeze() did beyond pausing. Reclaim is best effort by contract: a
+// frozen container whose pages could not be pushed out is still frozen, and
+// still wakes correctly, it just holds its memory until the kernel wants it.
+export interface FreezeResult {
+  // True when the runtime asked the kernel to push the container's pages out
+  // and the kernel accepted. False with `detail` saying why not otherwise.
+  reclaimed: boolean
+  detail?: string
+}
+
+export interface FreezeOptions {
+  // Images the runtime may run a short helper container from to reclaim the
+  // frozen container's memory, in preference order. Only one already on the
+  // box is used, never a pull. Empty or absent means freeze without reclaim.
+  reclaimImages?: string[]
 }
 
 // What `docker build` needs, and nothing more. Separate from ContainerSpec
@@ -131,6 +156,20 @@ export interface ComputeRuntime {
   // prunes the ones older than the few kept for rollback (issue #84).
   listImages?(repository: string): Promise<string[]>
 
+  // The third state between running and stopped (docs/compute/research/
+  // 2026-08-23-sleep-is-a-policy-not-a-runtime.md). freeze() deschedules
+  // every process in the container without ending any of them, then asks the
+  // kernel to push their memory out; thaw() schedules them again. Nothing
+  // boots on a thaw, which is the point: the process that was serving is the
+  // process that serves.
+  //
+  // Optional, like build: a runtime with no such state omits both, and a
+  // kind that would freeze falls back to stop(). Both are idempotent:
+  // freezing a frozen container and thawing a running one are successes.
+  // stop() and remove() must keep working on a frozen container.
+  freeze?(name: string, opts?: FreezeOptions): Promise<FreezeResult>
+  thaw?(name: string): Promise<void>
+
   // Runs `command` inside the running container `name`. Optional for the
   // same reason build is: only the online snapshot needs it, and a future
   // runtime that is not Docker may have no equivalent, in which case that
@@ -169,7 +208,13 @@ export function createFakeRuntime(): ComputeRuntime & {
   // Required here, where the interface has it optional: the fake always
   // has one, and a test should not have to prove that at every call.
   execStream(name: string, command: string[]): ExecStream
+  // Every freeze and thaw, in order, so a test can assert that a sleep froze
+  // rather than stopped and that a wake thawed rather than started.
+  _freezes: Array<{ op: 'freeze' | 'thaw'; name: string; reclaimImages: string[] }>
+  freeze(name: string, opts?: FreezeOptions): Promise<FreezeResult>
+  thaw(name: string): Promise<void>
 } {
+  const freezes: Array<{ op: 'freeze' | 'thaw'; name: string; reclaimImages: string[] }> = []
   const state = new Map<string, ContainerStatus>()
   const specs = new Map<string, ContainerSpec>()
   const networks = new Set<string>()
@@ -194,7 +239,7 @@ export function createFakeRuntime(): ComputeRuntime & {
     execStream(name: string, command: string[]): ExecStream {
       const call: FakeExecCall = { name, command: [...command] }
       exec.calls.push(call)
-      if (state.get(name)?.running !== true) {
+      if (state.get(name)?.running !== true || state.get(name)?.paused === true) {
         return failedExec(new HobbyError('runtime_unavailable', 'docker exec failed', `container ${name} is not running`))
       }
       if (exec.handler === null) {
@@ -277,9 +322,41 @@ export function createFakeRuntime(): ComputeRuntime & {
       return spec.name
     },
 
+    // Refuses a frozen container, as docker does ("cannot start a paused
+    // container, try unpause instead"). A caller that would start one must
+    // thaw it, and a fake that quietly started it would hide the caller that
+    // forgot.
     async start(name: string): Promise<void> {
       const current = state.get(name) ?? { exists: true, running: false, exitCode: null }
+      if (current.paused === true) {
+        throw new HobbyError('runtime_unavailable', 'docker start failed', 'cannot start a paused container, try unpause instead')
+      }
       state.set(name, { ...current, exists: true, running: true, exitCode: null })
+    },
+
+    _freezes: freezes,
+
+    // The shapes the docker adapter produces: frozen is running and paused, a
+    // container that is not running cannot be frozen or thawed, and both
+    // calls are idempotent.
+    async freeze(name: string, opts?: FreezeOptions): Promise<FreezeResult> {
+      const current = state.get(name)
+      if (current === undefined || !current.running) {
+        throw new HobbyError('runtime_unavailable', 'docker pause failed', `container ${name} is not running`)
+      }
+      const reclaimImages = [...(opts?.reclaimImages ?? [])]
+      freezes.push({ op: 'freeze', name, reclaimImages })
+      state.set(name, { ...current, paused: true })
+      return reclaimImages.length > 0 ? { reclaimed: true } : { reclaimed: false, detail: 'no reclaim image was given' }
+    },
+
+    async thaw(name: string): Promise<void> {
+      const current = state.get(name)
+      if (current === undefined || !current.running) {
+        throw new HobbyError('runtime_unavailable', 'docker unpause failed', `container ${name} is not running`)
+      }
+      freezes.push({ op: 'thaw', name, reclaimImages: [] })
+      state.set(name, { ...current, paused: false })
     },
 
     // A missing container is a successful no-op here, matching the real
@@ -292,7 +369,9 @@ export function createFakeRuntime(): ComputeRuntime & {
     // production.
     async stop(name: string, _opts: { timeoutSec: number }): Promise<void> {
       const current = state.get(name) ?? { exists: true, running: false, exitCode: null }
-      state.set(name, { ...current, running: false, exitCode: 0 })
+      // Stopping a frozen container ends it cleanly (docker thaws it to
+      // deliver SIGTERM), so it is not paused afterwards.
+      state.set(name, { ...current, running: false, paused: false, exitCode: 0 })
     },
 
     async remove(name: string): Promise<void> {

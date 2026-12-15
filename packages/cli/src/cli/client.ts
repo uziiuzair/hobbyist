@@ -175,6 +175,10 @@ export interface HealthResponse {
 export interface VersionResponse {
   version: string
 }
+export interface AdminResponse {
+  admin: { id: string; name: string; email: string }
+}
+
 export interface ProjectsResponse {
   projects: Project[]
   // The daemon's own default idle threshold (null when the box never
@@ -739,4 +743,44 @@ export function createApi(transport: string | DaemonClient): Api {
     deleteSnapshot: (id) => call(client, 'DELETE', `/v1/snapshots/${p(id)}`),
     importDatabase: (input) => call(client, 'POST', '/v1/import', input),
   }
+}
+
+// POST /v1/identity/admins. Deliberately not on Api: Api is the surface every
+// transport serves, a remote box included, and this route exists on the unix
+// socket alone (the daemon answers 404 to it over the network, whoever asks).
+// Taking a socket path, not a transport, keeps it from ever being aimed at
+// another machine.
+export function createAdminOverSocket(
+  socketPath: string,
+  input: { name: string; email: string; password: string }
+): Promise<AdminResponse> {
+  return call(createClient(socketPath), 'POST', '/v1/identity/admins', input)
+}
+
+export interface OrgStateResponse {
+  org: { id: string; name: string; slug: string } | null
+  admins: number
+}
+
+// The three below are socket-only for the reason createAdminOverSocket is:
+// GET /v1/org is asked over the socket because the commands that ask it are
+// local, and the other two are routes the daemon does not serve over the
+// network to anyone.
+export function orgStateOverSocket(socketPath: string): Promise<OrgStateResponse> {
+  return call(createClient(socketPath), 'GET', '/v1/org')
+}
+
+export function createOrgOverSocket(socketPath: string, name: string): Promise<{ org: { id: string; name: string; slug: string } }> {
+  return call(createClient(socketPath), 'POST', '/v1/org', { name })
+}
+
+export function setAdminPasswordOverSocket(socketPath: string, input: { email: string; password: string }): Promise<AdminResponse> {
+  return call(createClient(socketPath), 'POST', '/v1/identity/admins/password', input)
+}
+
+export function setAdminRoleOverSocket(
+  socketPath: string,
+  input: { email: string; admin: boolean }
+): Promise<{ account: { id: string; name: string; email: string; isAdmin: boolean } }> {
+  return call(createClient(socketPath), 'POST', '/v1/identity/admins/role', input)
 }

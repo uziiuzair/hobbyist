@@ -103,7 +103,7 @@ The bootstrap script reads three environment variables:
 | Variable | Default | What |
 |---|---|---|
 | `HOBBY_SRC_DIR` | `~/.hobby/src` | Where the checkout lives |
-| `HOBBY_REPO_REF` | `main` | The branch or tag to install |
+| `HOBBY_REPO_REF` | the latest release tag | The branch or tag to install. `main` for the development branch |
 | `HOBBY_REPO_URL` | the canonical repository | Where to clone from |
 
 ```sh

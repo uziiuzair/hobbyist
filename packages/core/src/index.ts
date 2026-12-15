@@ -7,6 +7,8 @@ export * from './errors.js'
 export * from './names.js'
 export * from './cron.js'
 export * from './config.js'
+// What `hobby setup` records about this machine: $HOBBY_HOME/config.json.
+export * from './box-config.js'
 export * from './runtime.js'
 export * from './store.js'
 export * from './copy.js'

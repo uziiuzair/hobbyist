@@ -27,7 +27,7 @@ the daemon enforces.
 | Studio | Served on that same loopback listener, behind the same gate |
 
 The gate is `isAuthenticated` in `packages/cli/src/daemon/studio/routes.ts`:
-one function for two credentials. A browser presents the `hobby_studio_session`
+one function for two credentials. A browser presents the `__Host-hobby_studio_session`
 cookie set by `POST /studio/login`; the CLI on another machine presents a
 bearer token from `hobby login` (which calls `POST /studio/token`) or from
 `hobby token create` on the box. A request that fails gets

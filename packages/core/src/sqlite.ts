@@ -74,6 +74,19 @@ export function openDatabase(path: string): SqliteDatabase {
   return normalise(new DatabaseSync(path))
 }
 
+// The runtime's own database object, with none of the normalising above.
+// For a library that inspects the handle to choose its driver (Better Auth,
+// in @hobby.sh/identity). Typed unknown on purpose: nothing in this
+// codebase should call methods on it, because the two runtimes disagree.
+export function openRawDatabase(path: string): unknown {
+  if (isBun()) {
+    const { Database } = requireModule('bun:sqlite') as { Database: new (path: string) => unknown }
+    return new Database(path)
+  }
+  const { DatabaseSync } = requireModule('node:sqlite') as { DatabaseSync: new (path: string) => unknown }
+  return new DatabaseSync(path)
+}
+
 // The second divergence this file exists to hide: node:sqlite spells the
 // read-only flag `readOnly`, bun:sqlite spells it `readonly`. A caller that
 // guessed wrong would not fail loudly, it would silently get a writable

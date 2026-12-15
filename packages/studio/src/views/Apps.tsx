@@ -24,7 +24,7 @@ export function Apps({ projectName }: { projectName: string }) {
   );
 
   const columns: Column<AppResource>[] = [
-    { key: "name", header: "Name", cell: (row) => row.name },
+    { key: "name", header: "Name", className: "font-mono text-data font-medium", cell: (row) => row.name },
     {
       key: "state",
       header: "State",
@@ -37,9 +37,9 @@ export function Apps({ projectName }: { projectName: string }) {
       header: "Source",
       cell: (row) =>
         row.config.source !== null ? (
-          <span className="mono text-xs">{row.config.source.path}</span>
+          <span className="mono">{row.config.source.path}</span>
         ) : row.config.image !== null ? (
-          <span className="mono text-xs">{row.config.image}</span>
+          <span className="mono">{row.config.image}</span>
         ) : (
           "Not deployed"
         ),
@@ -47,7 +47,7 @@ export function Apps({ projectName }: { projectName: string }) {
     {
       key: "port",
       header: "Port",
-      className: "tabular-nums",
+      className: "font-mono text-data tabular-nums text-right",
       cell: (row) => row.config.containerPort,
     },
     {

@@ -11,6 +11,7 @@ import {
   DEFAULT_POSTGRES_NAME,
   type ProjectCreator,
 } from '../src/lib/createProject.js'
+import { ApiError } from '../src/api.js'
 
 interface Recorded {
   op: 'createProject' | 'createResource' | 'deleteProject'
@@ -32,6 +33,7 @@ function fakeApi(overrides: Partial<ProjectCreator> = {}): { api: ProjectCreator
       calls.push({ op: 'deleteProject', args: [name, opts] })
       return { deleted: true }
     },
+    getProject: async (name) => ({ project: { id: 'p1', name } as Project }),
     ...overrides,
   }
   return { api, calls }
@@ -83,10 +85,30 @@ test('a failed postgres rolls the project back and rethrows the original error',
   )
 })
 
-test('a failed rollback is reported alongside the original failure, with the way out', async () => {
+// Uzair, 2026-12-08, on a box with no Docker: the daemon removed the project
+// record and then answered the delete with an error, because the container
+// and network steps could not run. Studio read that as "could not be rolled
+// back" and told him to remove a project that was already gone.
+test('a rollback that errors but did remove the project reports only the original failure', async () => {
+  const boom = new ApiError('runtime_unavailable', 'docker network inspect failed', 503, 'spawn docker ENOENT')
   const { api } = fakeApi({
     createResource: async () => {
-      throw new Error('port in use')
+      throw boom
+    },
+    deleteProject: async () => {
+      throw new ApiError('internal', 'project blog was deleted, but 2 teardown step(s) did not complete cleanly', 500)
+    },
+    getProject: async () => {
+      throw new ApiError('project_not_found', 'no project named blog', 404)
+    },
+  })
+  await assert.rejects(() => createProjectWithDefaults(api, 'blog'), (err: unknown) => err === boom)
+})
+
+test('a rollback that left the project behind says so in plain words, and keeps the reason', async () => {
+  const { api } = fakeApi({
+    createResource: async () => {
+      throw new ApiError('runtime_unavailable', 'could not pull postgres:17', 503, 'is this box online?')
     },
     deleteProject: async () => {
       throw new Error('store locked')
@@ -96,9 +118,8 @@ test('a failed rollback is reported alongside the original failure, with the way
     () => createProjectWithDefaults(api, 'blog'),
     (err: unknown) =>
       err instanceof Error &&
-      err.message.includes('port in use') &&
-      err.message.includes('store locked') &&
-      err.message.includes('hobby rm blog'),
+      err.message ===
+        'could not pull postgres:17 (is this box online?). The project blog was created without its database. Delete the project, then try again.',
   )
 })
 

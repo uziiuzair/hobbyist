@@ -220,7 +220,7 @@ test('POST /studio/login is still handled by the real login route, never by stat
       body: JSON.stringify({ password: 'correct horse battery staple' }),
     })
     assert.equal(res.status, 200)
-    assert.ok(res.headers.get('set-cookie')?.startsWith('hobby_studio_session='))
+    assert.ok(res.headers.get('set-cookie')?.startsWith('__Host-hobby_studio_session='))
   })
 })
 

@@ -42,7 +42,7 @@ export const Table = <T,>(props: TableProps<T>) => {
 
   if (rows.length === 0 && empty !== undefined) {
     return (
-      <div className="border-line bg-surface rounded-card border px-4 py-10 text-center">
+      <div className="border-line bg-surface rounded-panel border p-6">
         {empty}
       </div>
     );
@@ -51,20 +51,23 @@ export const Table = <T,>(props: TableProps<T>) => {
   return (
     <div
       className={cn(
-        "border-line bg-surface rounded-card overflow-x-auto border",
+        "border-line bg-surface rounded-panel overflow-x-auto border",
         className,
       )}
     >
       <table className="w-full border-collapse text-sm">
         <thead>
-          <tr className="border-line border-b">
+          <tr>
             {columns.map((column) => (
               <th
                 key={column.key}
                 scope="col"
+                // The column's own classes come first, so its alignment
+                // carries to the head and the head keeps its own type.
                 className={cn(
-                  "text-ink-3 px-4 py-2.5 text-left font-medium whitespace-nowrap",
+                  "text-left",
                   column.className,
+                  "border-line-strong text-ink-3 text-label border-b px-2.5 py-1.5 font-mono whitespace-nowrap uppercase",
                 )}
               >
                 {column.header}
@@ -74,21 +77,23 @@ export const Table = <T,>(props: TableProps<T>) => {
         </thead>
         <tbody>
           {rows.map((row) => (
+            // `group` so a hovered row can lift its dim text: ink-3 does not
+            // hold contrast on the hover fill.
             <tr
               key={rowKey(row)}
-              className="border-line hover:bg-surface-2 border-b transition-colors last:border-b-0"
+              className="group border-line hover:bg-surface-hover border-b last:border-b-0"
             >
               {columns.map((column, index) => (
                 <td
                   key={column.key}
                   className={cn(
-                    "text-ink-2 px-4 py-3 align-middle",
+                    "text-ink-2 h-8 px-2.5 py-0 align-middle",
                     column.className,
                   )}
                 >
                   {index === 0 && rowHref !== undefined ? (
                     <a
-                      className="text-ink hover:text-accent transition-colors"
+                      className="text-ink underline-offset-2 hover:underline"
                       href={rowHref(row)}
                     >
                       {column.cell(row)}

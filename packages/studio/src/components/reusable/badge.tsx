@@ -10,12 +10,13 @@ import { cn } from "../../utils/cn";
 
 interface BadgeProps {
   /**
-   * `soon` is the load-bearing one: it marks a destination that exists in the
-   * rail and not on the disk. Its border is dashed on purpose, because a
-   * dashed edge reads as provisional at a glance and does not need the row to
-   * be read to be understood.
+   * A badge is a word in mono capitals inside a hairline. `soon` has a
+   * dashed edge, which reads as provisional without the row being read.
+   * `caution` and `danger` are the only two that carry colour, and both are
+   * state: a person trusted with the box, and something that failed.
+   * `solid` is filled with ink, for the one fact a row leads with.
    */
-  tone?: "soon" | "preview" | "neutral" | "accent";
+  tone?: "neutral" | "soon" | "caution" | "danger" | "solid";
   className?: string;
   children?: React.ReactNode;
 }
@@ -28,16 +29,18 @@ export const Badge = (props: BadgeProps) => {
       className={cn(
         // Badge Tone
         tone == "soon"
-          ? "border-dashed border-line-strong text-ink-3"
-          : tone == "preview"
-            ? "border-dashed border-line-strong text-honey"
-            : tone == "accent"
-              ? "border-accent-line text-accent"
-              : "border-line bg-surface-2 text-ink-3",
+          ? "border-dashed border-line-strong text-ink-2"
+          : tone == "caution"
+            ? "border-waking text-waking"
+            : tone == "danger"
+              ? "border-danger text-danger"
+              : tone == "solid"
+                ? "border-action bg-action text-on-action"
+                : "border-line-strong text-ink-2",
 
         // Badge Defaults
-        "inline-flex flex-none items-center rounded-full border",
-        "px-1.5 py-px text-[10.5px] leading-[1.6] font-sans whitespace-nowrap",
+        "inline-flex h-[18px] flex-none items-center rounded-mark border px-1.5",
+        "font-mono text-[10px] font-medium tracking-[0.08em] uppercase whitespace-nowrap",
 
         // Extended CSS
         className,

@@ -41,6 +41,7 @@ The routing rule is in `docs/CLAUDE.md`. The project context is in the root
 | `storage/` | S3-compatible buckets, volumes | Phase 3 |
 | `sdk/` | Client libraries, React first | Phase 3 |
 | `decisions/` | Architecture decision records, numbered and immutable | n/a |
+| `identity/` | Accounts, the org, the portal, Hobbyist as the login for products. Decided by ADR 0026. Accounts, the org, people, roles, permissions and project scope built. The login provider, apps and CLI sign-in not | n/a |
 
 ## The decisions that define the project
 
@@ -58,7 +59,7 @@ longer in force.
 | `docs/decisions/0004` | No metering, no billing, no usage accounting |
 | `docs/decisions/0005` | Branching via PostgreSQL 18 file clone |
 | `docs/decisions/0006` | TypeScript everywhere, Bun as the runtime |
-| `docs/decisions/0007` | Hobbyist is a platform, not a Postgres tool |
+| `docs/decisions/0007` | Hobbyist is a platform, not a Postgres tool. Superseded by 0025 |
 | `docs/decisions/0008` | Studio is network exposed, with an operator credential |
 | `docs/decisions/0009` | Caddy as the HTTP front door, run as a managed container |
 | `docs/decisions/0010` | Phase 2 begins without the 30-day gate |
@@ -67,6 +68,8 @@ longer in force.
 | `docs/decisions/0013` | Queues as a resource kind, with the broker held outside the runtime |
 | `docs/decisions/0014` | Resource records exist before code: creating an `app` or `worker` and deploying code into it are two acts, not one |
 | `docs/decisions/0016` | Project snapshots by quiesce and clone, and no point-in-time recovery |
+| `docs/decisions/0025` | Hobbyist is the infrastructure a business runs on. Supersedes 0007 |
+| `docs/decisions/0026` | Accounts and one org, with Better Auth inside the daemon |
 
 **The numbering was reserved, not sequential.** Three sessions were filing an
 ADR at once against a `main` that topped out at 0012: `record-before-code`, a
