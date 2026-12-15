@@ -84,7 +84,7 @@ docs/<capability>/
 | [`storage/`](storage/) | S3-compatible buckets and volumes for compute. | Phase 3 |
 | [`sdk/`](sdk/) | Client libraries, React first, if they earn their place. | Phase 3 |
 | [`identity/`](identity/) | Accounts, the one org, roles and CLI policy, the portal, Hobbyist as the login for products, the address adapters. Decided by ADR 0026. Accounts, the org, people and roles are built. The login provider, apps and CLI sign-in are not. | After Phase 3, by ADR 0025 |
-| [`fleet/`](fleet/) | Several whole boxes joined by a private mesh and a shared index of who owns what. PROPOSED in ADR 0024, not built. | Multi-node, step 1 |
+| [`fleet/`](fleet/) | Several whole boxes joined by a private mesh and a shared index of who owns what. PROPOSED in ADR 0024. Only the CAs and `hobby fleet init` making them are built (F1a). | Multi-node, step 1 |
 
 The When column is the intended build sequence, not a priority ranking. The
 proxy is second on purpose: it is the component most likely to prove the whole

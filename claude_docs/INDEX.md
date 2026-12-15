@@ -40,7 +40,7 @@ The routing rule is in `docs/CLAUDE.md`. The project context is in the root
 | `queues/` | Queues: the broker outside the runtime. Designed 2026-08-13, built and verified against real Docker 2026-08-14 | Phase 2 |
 | `storage/` | S3-compatible buckets, volumes | Phase 3 |
 | `sdk/` | Client libraries, React first | Phase 3 |
-| `fleet/` | Several boxes, one fleet: mesh and membership. PROPOSED 2026-11-23 (ADR 0024), not built | Multi-node, step 1 |
+| `fleet/` | Several boxes, one fleet: mesh and membership. PROPOSED 2026-11-23 (ADR 0024). Only the CAs and `hobby fleet init` making them are built (F1a, 2026-12-15) | Multi-node, step 1 |
 | `decisions/` | Architecture decision records, numbered and immutable | n/a |
 | `identity/` | Accounts, the org, the portal, Hobbyist as the login for products. Decided by ADR 0026. Accounts, the org, people, roles, permissions and project scope built. The login provider, apps and CLI sign-in not | n/a |
 

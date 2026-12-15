@@ -1,6 +1,12 @@
 # `docs/fleet/` several boxes, one fleet
 
-**Status:** PROPOSED. Nothing here is built. ADR 0024
+**Status:** PROPOSED. One slice is built (F1a, 2026-12-15): the fleet CA and
+the peer CA, issuing every leaf certificate in F1's table, signing from a
+request, and the peer revocation list in DER
+(`packages/cli/src/daemon/fleet/ca.ts`, `ca-store.ts`), plus `hobby fleet
+init`, which makes the CAs and exits 7 for every later step
+(`packages/cli/src/daemon/fleet/init.ts` `initFleet`, the `POST v1/fleet/init`
+entry in `ROUTES`). No mesh, no etcd, no joins. Everything else is not built. ADR 0024
 (`docs/decisions/0024-a-fleet-of-whole-boxes-joined-by-a-mesh-and-a-shared-index.md`)
 argues for the folder and is awaiting approval. The design is
 `specs/2026-11-23-mesh-and-membership-design.md`, and the evidence it rests on
@@ -12,6 +18,7 @@ is `research/2026-11-23-mesh-and-membership-prior-art.md`.
 | `research/2026-11-23-mesh-and-membership-prior-art.md` | Prior art and the evidence behind the choices |
 | `research/2026-12-09-f0-local-results.md` | F0 checks run locally in Docker, per claim, with what the spec must change. Scripts in `scripts/fleet-f0/` |
 | `research/2026-12-14-f0-footprint-real-box.md` | F0 item 1 on a real 1 GB VPS: resident memory, CPU and disk writes of etcd, Tailscale and Headscale over an hour |
+| `research/2026-12-15-x509-in-bun.md` | The F1a certificate code (`@peculiar/x509`) in a compiled Bun binary, checked with openssl and real etcd. Script `scripts/fleet-f0/60-x509-in-bun.sh` |
 
 ## The one thing this capability is for
 
