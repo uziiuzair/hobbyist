@@ -1,0 +1,9 @@
+{
+  "name": "hobby-fleet-f0-client-check",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "etcd3": "1.1.2",
+    "@grpc/grpc-js": "1.14.7"
+  }
+}
