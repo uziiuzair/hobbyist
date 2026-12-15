@@ -64,9 +64,10 @@ export const ETCD: PinnedRelease = {
 // Tailscale's static Linux tarballs, which carry tailscale, tailscaled and
 // Tailscale's own systemd/tailscaled.service and tailscaled.defaults. install.sh
 // installs this pinned build only when the box has no tailscale; a tailscale
-// already installed is kept if it is inside TAILSCALE_RANGE and refused
-// otherwise. On macOS there is no tarball: the operator installs Tailscale's
-// open-source tailscaled and install.sh checks its version against the range.
+// already installed is refused below TAILSCALE_RANGE.min and kept otherwise,
+// with a warning above TAILSCALE_RANGE.newestTested. On macOS there is no
+// tarball: the operator installs Tailscale's open-source tailscaled and
+// install.sh checks its version the same way.
 export const TAILSCALE: PinnedRelease = {
   version: '1.104.7',
   assets: {
@@ -85,9 +86,12 @@ export const TAILSCALE: PinnedRelease = {
 
 // The Tailscale clients the pinned Headscale is known to take. The minimum is
 // what the F0 local run found Headscale v0.29.7 accepting (1.80.0 joins,
-// 1.78.1 is refused). The maximum is the newest client any F0 check ran,
-// since a newer client is untested against this Headscale, not known to work.
-export const TAILSCALE_RANGE = { min: '1.80.0', max: '1.104.7' } as const
+// 1.78.1 is refused), and a client below it is refused. The newest tested is
+// the newest client any F0 check ran. A newer client is untested against this
+// Headscale rather than known to fail, and Tailscale's own packages update
+// themselves past any pin, so it is kept with a warning, not refused (the
+// spec's amendment of 2026-12-15).
+export const TAILSCALE_RANGE = { min: '1.80.0', newestTested: '1.104.7' } as const
 
 function parseVersion(version: string): [number, number, number] | null {
   const match = /^v?(\d+)\.(\d+)\.(\d+)/.exec(version.trim())
@@ -106,11 +110,27 @@ export function compareVersions(a: string, b: string): number {
   return 0
 }
 
+// What install.sh and a node make of a tailscale version.
+//
+//   supported         from the minimum to the newest tested, inclusive
+//   newer-than-tested above the newest tested: kept, with a warning
+//   too-old           below the minimum: refused
+//   unknown           not a version at all: refused
+export type TailscaleVersionCheck = 'supported' | 'newer-than-tested' | 'too-old' | 'unknown'
+
 // `tailscale version` prints the version on its first line, sometimes with a
-// build suffix (1.104.7-t1234abcd). Anything unparseable is outside the range.
+// build suffix (1.104.7-t1234abcd).
+export function checkTailscaleVersion(version: string): TailscaleVersionCheck {
+  if (parseVersion(version) === null) return 'unknown'
+  if (compareVersions(version, TAILSCALE_RANGE.min) < 0) return 'too-old'
+  if (compareVersions(version, TAILSCALE_RANGE.newestTested) > 0) return 'newer-than-tested'
+  return 'supported'
+}
+
+// Whether a fleet takes this tailscale at all, warning or not.
 export function tailscaleVersionSupported(version: string): boolean {
-  if (parseVersion(version) === null) return false
-  return compareVersions(version, TAILSCALE_RANGE.min) >= 0 && compareVersions(version, TAILSCALE_RANGE.max) <= 0
+  const check = checkTailscaleVersion(version)
+  return check === 'supported' || check === 'newer-than-tested'
 }
 
 export function platformOf(os: string, arch: string): Platform | null {
@@ -143,6 +163,6 @@ export function shellAssignments(platform: Platform): string {
     put(`${prefix}_SHA256`, asset?.sha256 ?? '')
   }
   put('TAILSCALE_MIN', TAILSCALE_RANGE.min)
-  put('TAILSCALE_MAX', TAILSCALE_RANGE.max)
+  put('TAILSCALE_TESTED', TAILSCALE_RANGE.newestTested)
   return `${lines.join('\n')}\n`
 }

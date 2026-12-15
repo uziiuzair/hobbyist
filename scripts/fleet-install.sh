@@ -46,11 +46,24 @@ not to retry: report it at https://github.com/uziiuzair/hobbyist/issues."
   ok "$file matches its pinned sha256"
 }
 
-# version_in_range <v> <min> <max>, by sort -V as install.sh compares bun.
-version_in_range() {
+# version_at_least <v> <min>, by sort -V as install.sh compares bun. A build
+# suffix (1.104.7-t1234abcd) is dropped first.
+version_at_least() {
   local v="${1%%-*}"
-  [ "$(printf '%s\n%s\n' "$2" "$v" | sort -V | head -n1)" = "$2" ] &&
-    [ "$(printf '%s\n%s\n' "$v" "$3" | sort -V | tail -n1)" = "$3" ]
+  [ "$(printf '%s\n%s\n' "$2" "$v" | sort -V | head -n1)" = "$2" ]
+}
+
+# fleet_tailscale_verdict <v>: supported, newer-than-tested, too-old or
+# unknown, as checkTailscaleVersion in releases.ts decides it.
+fleet_tailscale_verdict() {
+  local v="${1%%-*}"
+  case "$v" in
+    [0-9]*.[0-9]*.[0-9]*) ;;
+    *) echo unknown; return ;;
+  esac
+  if ! version_at_least "$v" "$TAILSCALE_MIN"; then echo too-old
+  elif [ "$v" != "$TAILSCALE_TESTED" ] && version_at_least "$v" "$TAILSCALE_TESTED"; then echo newer-than-tested
+  else echo supported; fi
 }
 
 fleet_install_etcd() {
@@ -71,22 +84,29 @@ fleet_install_etcd() {
   ok "etcd $ETCD_VERSION installed in /usr/local/bin"
 }
 
-# A tailscale already on the box is kept when the pinned Headscale takes it
-# and refused otherwise (F8). With none, Linux gets Tailscale's pinned static
-# build with Tailscale's own tailscaled.service.
+# A tailscale already on the box is refused below the minimum the pinned
+# Headscale takes, and kept otherwise: above the newest tested version with a
+# warning, since newer is untested rather than known to fail (F8, and the
+# spec's amendment of 2026-12-15). With none, Linux gets Tailscale's pinned
+# static build with Tailscale's own tailscaled.service.
 fleet_install_tailscale() {
   if have tailscale; then
     local v
     v="$(tailscale version 2>/dev/null | head -n1)"
-    if version_in_range "$v" "$TAILSCALE_MIN" "$TAILSCALE_MAX"; then
-      ok "tailscale $v already installed, inside $TAILSCALE_MIN to $TAILSCALE_MAX"
-      return
-    fi
-    die "tailscale $v is installed, and the fleet's Headscale $HEADSCALE_VERSION takes $TAILSCALE_MIN to $TAILSCALE_MAX." \
-      "Install a tailscale in that range, or remove it and run this again to get $TAILSCALE_VERSION."
+    case "$(fleet_tailscale_verdict "$v")" in
+      supported)
+        ok "tailscale $v already installed, from $TAILSCALE_MIN to $TAILSCALE_TESTED"
+        return ;;
+      newer-than-tested)
+        ok "tailscale $v already installed"
+        note "warning: tailscale $v is newer than $TAILSCALE_TESTED, the newest checked against Headscale $HEADSCALE_VERSION. It is kept; if a join fails, install $TAILSCALE_TESTED."
+        return ;;
+    esac
+    die "tailscale $v is installed, and the fleet's Headscale $HEADSCALE_VERSION takes $TAILSCALE_MIN or newer." \
+      "Update tailscale, or remove it and run this again to get $TAILSCALE_VERSION."
   fi
   if [ "$(uname -s)" = Darwin ]; then
-    die "tailscale is not installed." "A fleet node on macOS needs Tailscale's open-source tailscaled, $TAILSCALE_MIN to $TAILSCALE_MAX:
+    die "tailscale is not installed." "A fleet node on macOS needs Tailscale's open-source tailscaled, $TAILSCALE_MIN or newer ($TAILSCALE_TESTED is the newest checked):
 
   brew install tailscale
   sudo tailscaled install-system-daemon

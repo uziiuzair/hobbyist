@@ -9,14 +9,14 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { renderEtcdConfig } from '../src/daemon/fleet/etcd-config.js'
 import { headscaleCli, parseNodes, parsePreAuthKey, parseUsers, renderHeadscaleConfig } from '../src/daemon/fleet/headscale.js'
 import { prefixRangeEnd } from '../src/daemon/fleet/index-client.js'
 import { installFiles } from '../src/daemon/fleet/install-files.js'
-import { ETCD, HEADSCALE, TAILSCALE, compareVersions, platformOf, shellAssignments, tailscaleVersionSupported } from '../src/daemon/fleet/releases.js'
+import { ETCD, HEADSCALE, TAILSCALE, TAILSCALE_RANGE, checkTailscaleVersion, compareVersions, platformOf, shellAssignments, tailscaleVersionSupported } from '../src/daemon/fleet/releases.js'
 import { authorityDaemonUnit, etcdLaunchdPlist, etcdSystemdUnit } from '../src/daemon/fleet/service-files.js'
 import { launchdServiceManager, systemdServiceManager, type CommandRunner } from '../src/daemon/fleet/services.js'
 import { groupIdFrom } from '../src/daemon/fleet/system.js'
@@ -43,14 +43,31 @@ test('every pinned asset has a sha256 and a URL on the project\'s own release ho
   assert.deepEqual(Object.keys(ETCD.assets).sort(), ['darwin-amd64', 'darwin-arm64', 'linux-amd64', 'linux-arm64'])
 })
 
-test('the Tailscale range: 1.80.0 to the newest client checked, build suffixes allowed', () => {
-  assert.equal(tailscaleVersionSupported('1.80.0'), true)
-  assert.equal(tailscaleVersionSupported('1.104.7'), true)
-  assert.equal(tailscaleVersionSupported('1.104.7-t1234abcd-gdeadbeef'), true)
+test('Tailscale: refused below 1.80.0, warned above the newest checked, build suffixes allowed', () => {
+  assert.equal(checkTailscaleVersion('1.80.0'), 'supported')
+  assert.equal(checkTailscaleVersion('1.104.7'), 'supported')
+  assert.equal(checkTailscaleVersion('1.104.7-t1234abcd-gdeadbeef'), 'supported')
+  assert.equal(checkTailscaleVersion('1.78.1'), 'too-old')
+  assert.equal(checkTailscaleVersion('1.106.6'), 'newer-than-tested')
+  assert.equal(checkTailscaleVersion('2.0.0'), 'newer-than-tested')
+  assert.equal(checkTailscaleVersion('nonsense'), 'unknown')
+  // 1.106 and later are kept: only below the minimum, or not a version, is refused.
+  assert.equal(tailscaleVersionSupported('1.106.6'), true)
   assert.equal(tailscaleVersionSupported('1.78.1'), false)
-  assert.equal(tailscaleVersionSupported('1.106.6'), false)
   assert.equal(tailscaleVersionSupported('nonsense'), false)
   assert.equal(compareVersions('1.9.0', '1.10.0'), -1)
+})
+
+test('install.sh decides a Tailscale version as releases.ts does', () => {
+  const script = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..', 'scripts', 'fleet-install.sh')
+  for (const version of ['1.80.0', '1.104.7', '1.104.7-t1234abcd', '1.104.10', '1.106.6', '2.0.0', '1.79.9', '1.78.1', 'nonsense']) {
+    const verdict = execFileSync(
+      'bash',
+      ['-c', `TAILSCALE_MIN=${TAILSCALE_RANGE.min} TAILSCALE_TESTED=${TAILSCALE_RANGE.newestTested}; . "$0"; fleet_tailscale_verdict "$1"`, script, version],
+      { encoding: 'utf8' }
+    ).trim()
+    assert.equal(verdict, checkTailscaleVersion(version), version)
+  }
 })
 
 test('platforms from uname', () => {
