@@ -820,6 +820,24 @@ export function fleetInitOverSocket(
   return call(createClient(socketPath), 'POST', '/v1/fleet/init', input)
 }
 
+// POST /v1/fleet/invites, socket-only (F2 "Inviting"). The answer carries
+// the join token, a secret.
+export type FleetInviteResponse = import('../daemon/fleet/invites.js').InviteResult
+
+export function fleetInviteOverSocket(socketPath: string, input: { expires?: string; noVote?: boolean; identity?: boolean }): Promise<FleetInviteResponse> {
+  return call(createClient(socketPath), 'POST', '/v1/fleet/invites', input)
+}
+
+// POST /v1/fleet/join, socket-only (F2 "Joining").
+export type FleetJoinResponse = import('../daemon/fleet/join.js').FleetJoinResult
+
+export function fleetJoinOverSocket(
+  socketPath: string,
+  input: { token: string; label?: string; replaceTailnet?: boolean } | { resume: true; replaceTailnet?: boolean }
+): Promise<FleetJoinResponse> {
+  return call(createClient(socketPath), 'POST', '/v1/fleet/join', input)
+}
+
 // POST /v1/fleet/authority/export, socket-only (F7 "Losing the authority").
 export interface FleetExportResponse {
   out: string

@@ -9,7 +9,7 @@
 
 import { spawn, spawnSync } from 'node:child_process'
 import { hostname } from 'node:os'
-import { closeSync, existsSync, openSync, rmSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { generateRecoveryKey, recoveryKeyFile } from '../daemon/fleet/recovery.js'
 import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { basename, dirname, join as joinPath, resolve as resolvePath } from 'node:path'
@@ -52,6 +52,8 @@ import {
   createOrgOverSocket,
   fleetExportOverSocket,
   fleetInitOverSocket,
+  fleetInviteOverSocket,
+  fleetJoinOverSocket,
   orgStateOverSocket,
   setAdminPasswordOverSocket,
   setAdminRoleOverSocket,
@@ -3491,6 +3493,116 @@ export async function cmdFleetAuthorityExport(io: Io, paths: Paths, positionals:
   io.out(`I wrote the authority of ${result.fleet.name} to ${result.out}, ${result.bytes} bytes, encrypted to the recovery key ${result.recipient}.`)
   io.out(`It holds the CAs, this box's certificates, the fleet document at epoch ${result.epoch}, Headscale's database and keys, tailscaled's state and an etcd snapshot.`)
   io.out('Only the recovery key opens it. Keep a copy off this box.')
+  return 0
+}
+
+// `hobby fleet invite [--expires 1h] [--no-vote] [--identity] [--out <file>]`,
+// on the authority (F2 "Inviting", fleet/invites.ts). The token is shown
+// once, or written to a new 0600 file with --out and not shown at all. It
+// is never logged, so --json, which scripts log, needs --out and never
+// carries it.
+export async function cmdFleetInvite(io: Io, paths: Paths, positionals: string[], flags: Flags): Promise<number> {
+  const usage = 'usage: hobby fleet invite [--expires 1h] [--no-vote] [--identity] [--out <file>]'
+  const expires = flags.expires
+  const out = flags.out
+  if (positionals.length > 0 || (expires !== undefined && typeof expires !== 'string') || (out !== undefined && typeof out !== 'string')) {
+    throw new UsageError(usage)
+  }
+  const json = flags.json === true
+  if (json && typeof out !== 'string') {
+    throw new HobbyError('usage', 'with --json, give --out <file>', 'I never put a join token into JSON output, which scripts tend to log')
+  }
+  let outFile: string | null = null
+  if (typeof out === 'string') {
+    outFile = resolvePath(io.cwd, out)
+    try {
+      closeSync(openSync(outFile, 'wx', 0o600))
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      throw new HobbyError(
+        'usage',
+        code === 'EEXIST' ? `${outFile} already exists, and I will not write a join token over it` : `I cannot write the join token to ${outFile}: ${String(code ?? err)}`,
+        'give --out a new file'
+      )
+    }
+  }
+  let result: Awaited<ReturnType<typeof fleetInviteOverSocket>>
+  try {
+    result = await fleetInviteOverSocket(paths.socketPath, {
+      ...(typeof expires === 'string' ? { expires } : {}),
+      ...(flags['no-vote'] === true ? { noVote: true } : {}),
+      ...(flags.identity === true ? { identity: true } : {}),
+    })
+  } catch (err) {
+    if (outFile !== null) rmSync(outFile, { force: true })
+    throw err
+  }
+  if (outFile !== null) writeFileSync(outFile, `${result.token}\n`, { mode: 0o600 })
+  if (json) {
+    io.out(JSON.stringify({ invite: result.invite, fleet: result.fleet, tokenFile: outFile }))
+    return 0
+  }
+  const until = result.invite.expiresAt.replace('T', ' ').slice(0, 16)
+  if (outFile !== null) {
+    io.out(`I wrote an invite to the fleet ${result.fleet.name} to ${outFile}, readable by you only. It works once, until ${until} UTC.`)
+  } else {
+    io.out(`This is an invite to the fleet ${result.fleet.name}. It works once, until ${until} UTC, and I show it only now:`)
+    io.out('')
+    io.out(`  ${result.token}`)
+    io.out('')
+  }
+  io.out('Move it to the new box as a file, never through a chat, and run there:')
+  io.out('  hobby fleet join --token-file <file> [--name <label>]')
+  if (result.invite.identity) io.out('It lets a box that has an Organization join as the fleet\'s identity node.')
+  return 0
+}
+
+// `hobby fleet join --token-file <file> [--name <label>] [--replace-tailnet]`,
+// or `hobby fleet join --resume`, on a data node installed with
+// `install.sh --fleet` (F2 "Joining", fleet/join.ts). The CLI reads the
+// token file; the daemon does the rest.
+export async function cmdFleetJoin(io: Io, paths: Paths, positionals: string[], flags: Flags): Promise<number> {
+  const usage = 'usage: hobby fleet join --token-file <file> [--name <label>] [--replace-tailnet]\n       hobby fleet join --resume'
+  const tokenFile = flags['token-file']
+  const label = flags.name
+  const resume = flags.resume === true
+  if (
+    positionals.length > 0 ||
+    (tokenFile !== undefined && typeof tokenFile !== 'string') ||
+    (label !== undefined && typeof label !== 'string') ||
+    resume === (typeof tokenFile === 'string') ||
+    (resume && label !== undefined)
+  ) {
+    throw new UsageError(usage)
+  }
+  const replaceTailnet = flags['replace-tailnet'] === true
+  let input: Parameters<typeof fleetJoinOverSocket>[1]
+  if (typeof tokenFile === 'string') {
+    let token: string
+    try {
+      token = readFileSync(resolvePath(io.cwd, tokenFile), 'utf8').trim()
+    } catch (err) {
+      throw new HobbyError('usage', `I cannot read the join token from ${tokenFile}: ${(err as NodeJS.ErrnoException).code ?? String(err)}`)
+    }
+    input = { token, ...(typeof label === 'string' ? { label } : {}), ...(replaceTailnet ? { replaceTailnet } : {}) }
+  } else {
+    input = { resume: true, ...(replaceTailnet ? { replaceTailnet } : {}) }
+  }
+  const result = await fleetJoinOverSocket(paths.socketPath, input)
+  if (flags.json === true) {
+    io.out(JSON.stringify(result))
+    return 0
+  }
+  io.out(
+    result.resumed
+      ? `I carried on and finished joining this box to the fleet ${result.fleet.name}.`
+      : `This box is now a member of the fleet ${result.fleet.name}, as ${result.node.label}.`
+  )
+  io.out(`  node id    ${result.node.id}`)
+  io.out(`  mesh       ${result.node.meshIp}`)
+  io.out(`  authority  ${result.authority.listener}`)
+  io.out(`The fleet document is at epoch ${result.fleetDocument.epoch}, with ${result.fleetDocument.members.length} members. This box holds its own certificates from the fleet's CA.`)
+  io.out('It does not vote in the index yet, and its projects are not in the index yet: both come in later phases.')
   return 0
 }
 

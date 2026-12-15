@@ -45,6 +45,8 @@ import {
 import { ensureIdentity } from './identity.js'
 import { exportAuthority } from './fleet/export.js'
 import { initFleet } from './fleet/init.js'
+import { createInvite } from './fleet/invites.js'
+import { isFleetMember, joinFleet } from './fleet/join.js'
 import { accessOfCaller } from './studio/authorize.js'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { existsSync } from 'node:fs'
@@ -3402,6 +3404,11 @@ export const ROUTES: readonly RouteDef[] = [
       if (typeof name !== 'string') {
         throw new HobbyError('usage', 'name is required', 'POST /v1/org expects { "name": string }')
       }
+      // A fleet's identity node changes only by a box with an org joining an
+      // org-less fleet (ADR 0024 F2 step 8; identity Phase G, G4).
+      if (isFleetMember(ctx.paths)) {
+        throw new HobbyError('conflict', 'this box is a node of a fleet, and an Organization is never started on a fleet node', 'a fleet gets an Organization when a box that already has one joins it with an --identity invite')
+      }
       return { status: 201, body: { org: await createOrg(requireIdentity(ctx), { name }) } }
     },
   },
@@ -3465,6 +3472,76 @@ export const ROUTES: readonly RouteDef[] = [
         throw new HobbyError('usage', 'out is required', 'POST /v1/fleet/authority/export expects { "out": string }, an absolute path for a new file')
       }
       return { status: 201, body: await exportAuthority(ctx, { out }) }
+    },
+  },
+  {
+    // POST /v1/fleet/invites: an invite to the fleet, on its authority (F2
+    // "Inviting", fleet/invites.ts). Socket-only, by the box owner: the
+    // answer carries the join token, a secret. An admin inviting from
+    // another node needs ADR 0026 Phase E and is not built.
+    method: 'POST',
+    pattern: 'v1/fleet/invites',
+    access: { class: 'socket-only' },
+    handler: async (ctx, req) => {
+      const body = await readJsonBody(req)
+      const expires = isRecord(body) ? body['expires'] : undefined
+      const noVote = isRecord(body) ? body['noVote'] : undefined
+      const identity = isRecord(body) ? body['identity'] : undefined
+      if (
+        (body !== undefined && body !== null && !isRecord(body)) ||
+        (expires !== undefined && typeof expires !== 'string') ||
+        (noVote !== undefined && typeof noVote !== 'boolean') ||
+        (identity !== undefined && typeof identity !== 'boolean')
+      ) {
+        throw new HobbyError('usage', 'the invite request is malformed', 'POST /v1/fleet/invites expects { "expires"?: string, "noVote"?: boolean, "identity"?: boolean }')
+      }
+      return {
+        status: 201,
+        body: await createInvite(ctx, {
+          ...(expires !== undefined ? { expires } : {}),
+          ...(noVote !== undefined ? { noVote } : {}),
+          ...(identity !== undefined ? { identity } : {}),
+        }),
+      }
+    },
+  },
+  {
+    // POST /v1/fleet/join: join this box to a fleet with a token, or carry
+    // on with a join that stopped (F2 "Joining", fleet/join.ts).
+    // Socket-only: it puts the box on another network and gives it a fleet's
+    // keys.
+    method: 'POST',
+    pattern: 'v1/fleet/join',
+    access: { class: 'socket-only' },
+    handler: async (ctx, req) => {
+      const body = await readJsonBody(req)
+      const token = isRecord(body) ? body['token'] : undefined
+      const label = isRecord(body) ? body['label'] : undefined
+      const resume = isRecord(body) ? body['resume'] : undefined
+      const replaceTailnet = isRecord(body) ? body['replaceTailnet'] : undefined
+      if (
+        !isRecord(body) ||
+        (token !== undefined && typeof token !== 'string') ||
+        (label !== undefined && typeof label !== 'string') ||
+        (resume !== undefined && typeof resume !== 'boolean') ||
+        (replaceTailnet !== undefined && typeof replaceTailnet !== 'boolean') ||
+        (token === undefined) === (resume !== true)
+      ) {
+        throw new HobbyError(
+          'usage',
+          'give a token, or resume: true',
+          'POST /v1/fleet/join expects { "token": string, "label"?: string, "replaceTailnet"?: boolean } or { "resume": true }'
+        )
+      }
+      return {
+        status: 201,
+        body: await joinFleet(ctx, {
+          ...(token !== undefined ? { token } : {}),
+          ...(label !== undefined ? { label } : {}),
+          ...(resume === true ? { resume } : {}),
+          ...(replaceTailnet !== undefined ? { replaceTailnet } : {}),
+        }),
+      }
     },
   },
   {

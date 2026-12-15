@@ -26,10 +26,14 @@
 // local port, which is the remote port that server sees.
 //
 // Routes are a table matched by the control plane's matchRoute
-// (route-table.ts). Built: health and the member list, which is everything
-// F1 and F2 can use so far. Not built: the join endpoint (F2), certificate
-// renewal for other nodes (`POST /v1/fleet/certificates/renew`, F1, which
-// needs members to renew), and everything later in F5 and F7.
+// (route-table.ts). Built: health and the member list, and on the authority
+// the join endpoint and its confirmation (F2, invites.ts). The join
+// endpoint is the one `open` route: it takes no client certificate and is
+// authenticated by the invite secret and the caller's mesh address, which
+// the outer TCP connection gives and is passed through the terminator as
+// its context. Not built: certificate renewal for other nodes (`POST
+// /v1/fleet/certificates/renew`, F1), a data node's own listener (F5), and
+// everything later in F5 and F7.
 
 import 'reflect-metadata'
 import * as x509 from '@peculiar/x509'
@@ -42,15 +46,16 @@ import { HobbyError } from '@hobby.sh/core'
 import { holdUntilPiped, startTlsTerminator, type TlsTerminator } from '@hobby.sh/proxy'
 import type { DaemonContext } from '../context.js'
 import { matchRoute, type RouteResult } from '../route-table.js'
-import { certPaths, readAuthorityRecord, isFinished, type FleetListenerControl, type FleetListenerState } from './authority.js'
+import { DEFAULT_FLEET_PORT, certPaths, readAuthorityRecord, isFinished, type FleetListenerControl, type FleetListenerState } from './authority.js'
 import { caFiles } from './ca-store.js'
 import { AUTHORITY_NODE_ID } from './ca.js'
 import { readLocalFleetDocument, type FleetDocument, type FleetMember, type MemberRole, type VerifiedFleetDocument } from './document.js'
 import { fleetLayout } from './etcd-config.js'
+import { SWEEP_EVERY_MS, claimJoin, confirmJoin, sweepMeshNodes } from './invites.js'
 import { renewAuthorityCertificates, RENEW_CHECK_EVERY_MS } from './renewal.js'
 import { defaultFleetSystem } from './system.js'
 
-export const DEFAULT_FLEET_PORT = 7438
+export { DEFAULT_FLEET_PORT }
 
 // What the handshake said about the client.
 export interface PeerCertificate {
@@ -108,22 +113,28 @@ export function identifyCaller(peer: PeerCertificate, document: FleetDocument): 
 
 // --- routes ------------------------------------------------------------------
 
-export interface FleetRequest {
-  caller: FleetCaller
+export interface OpenFleetRequest {
   document: VerifiedFleetDocument
   // This node, as the fleet document lists it.
   self: FleetMember
+  // Where the connection came from: the caller's mesh IP.
+  remoteAddress: string | null
 }
 
-export interface FleetRouteDef {
-  method: 'GET' | 'POST'
-  pattern: string
+export interface FleetRequest extends OpenFleetRequest {
+  caller: FleetCaller
+}
+
+type Handler<R> = (fleet: R, body: unknown, params: Record<string, string>) => Promise<RouteResult> | RouteResult
+
+export type FleetRouteDef =
   //   member     any member's client certificate (F5: health, the member list)
   //   authority  the authority's certificate only (F5: exports, fleet
   //              documents and voter material pushed to nodes; none built)
-  access: 'member' | 'authority'
-  handler: (fleet: FleetRequest, req: IncomingMessage, params: Record<string, string>) => Promise<RouteResult> | RouteResult
-}
+  | { method: 'GET' | 'POST'; pattern: string; access: 'member' | 'authority'; handler: Handler<FleetRequest> }
+  //   open       no client certificate: the join endpoint alone (F5), which
+  //              authenticates the request itself (invites.ts claimJoin)
+  | { method: 'GET' | 'POST'; pattern: string; access: 'open'; handler: Handler<OpenFleetRequest> }
 
 export const FLEET_ROUTES: readonly FleetRouteDef[] = [
   {
@@ -160,9 +171,107 @@ export const FLEET_ROUTES: readonly FleetRouteDef[] = [
   },
 ]
 
+// The authority's routes for F2 (invites.ts): the join endpoint, open, and
+// its confirmation, by the new member's client certificate.
+export function authorityRoutes(ctx: DaemonContext): FleetRouteDef[] {
+  return [
+    {
+      method: 'POST',
+      pattern: 'v1/fleet/join',
+      access: 'open',
+      handler: (fleet, body) => claimJoin(ctx, fleet.remoteAddress, body),
+    },
+    {
+      method: 'POST',
+      pattern: 'v1/fleet/join/confirm',
+      access: 'member',
+      handler: (fleet) => confirmJoin(ctx, fleet.caller.node),
+    },
+  ]
+}
+
+export interface FleetCall {
+  method: string
+  path: string
+  peer: PeerCertificate
+  remoteAddress: string | null
+  body: unknown
+}
+
+function errorResult(status: number, code: string, message: string, hint?: string): RouteResult {
+  return { status, body: { error: { code, message, ...(hint !== undefined ? { hint } : {}) } } }
+}
+
+// One request, from the route table to its answer: the route first, then,
+// for every route but an open one, the caller's certificate against the
+// current document. Exported so a test can put a request through the same
+// checks with no sockets.
+export async function dispatchFleetCall(
+  routes: readonly FleetRouteDef[],
+  call: FleetCall,
+  document: VerifiedFleetDocument,
+  selfId: string
+): Promise<RouteResult> {
+  const url = new URL(call.path, 'https://fleet')
+  const segments = url.pathname.split('/').filter((s) => s.length > 0)
+  const found = matchRoute(routes, call.method, segments)
+  const self = document.document.members.find((m) => m.id === selfId)
+  if (self === undefined) return errorResult(409, 'conflict', `this node, ${selfId}, is not in the fleet document`)
+  const params: Record<string, string> = {}
+  try {
+    if (found !== null) for (const [key, value] of Object.entries(found.params)) params[key] = decodeURIComponent(value)
+    if (found !== null && found.route.access === 'open') {
+      return await found.route.handler({ document, self, remoteAddress: call.remoteAddress }, call.body, params)
+    }
+    const who = identifyCaller(call.peer, document.document)
+    if (!who.ok) return errorResult(who.status, who.status === 401 ? 'unauthenticated' : 'forbidden', who.message)
+    if (found === null) return errorResult(404, 'not_found', `unknown route: ${call.method} ${url.pathname}`)
+    if (found.route.access === 'authority' && who.caller.node !== AUTHORITY_NODE_ID) {
+      return errorResult(403, 'forbidden', 'only the authority may call this')
+    }
+    const route = found.route as Extract<FleetRouteDef, { access: 'member' | 'authority' }>
+    return await route.handler({ caller: who.caller, document, self, remoteAddress: call.remoteAddress }, call.body, params)
+  } catch (err) {
+    if (err instanceof HobbyError) return errorResult(err.httpStatus, err.code, err.message, err.hint)
+    console.error(`fleet listener: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`)
+    return errorResult(500, 'internal', 'internal error')
+  }
+}
+
+const MAX_BODY_BYTES = 256 * 1024
+
+function readBody(req: IncomingMessage): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let size = 0
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length
+      if (size > MAX_BODY_BYTES) {
+        reject(new HobbyError('usage', `a request to the fleet listener is at most ${MAX_BODY_BYTES} bytes`))
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      const text = Buffer.concat(chunks).toString('utf8')
+      if (text.length === 0) return resolve(undefined)
+      try {
+        resolve(JSON.parse(text) as unknown)
+      } catch {
+        reject(new HobbyError('usage', 'the request body is not JSON'))
+      }
+    })
+    req.on('error', reject)
+  })
+}
+
+// Always with a Content-Length: the fleet client reads that framing only
+// (fleet-client.ts).
 function send(res: ServerResponse, status: number, body: unknown): void {
-  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
-  res.end(JSON.stringify(body))
+  const text = Buffer.from(JSON.stringify(body))
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': String(text.length) })
+  res.end(text)
 }
 
 function refuse(res: ServerResponse, status: number, code: string, message: string): void {
@@ -185,6 +294,12 @@ export interface FleetListenerOptions {
   routes?: readonly FleetRouteDef[]
 }
 
+// What the outer TCP connection knows and the inner TLS server cannot: the
+// caller's address on the mesh.
+interface Outer {
+  remoteAddress: string | null
+}
+
 export interface FleetListener {
   port: number
   close(): Promise<void>
@@ -192,8 +307,9 @@ export interface FleetListener {
 
 export async function startFleetListener(opts: FleetListenerOptions): Promise<FleetListener> {
   const routes = opts.routes ?? FLEET_ROUTES
-  // What each relayed connection's handshake said, by the relay's local port.
-  const peers = new Map<number, PeerCertificate>()
+  // What each relayed connection's handshake said, and where it came from,
+  // by the relay's local port.
+  const peers = new Map<number, { peer: PeerCertificate; remoteAddress: string | null }>()
 
   const app = http.createServer((req, res) => {
     void handle(req, res).catch((err: unknown) => {
@@ -205,29 +321,11 @@ export async function startFleetListener(opts: FleetListenerOptions): Promise<Fl
     })
   })
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    const peer = peers.get(req.socket.remotePort ?? -1) ?? { der: null, authorized: false, error: 'no TLS connection' }
+    const seen = peers.get(req.socket.remotePort ?? -1)
+    const peer = seen?.peer ?? { der: null, authorized: false, error: 'no TLS connection' }
+    const body = await readBody(req)
     const document = await opts.document()
-    const who = identifyCaller(peer, document.document)
-    if (!who.ok) {
-      refuse(res, who.status, who.status === 401 ? 'unauthenticated' : 'forbidden', who.message)
-      return
-    }
-    const url = new URL(req.url ?? '/', 'https://fleet')
-    const segments = url.pathname.split('/').filter((s) => s.length > 0)
-    const found = matchRoute(routes, req.method ?? 'GET', segments)
-    if (found === null) {
-      refuse(res, 404, 'not_found', `unknown route: ${req.method ?? 'GET'} ${url.pathname}`)
-      return
-    }
-    if (found.route.access === 'authority' && who.caller.node !== AUTHORITY_NODE_ID) {
-      refuse(res, 403, 'forbidden', 'only the authority may call this')
-      return
-    }
-    const self = document.document.members.find((m) => m.id === opts.selfId)
-    if (self === undefined) throw new HobbyError('conflict', `this node, ${opts.selfId}, is not in the fleet document`)
-    const params: Record<string, string> = {}
-    for (const [key, value] of Object.entries(found.params)) params[key] = decodeURIComponent(value)
-    const result = await found.route.handler({ caller: who.caller, document, self }, req, params)
+    const result = await dispatchFleetCall(routes, { method: req.method ?? 'GET', path: req.url ?? '/', peer, remoteAddress: seen?.remoteAddress ?? null, body }, document, opts.selfId)
     send(res, result.status, result.body)
   }
   await new Promise<void>((resolve, reject) => {
@@ -248,7 +346,7 @@ export async function startFleetListener(opts: FleetListenerOptions): Promise<Fl
     open.add(socket)
     socket.once('close', () => open.delete(socket))
   }
-  const onTls = (socket: tls.TLSSocket): void => {
+  const onTls = (socket: tls.TLSSocket, context: Outer | undefined): void => {
     track(socket)
     const raw = socket.getPeerCertificate(true) as { raw?: Buffer } | null
     const peer: PeerCertificate = {
@@ -273,15 +371,15 @@ export async function startFleetListener(opts: FleetListenerOptions): Promise<Fl
     })
     upstream.once('connect', () => {
       key = upstream.localPort ?? null
-      if (key !== null) peers.set(key, peer)
+      if (key !== null) peers.set(key, { peer, remoteAddress: context?.remoteAddress ?? null })
       pipeTo(upstream)
       upstream.pipe(socket)
     })
   }
 
-  let terminator: TlsTerminator<undefined>
+  let terminator: TlsTerminator<Outer>
   try {
-    terminator = await startTlsTerminator<undefined>({ certFile: opts.certFile, keyFile: opts.keyFile }, onTls, { caFile: opts.caFile })
+    terminator = await startTlsTerminator<Outer>({ certFile: opts.certFile, keyFile: opts.keyFile }, onTls, { caFile: opts.caFile })
   } catch (err) {
     app.close()
     throw err
@@ -289,7 +387,7 @@ export async function startFleetListener(opts: FleetListenerOptions): Promise<Fl
   const outer = net.createServer((socket) => {
     socket.on('error', () => {})
     track(socket)
-    terminator.relay(socket, undefined)
+    terminator.relay(socket, { remoteAddress: socket.remoteAddress ?? null })
   })
   try {
     await new Promise<void>((resolve, reject) => {
@@ -331,10 +429,11 @@ function urlOf(host: string, port: number): string {
 
 // The listener in authority mode (HOBBY_FLEET_ROLE=authority): started as
 // soon as this box is a finished authority, at daemon start or when `hobby
-// fleet init` finishes, and the authority's own certificate renewal checked
-// at start and every hour (renewal.ts). A failure to start is kept as the
+// fleet init` finishes, the authority's own certificate renewal checked
+// at start and every hour (renewal.ts), and the mesh swept of joins that
+// came to nothing every minute (invites.ts). A failure to start is kept as the
 // state's reason and tried again at the next refresh.
-export function startFleetListenerManager(ctx: DaemonContext, opts: { port?: number; renewEveryMs?: number } = {}): FleetListenerManager {
+export function startFleetListenerManager(ctx: DaemonContext, opts: { port?: number; renewEveryMs?: number; sweepEveryMs?: number } = {}): FleetListenerManager {
   const port = opts.port ?? ctx.config.fleetPort ?? DEFAULT_FLEET_PORT
   const layout = fleetLayout(ctx.paths.fleetDir)
   let listener: FleetListener | null = null
@@ -342,6 +441,18 @@ export function startFleetListenerManager(ctx: DaemonContext, opts: { port?: num
   let starting: Promise<FleetListenerState> | null = null
   let closed = false
   let timer: NodeJS.Timeout | null = null
+  let sweepTimer: NodeJS.Timeout | null = null
+
+  // F2: every minute, take off the mesh what an abandoned, refused or
+  // stolen join left there (invites.ts sweepMeshNodes).
+  const sweep = async (): Promise<void> => {
+    try {
+      const deleted = await sweepMeshNodes(ctx)
+      if (deleted.length > 0) console.error(`fleet: took ${deleted.length === 1 ? 'a node' : `${deleted.length} nodes`} that joined no fleet off the mesh (Headscale ${deleted.join(', ')})`)
+    } catch (err) {
+      console.error(`fleet: the mesh sweep failed, and runs again in a minute: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
 
   // The document, read and verified again whenever the file changes.
   let cached: { stamp: string; document: VerifiedFleetDocument } | null = null
@@ -386,6 +497,7 @@ export function startFleetListenerManager(ctx: DaemonContext, opts: { port?: num
         caFile: caFiles(ctx.paths.fleetCaDir, 'fleet').certificate,
         document: () => currentDocument(fleetId),
         selfId: AUTHORITY_NODE_ID,
+        routes: [...FLEET_ROUTES, ...authorityRoutes(ctx)],
       })
     } catch (err) {
       return { running: false, url: null, reason: `it could not listen on ${urlOf(record.meshIp, port)}: ${err instanceof Error ? err.message : String(err)}` }
@@ -397,6 +509,8 @@ export function startFleetListenerManager(ctx: DaemonContext, opts: { port?: num
     }
     timer = setInterval(() => void renew(), opts.renewEveryMs ?? RENEW_CHECK_EVERY_MS)
     timer.unref()
+    sweepTimer = setInterval(() => void sweep(), opts.sweepEveryMs ?? SWEEP_EVERY_MS)
+    sweepTimer.unref()
     return { running: true, url: urlOf(record.meshIp, listener.port), reason: null }
   }
 
@@ -419,6 +533,7 @@ export function startFleetListenerManager(ctx: DaemonContext, opts: { port?: num
     async close() {
       closed = true
       if (timer !== null) clearInterval(timer)
+      if (sweepTimer !== null) clearInterval(sweepTimer)
       if (starting !== null) await starting.catch(() => {})
       if (listener !== null) await listener.close()
       listener = null

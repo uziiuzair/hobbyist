@@ -9,6 +9,8 @@
 //                            SHA-256 of every other file
 //   authority/ca/            both CAs, their keys and the peer revocation list
 //   authority/fleet.json     the authority's record (init.ts)
+//   authority/invites.json   the invites, once there is one (F2, invites.ts):
+//                            secrets' hashes and pre-auth key ids only
 //   certs/                   the authority's own certificates and keys
 //   document.json            the newest fleet document
 //   headscale/db.sqlite      Headscale's database, copied with SQLite's
@@ -26,8 +28,7 @@
 // Built: the export, by hand. Not built: an export after every change to
 // the fleet document and every hour, pushing it to every data node, `hobby
 // fleet authority fetch-export`, and `hobby fleet authority restore`, all of
-// which need data nodes (F2) first. The invite file is not in the archive
-// because invites (F2) are not built.
+// which need data nodes (F2) first.
 
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -155,6 +156,7 @@ async function buildExport(paths: Paths, system: FleetSystem, out: string, now: 
     }
     copyInto(staging, peerRevocationListPath(paths.fleetCaDir), 'authority/ca/peer-ca.crl')
     copyInto(staging, layout.authorityRecord, 'authority/fleet.json')
+    if (existsSync(layout.invites)) copyInto(staging, layout.invites, 'authority/invites.json')
     for (const file of ['node-client', 'listener', 'etcd-server', 'etcd-peer', 'root']) {
       const pair = certPaths(layout, file)
       copyInto(staging, pair.cert, `certs/${file}.crt`)

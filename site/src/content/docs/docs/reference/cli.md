@@ -1053,8 +1053,10 @@ exit `2`.
 
 ## Fleets
 
-Several boxes joined into one fleet (ADR 0024) are planned. Making the
-fleet's authority is built; inviting and joining other boxes is not.
+Several boxes joined into one fleet (ADR 0024) are being built. Making the
+fleet's authority, inviting a box and joining it are built. A joined box
+does not vote in the fleet's index yet, its projects are not in the index
+yet, and its certificates are not renewed yet: those come in later phases.
 
 ### `hobby fleet init --name <fleet> --host <dns name>`
 
@@ -1091,6 +1093,43 @@ already made is not made again. Another name or host, or a fleet whose steps
 are all done, is refused (exit `4`). Works on the box itself only, like
 `hobby create org`. Accepts `--json`, which needs `--recovery-key-out`, since
 the key never goes into JSON.
+
+### `hobby fleet invite [--expires 1h] [--no-vote] [--identity]`
+
+Run on the fleet's authority. Makes an invite for one box and prints its
+**join token** once. The token works once, and only until it expires: an
+hour by default, or what `--expires` says (minutes, hours or days, such as
+`30m` or `2d`, from 5 minutes to 7 days). The authority keeps only a hash of
+its secret, so a lost token is replaced by a new invite, never shown again.
+With `--out <file>` the token is written to that new file (mode `0600`)
+instead of the terminal. Move it to the new box as a file, never through a
+chat. `--no-vote` records that the box should never vote in the fleet's
+index (voting is not built yet). `--identity` lets a box that has an
+Organization join as the fleet's identity node; without it such a box is
+refused, and joining with an Organization needs a later identity phase, so
+it is refused for now either way. Works on the authority itself only.
+Accepts `--json`, which needs `--out`, since the token never goes into JSON.
+
+### `hobby fleet join --token-file <file> [--name <label>]`
+
+Run on a box installed with `./install.sh --fleet`, which puts tailscale and
+etcd on it. It brings the box onto the fleet's private network with the
+token, checks that the authority it reaches is the one the token names (its
+certificate must come from the fleet's certificate authority in the token),
+and gets the box's own certificates and the fleet's signed member list.
+`--name` is the label people see for the box; it defaults to the box's host
+name and must be unique in the fleet. It refuses a box that is already in a
+fleet, is a fleet's authority, or has an Organization (exit `4`). If the
+box's tailscale is logged in to another network, it refuses (exit `4`)
+rather than move it off; `--replace-tailnet` logs it out first.
+
+If the authority refuses the join (the label or a project name is taken,
+the invite expired or was used, among others), it lists every reason, takes
+the box off the network and undoes what the join wrote, and the invite is
+spent: ask for a new one. If a step fails for any other reason, it says which
+and exits non-zero, and `hobby fleet join --resume` carries on from that
+step with the same invite. After joining, `hobby create org` is refused on
+the box. Works on the box itself only. Accepts `--json`.
 
 ### `hobby fleet authority export --out <file>`
 
