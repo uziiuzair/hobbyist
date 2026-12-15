@@ -3411,8 +3411,9 @@ export const ROUTES: readonly RouteDef[] = [
     // POST /v1/fleet/init: make this box the authority of a new fleet
     // (docs/fleet/specs/2026-11-23-mesh-and-membership-design.md, F1).
     // Socket-only: it mints the keys every node of the fleet will trust, and
-    // the spec's Surface table keeps it off the network and off MCP. Only the
-    // CAs are built; the answer's `notBuilt` lists the steps still to come.
+    // the spec's Surface table keeps it off the network and off MCP. The CAs,
+    // Headscale, the mesh join and the single-voter etcd are built; the
+    // answer's `notBuilt` lists the steps still to come.
     method: 'POST',
     pattern: 'v1/fleet/init',
     access: { class: 'socket-only' },
@@ -3420,10 +3421,29 @@ export const ROUTES: readonly RouteDef[] = [
       const body = await readJsonBody(req)
       const name = isRecord(body) ? body['name'] : undefined
       const host = isRecord(body) ? body['host'] : undefined
-      if (typeof name !== 'string' || typeof host !== 'string') {
-        throw new HobbyError('usage', 'name and host are required', 'POST /v1/fleet/init expects { "name": string, "host": string }')
+      const tlsCert = isRecord(body) ? body['tlsCert'] : undefined
+      const tlsKey = isRecord(body) ? body['tlsKey'] : undefined
+      if (
+        typeof name !== 'string' ||
+        typeof host !== 'string' ||
+        (tlsCert !== undefined && typeof tlsCert !== 'string') ||
+        (tlsKey !== undefined && typeof tlsKey !== 'string')
+      ) {
+        throw new HobbyError(
+          'usage',
+          'name and host are required',
+          'POST /v1/fleet/init expects { "name": string, "host": string, "tlsCert"?: string, "tlsKey"?: string }'
+        )
       }
-      return { status: 201, body: await initFleet(ctx, { name, host }) }
+      return {
+        status: 201,
+        body: await initFleet(ctx, {
+          name,
+          host,
+          ...(tlsCert !== undefined ? { tlsCert } : {}),
+          ...(tlsKey !== undefined ? { tlsKey } : {}),
+        }),
+      }
     },
   },
   {

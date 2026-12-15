@@ -3356,32 +3356,55 @@ export async function cmdCreateOrg(io: Io, paths: Paths, positionals: string[], 
   return 0
 }
 
-// `hobby fleet init --name <fleet> --host <dns name>`: make this box the
-// authority of a new fleet (ADR 0024; F1 of
-// docs/fleet/specs/2026-11-23-mesh-and-membership-design.md). Run on the box
-// itself, over the unix socket. The daemon makes the two CAs and says which
-// steps are not built; this prints what was made and then exits 7 for the
-// rest, so a script can never take a half-made fleet for a working one.
+// `hobby fleet init --name <fleet> --host <dns name> [--tls-cert <file>
+// --tls-key <file>]`: make this box the authority of a new fleet (ADR 0024;
+// F1 of docs/fleet/specs/2026-11-23-mesh-and-membership-design.md). Run on
+// the box itself, over the unix socket. The daemon makes the CAs, starts
+// Headscale, brings the box onto the mesh and starts etcd as the only voter,
+// and says which steps are not built; this prints what was done and then
+// exits 7 for the rest, so a script can never take a half-made fleet for a
+// working one. Run again with the same name and host after a failure, it
+// carries on from the step that failed.
 export async function cmdFleetInit(io: Io, paths: Paths, positionals: string[], flags: Flags): Promise<number> {
-  const usage = 'usage: hobby fleet init --name <fleet> --host <dns name>'
+  const usage = 'usage: hobby fleet init --name <fleet> --host <dns name> [--tls-cert <file> --tls-key <file>]'
   const name = flags.name
   const host = flags.host
-  if (positionals.length > 0 || typeof name !== 'string' || typeof host !== 'string') {
+  const tlsCert = flags['tls-cert']
+  const tlsKey = flags['tls-key']
+  if (
+    positionals.length > 0 ||
+    typeof name !== 'string' ||
+    typeof host !== 'string' ||
+    (tlsCert !== undefined && typeof tlsCert !== 'string') ||
+    (tlsKey !== undefined && typeof tlsKey !== 'string')
+  ) {
     throw new UsageError(usage)
   }
-  const result = await fleetInitOverSocket(paths.socketPath, { name, host })
+  // The daemon reads the files, from its own working directory.
+  const result = await fleetInitOverSocket(paths.socketPath, {
+    name,
+    host,
+    ...(typeof tlsCert === 'string' ? { tlsCert: resolvePath(io.cwd, tlsCert) } : {}),
+    ...(typeof tlsKey === 'string' ? { tlsKey: resolvePath(io.cwd, tlsKey) } : {}),
+  })
   if (flags.json === true) {
     io.out(JSON.stringify(result))
   } else {
-    io.out(`I made the two certificate authorities for the fleet ${result.fleet.name}, in ${result.ca.dir}.`)
+    io.out(
+      result.resumed
+        ? `I carried on making the fleet ${result.fleet.name} from where it stopped.`
+        : `I made the two certificate authorities for the fleet ${result.fleet.name}, in ${result.ca.dir}.`
+    )
     io.out(`  fleet CA  sha256 ${result.ca.fleet.sha256}  valid until ${result.ca.fleet.notAfter.slice(0, 10)}`)
     io.out(`  peer CA   sha256 ${result.ca.peer.sha256}  valid until ${result.ca.peer.notAfter.slice(0, 10)}`)
     io.out('Their keys never leave this box. Keep it safe: every node of the fleet will trust them.')
+    io.out(
+      `Headscale answers at ${result.headscale.serverUrl}, with ${result.headscale.tls === 'acme' ? 'a certificate from its built-in ACME' : 'the certificate you gave me'}.`
+    )
+    io.out(`This box is on the mesh as ${result.mesh.hostname}, at ${result.mesh.ip}.`)
+    io.out(`etcd ${result.etcd.version} is running as the only voter at ${result.etcd.endpoint}, with authentication on.`)
   }
-  throw new NotBuiltError(
-    'fleet init',
-    `check that ${result.fleet.host} points here, start Headscale, bring this box onto the mesh, start etcd as the first voter and make the recovery key`
-  )
+  throw new NotBuiltError('fleet init', `check that ${result.fleet.host} points here, write the first fleet document and make the recovery key`)
 }
 
 // What `hobby add` will one day offer. Capabilities, not software: a person

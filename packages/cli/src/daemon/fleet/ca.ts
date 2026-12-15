@@ -77,6 +77,14 @@ interface ProfileRule {
   commonName: 'node' | typeof PEER_COMMON_NAME | typeof ROOT_COMMON_NAME
   // Whether the certificate names its holder's mesh IP.
   meshIp: boolean
+  // Whether it also names its holder's node id as a DNS name. Only the etcd
+  // server certificate does: the etcd3 client (gRPC) sends the host it dials
+  // as the TLS server name, Bun refuses an IP address there (`Setting the TLS
+  // ServerName to an IP address is not permitted`), so the client dials the
+  // mesh IP with `grpc.ssl_target_name_override` set to the node id, and the
+  // certificate has to carry that name (index-client.ts). The id resolves
+  // nowhere; it is only the name the certificate is checked against.
+  nodeIdName?: boolean
   usages: readonly Usage[]
 }
 
@@ -88,7 +96,7 @@ interface ProfileRule {
 export const PROFILES: Readonly<Record<LeafProfile, ProfileRule>> = {
   'node-client': { ca: 'fleet', commonName: 'node', meshIp: false, usages: ['clientAuth'] },
   listener: { ca: 'fleet', commonName: 'node', meshIp: true, usages: ['serverAuth'] },
-  'etcd-server': { ca: 'fleet', commonName: 'node', meshIp: true, usages: ['serverAuth', 'clientAuth'] },
+  'etcd-server': { ca: 'fleet', commonName: 'node', meshIp: true, nodeIdName: true, usages: ['serverAuth', 'clientAuth'] },
   'etcd-peer': { ca: 'peer', commonName: PEER_COMMON_NAME, meshIp: true, usages: ['serverAuth', 'clientAuth'] },
   root: { ca: 'fleet', commonName: ROOT_COMMON_NAME, meshIp: false, usages: ['clientAuth'] },
 }
@@ -218,7 +226,9 @@ export async function issueCertificate(
     await x509.AuthorityKeyIdentifierExtension.create(ca.certificate.publicKey),
   ]
   if (meshIp !== null) {
-    extensions.push(new x509.SubjectAlternativeNameExtension([{ type: 'ip', value: meshIp }]))
+    extensions.push(
+      new x509.SubjectAlternativeNameExtension([{ type: 'ip', value: meshIp }, ...(rule.nodeIdName === true ? [{ type: 'dns' as const, value: commonName }] : [])])
+    )
   }
   return x509.X509CertificateGenerator.create({
     serialNumber: randomSerial(),

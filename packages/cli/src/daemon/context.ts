@@ -47,6 +47,7 @@ import {
 import type { ProxyHealth } from './proxy-supervisor.js'
 import { allowlistOf, resolveProxyTarget } from './proxy-resolve.js'
 import { createTailnetDetector } from './tailnet.js'
+import type { FleetSystem } from './fleet/system.js'
 import { formatRetryDelay, redactWakeError, wakeRetryDelayMs } from './wake-backoff.js'
 
 // Every kind this daemon knows how to run. One list, built here, read by
@@ -89,6 +90,12 @@ export interface DaemonContext {
   // deterministic null with no binary executed, or set a fake. Returns the
   // box's MagicDNS name when a tailnet is up, null otherwise.
   detectTailnet?: () => Promise<string | null>
+  // What `hobby fleet init` drives outside the daemon: the service manager,
+  // Headscale's CLI, `tailscale up` and status, and the etcd client
+  // (fleet/system.ts). Production leaves it unset and gets
+  // defaultFleetSystem, the real ones; a test sets fakes, so the whole flow
+  // runs with no root and no binaries.
+  fleetSystem?: FleetSystem
   // Accounts, sessions and the org (ADR 0026), when this box has them.
   // Undefined on every box that never created an admin, which is every
   // install before Phase B and stays the default: such a box behaves exactly

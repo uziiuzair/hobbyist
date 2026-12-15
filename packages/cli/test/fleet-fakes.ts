@@ -1,0 +1,192 @@
+// A FleetSystem (packages/cli/src/daemon/fleet/system.ts) made of fakes, for
+// the fleet init tests: a service manager, Headscale, tailscaled and etcd
+// that keep just enough state to behave like the real ones, and record every
+// call in order in `events`. `failAt` makes one named call throw, once or
+// until cleared.
+
+import { X509Certificate } from 'node:crypto'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { FleetSystem } from '../src/daemon/fleet/system.js'
+import type { FleetService } from '../src/daemon/fleet/services.js'
+import type { IndexConnection, IndexStatus } from '../src/daemon/fleet/index-client.js'
+
+export const MESH_IP = '100.64.0.1'
+
+export interface FakeFleet {
+  system: FleetSystem
+  events: string[]
+  // Call names that throw: `services.restart:etcd`, `headscale.ping`,
+  // `tailscale.up`, `index.status`, `index.ensureAuthorityUsers`, ...
+  failAt: Set<string>
+  state: {
+    installed: Set<FleetService>
+    running: Set<FleetService>
+    users: { id: string; name: string }[]
+    keys: { key: string; userId: string; used: boolean }[]
+    // What `tailscale status --json` reports.
+    backend: 'NoState' | 'NeedsLogin' | 'Running'
+    meshIp: string
+    upExitsNonZero: boolean
+    etcd: { users: string[]; roles: string[]; authEnabled: boolean }
+    connections: { cn: string; endpoints: readonly string[] }[]
+  }
+  dir: string
+}
+
+// The common name of the client certificate a connection was opened with,
+// which is the etcd user it acts as.
+function commonName(certPem: string): string {
+  return /CN=([^,\n]+)/.exec(new X509Certificate(certPem).subject.replace(/\n/g, ','))?.[1] ?? ''
+}
+
+export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number | null } = {}): FakeFleet {
+  const dir = mkdtempSync(join(tmpdir(), 'hobby-fleet-sys-'))
+  const events: string[] = []
+  const failAt = new Set<string>()
+  const state: FakeFleet['state'] = {
+    installed: new Set<FleetService>(['headscale', 'etcd', 'tailscaled']),
+    running: new Set<FleetService>(),
+    users: [],
+    keys: [],
+    backend: 'NeedsLogin',
+    meshIp: MESH_IP,
+    upExitsNonZero: false,
+    etcd: { users: [], roles: ['root'], authEnabled: false },
+    connections: [],
+  }
+  const call = (name: string): void => {
+    events.push(name)
+    if (failAt.has(name)) throw new Error(`${name} failed (fake)`)
+  }
+  const status = (): string =>
+    JSON.stringify({
+      BackendState: state.backend,
+      Self: state.backend === 'Running' ? { DNSName: 'authority.', TailscaleIPs: [state.meshIp, 'fd7a:115c:a1e0::1'] } : { TailscaleIPs: [] },
+    })
+  const system: FleetSystem = {
+    platform: opts.platform ?? 'linux',
+    services: {
+      kind: 'systemd',
+      async installed(service) {
+        return state.installed.has(service)
+      },
+      async start(service) {
+        call(`services.start:${service}`)
+        state.running.add(service)
+      },
+      async restart(service) {
+        call(`services.restart:${service}`)
+        state.running.add(service)
+      },
+      async stop(service) {
+        call(`services.stop:${service}`)
+        state.running.delete(service)
+      },
+    },
+    headscale: {
+      async ping() {
+        call('headscale.ping')
+        if (!state.running.has('headscale')) throw new Error('connection refused')
+      },
+      async listUsers() {
+        call('headscale.listUsers')
+        return state.users.map((u) => ({ ...u }))
+      },
+      async createUser(name) {
+        call(`headscale.createUser:${name}`)
+        state.users.push({ id: String(state.users.length + 1), name })
+      },
+      async createPreAuthKey(userId, expiration) {
+        call(`headscale.createPreAuthKey:${userId}:${expiration}`)
+        const key = `hskey-${state.keys.length + 1}`
+        state.keys.push({ key, userId, used: false })
+        return key
+      },
+      async listNodes() {
+        call('headscale.listNodes')
+        return state.backend === 'Running'
+          ? [{ id: '1', name: 'authority', givenName: 'authority', ipAddresses: [state.meshIp], user: 'fleet' }]
+          : []
+      },
+    },
+    tailscale: {
+      async status() {
+        call('tailscale.status')
+        if (!state.running.has('tailscaled')) throw new Error('tailscaled is not running')
+        return status()
+      },
+      async up(args) {
+        call('tailscale.up')
+        events.push(`tailscale.up.args:${args.join(' ')}`)
+        const key = args[args.indexOf('--authkey') + 1]
+        const found = state.keys.find((k) => k.key === key && !k.used)
+        if (found !== undefined) {
+          found.used = true
+          state.backend = 'Running'
+        }
+        if (state.upExitsNonZero) throw new Error('backend error: authkey expired (stale, fake)')
+      },
+    },
+    openIndex(conn: IndexConnection) {
+      call('index.open')
+      state.connections.push({ cn: commonName(conn.certPem), endpoints: conn.endpoints })
+      const ensureRunning = (): void => {
+        if (!state.running.has('etcd')) throw new Error('connection refused')
+      }
+      return {
+        async status(): Promise<IndexStatus> {
+          call('index.status')
+          ensureRunning()
+          return { version: '3.6.17', leader: '42', memberId: '42', authEnabled: state.etcd.authEnabled }
+        },
+        async ensureAuthorityUsers() {
+          call('index.ensureAuthorityUsers')
+          ensureRunning()
+          const made: string[] = []
+          if (!state.etcd.roles.includes('authority')) {
+            state.etcd.roles.push('authority')
+            made.push('role authority')
+          }
+          for (const user of ['root', 'authority']) {
+            if (!state.etcd.users.includes(user)) {
+              state.etcd.users.push(user)
+              made.push(`user ${user}`)
+            }
+          }
+          if (!state.etcd.authEnabled) {
+            state.etcd.authEnabled = true
+            made.push('authentication')
+          }
+          return made
+        },
+        async countKeys(prefix) {
+          call(`index.countKeys:${prefix}`)
+          ensureRunning()
+          return 0
+        },
+        close() {
+          events.push('index.close')
+        },
+      }
+    },
+    headscaleConfigPath: join(dir, 'etc-headscale', 'config.yaml'),
+    headscaleTlsDir: join(dir, 'etc-headscale', 'tls'),
+    headscaleGroupId: () => (opts.groupId === undefined ? (process.getgid?.() ?? 0) : opts.groupId),
+    timing: { pollMs: 0, headscaleReadyMs: 0, meshReadyMs: 0, etcdReadyMs: 0 },
+    sleep: async () => {},
+  }
+  return { system, events, failAt, state, dir }
+}
+
+// The events that change something, without the reads and closes.
+export function actions(events: readonly string[]): string[] {
+  return events.filter(
+    (e) =>
+      e.startsWith('services.') ||
+      e.startsWith('headscale.create') ||
+      e === 'tailscale.up' ||
+      e === 'index.ensureAuthorityUsers'
+  )
+}

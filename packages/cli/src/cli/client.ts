@@ -790,15 +790,22 @@ export function setAdminRoleOverSocket(
 // docs/fleet/specs/2026-11-23-mesh-and-membership-design.md).
 export interface FleetInitResponse {
   fleet: { name: string; host: string; createdAt: string }
+  resumed: boolean
   ca: {
     dir: string
     fleet: { subject: string; sha256: string; notAfter: string }
     peer: { subject: string; sha256: string; notAfter: string }
     peerRevocationList: { number: number; revoked: number }
   }
+  headscale: { serverUrl: string; tls: 'acme' | 'files'; user: string }
+  mesh: { ip: string; hostname: string; headscaleNodeId: string | null }
+  etcd: { endpoint: string; version: string; memberId: string; authEnabled: boolean; made: string[] }
   notBuilt: string[]
 }
 
-export function fleetInitOverSocket(socketPath: string, input: { name: string; host: string }): Promise<FleetInitResponse> {
+export function fleetInitOverSocket(
+  socketPath: string,
+  input: { name: string; host: string; tlsCert?: string; tlsKey?: string }
+): Promise<FleetInitResponse> {
   return call(createClient(socketPath), 'POST', '/v1/fleet/init', input)
 }
