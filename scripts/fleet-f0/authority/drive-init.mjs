@@ -10,8 +10,13 @@
 // with their EnvironmentFile=, RuntimeDirectory= and StateDirectory=. So the
 // config files the daemon writes are the ones the services read.
 //
-//   bun drive-init.mjs init <name> <host> <tls cert> <tls key>   prints the result as JSON
+//   bun drive-init.mjs init <name> <host> <tls cert> <tls key>   prints the result as JSON; the
+//                                                                recovery key goes to /work/recovery.key
 //   bun drive-init.mjs check <user cert name>                    etcd status and a read as that user
+//   bun drive-init.mjs document                                  the fleet document from etcd, verified,
+//                                                                and a forged one refused
+//   bun drive-init.mjs export <out>                              hobby fleet authority export, as JSON
+//   bun drive-init.mjs start|stop <service>                      a service from its unit (hobby, etcd, ...)
 
 import { spawn, execFileSync } from 'node:child_process'
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync, chownSync, chmodSync } from 'node:fs'
@@ -22,12 +27,19 @@ const { initFleet, certPaths } = await import(`${DIST}/init.js`)
 const { defaultFleetSystem } = await import(`${DIST}/system.js`)
 const { fleetLayout } = await import(`${DIST}/etcd-config.js`)
 const { openIndexAdmin, INDEX_PREFIX } = await import(`${DIST}/index-client.js`)
+const { exportAuthority } = await import(`${DIST}/export.js`)
+const { generateRecoveryKey, recoveryKeyFile } = await import(`${DIST}/recovery.js`)
+const { FLEET_DOCUMENT_KEY, signFleetDocument, verifyFleetDocument } = await import(`${DIST}/document.js`)
+const { createCa } = await import(`${DIST}/ca.js`)
 const { resolvePaths } = await import('/repo/packages/core/dist/src/index.js')
 
 const UNITS = {
   headscale: ['/etc/systemd/system/headscale.service', '/usr/lib/systemd/system/headscale.service', '/lib/systemd/system/headscale.service'],
   tailscaled: ['/etc/systemd/system/tailscaled.service', '/usr/lib/systemd/system/tailscaled.service'],
   etcd: ['/etc/systemd/system/hobby-etcd.service'],
+  // The daemon's own unit, as install.sh --fleet-authority wrote it, with
+  // HOBBY_FLEET_ROLE=authority.
+  hobby: ['/etc/systemd/system/hobby.service'],
 }
 const LOGS = process.env.SERVICE_LOGS ?? '/work/logs'
 const PIDS = '/run/hobby-test'
@@ -195,7 +207,11 @@ if (command === 'init') {
     fleetSystem: { ...defaultFleetSystem('linux'), services: unitServiceManager },
   }
   try {
-    const result = await initFleet(ctx, { name, host, tlsCert, tlsKey })
+    // What `hobby fleet init` does in the CLI: the key pair here, only the
+    // public half to initFleet.
+    const key = await generateRecoveryKey()
+    const result = await initFleet(ctx, { name, host, tlsCert, tlsKey, recoveryRecipient: key.recipient })
+    if (result.recoveryKey.made) writeFileSync('/work/recovery.key', recoveryKeyFile(key, name), { mode: 0o600 })
     process.stdout.write(`${JSON.stringify(result)}\n`)
     process.exit(0)
   } catch (err) {
@@ -229,5 +245,59 @@ if (command === 'check') {
   }
 }
 
-process.stderr.write('usage: drive-init.mjs init <name> <host> <cert> <key> | check <cert name>\n')
+if (command === 'document') {
+  const layout = fleetLayout(paths.fleetDir)
+  const record = JSON.parse(readFileSync(layout.authorityRecord, 'utf8'))
+  const fleetCa = readFileSync(join(paths.fleetCaDir, 'fleet-ca.crt'), 'utf8')
+  const files = certPaths(layout, 'node-client')
+  const admin = openIndexAdmin({
+    endpoints: [`https://${record.meshIp}:2379`],
+    serverName: 'authority',
+    caPem: fleetCa,
+    certPem: readFileSync(files.cert, 'utf8'),
+    keyPem: readFileSync(files.key, 'utf8'),
+  })
+  try {
+    const jwt = await admin.getKey(FLEET_DOCUMENT_KEY)
+    const verdict = await verifyFleetDocument(jwt ?? '', { fleetCa, fleetId: record.fleetId })
+    const local = JSON.parse(readFileSync(layout.document, 'utf8')).jwt
+    // A document signed by a CA of the same name that is not this fleet's.
+    const stranger = await createCa('fleet', record.name)
+    const forged = await verifyFleetDocument(await signFleetDocument(stranger, { ...verdict.verified.document, epoch: 99 }), { fleetCa, fleetId: record.fleetId })
+    process.stdout.write(
+      `${JSON.stringify({
+        accepted: verdict.accepted,
+        sameAsLocal: jwt === local,
+        epoch: verdict.verified?.document.epoch,
+        members: verdict.verified?.document.members.map((m) => `${m.id}:${m.role}:${m.meshAddress}`),
+        etcdClusterId: verdict.verified?.document.etcdClusterId,
+        forged: forged.accepted ? 'accepted' : forged.reason,
+      })}\n`
+    )
+    process.exit(0)
+  } finally {
+    admin.close()
+  }
+}
+
+if (command === 'export') {
+  const [out] = args
+  const ctx = { paths, fleetSystem: { ...defaultFleetSystem('linux'), services: unitServiceManager } }
+  try {
+    process.stdout.write(`${JSON.stringify(await exportAuthority(ctx, { out }))}\n`)
+    process.exit(0)
+  } catch (err) {
+    process.stdout.write(`${JSON.stringify({ error: { code: err.code, message: err.message } })}\n`)
+    process.exit(3)
+  }
+}
+
+if (command === 'start' || command === 'stop') {
+  const [service] = args
+  if (command === 'start') await unitServiceManager.start(service)
+  else await unitServiceManager.stop(service)
+  process.exit(0)
+}
+
+process.stderr.write('usage: drive-init.mjs init <name> <host> <cert> <key> | check <cert name> | export <out> | start|stop <service>\n')
 process.exit(2)

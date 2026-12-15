@@ -17,6 +17,14 @@
 #      /hobby/v1/, the authority's node in Headscale with the mesh IP etcd
 #      listens on, a second init refused, and a failure part way carried on
 #      by a second run
+#   4. F1c: the fleet document in etcd, verified and a forged one refused;
+#      the recovery key kept off the box; `hobby fleet authority export`
+#      opened by the `age` command with that key, holding an etcd snapshot
+#      that restores into a working etcd and a Headscale database copy with
+#      the authority in it; then the daemon started from the hobby.service
+#      install.sh wrote, in authority mode on a box with no Docker: no proxy
+#      or API ports, `hobby new` refused, and the fleet listener on the mesh
+#      IP answering the authority's client certificate and refusing others
 #
 # systemd does not run in a plain container, so drive-init.mjs stands in for
 # it: it reads the unit files install.sh and the packages put on disk and
@@ -54,10 +62,14 @@ docker run -d --name "$C" --hostname authority --network "$NET" \
   "$UBUNTU_IMAGE" sleep infinity >/dev/null
 in_c() { docker exec "$C" bash -c "$1"; }
 
-in_c 'export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq curl ca-certificates unzip iptables >/dev/null' \
+in_c 'export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq curl ca-certificates unzip iptables age sqlite3 >/dev/null' \
   || { fail "apt-get in the container"; summary; exit 1; }
 in_c "cp /work/pki/hs-ca.crt /usr/local/share/ca-certificates/hobby-test-hs-ca.crt && update-ca-certificates >/dev/null 2>&1 && echo '127.0.0.1 $FLEET_HOST' >> /etc/hosts"
-in_c "set -e; a=\$(uname -m); case \$a in x86_64) b=x64;; aarch64) b=aarch64;; esac
+# Bun from the oven/bun image when it is here already, else from GitHub.
+if docker image inspect "oven/bun:$BUN_VERSION" >/dev/null 2>&1; then
+  docker run --rm --entrypoint cat "oven/bun:$BUN_VERSION" /usr/local/bin/bun > "$WORK/bun" && in_c "install -m 0755 /work/bun /usr/local/bin/bun && rm /work/bun"
+fi
+in_c "command -v bun >/dev/null" || in_c "set -e; a=\$(uname -m); case \$a in x86_64) b=x64;; aarch64) b=aarch64;; esac
   curl -fsSL -o /tmp/bun.zip https://github.com/oven-sh/bun/releases/download/bun-v$BUN_VERSION/bun-linux-\$b.zip
   unzip -q -o /tmp/bun.zip -d /tmp && install -m 0755 /tmp/bun-linux-\$b/bun /usr/local/bin/bun" \
   || { fail "installing bun $BUN_VERSION in the container"; summary; exit 1; }
@@ -137,7 +149,7 @@ expect_ok "the authority writes under /hobby/v1/"    as node-client put /hobby/v
 expect_refused "the authority cannot write outside it" as node-client put /elsewhere x
 expect_refused "the authority cannot add a user"      as node-client user add mallory --no-password
 expect_refused "the listener certificate is no etcd user" as listener get /hobby/v1/probe
-expect_ok "the daemon's client reads as authority"  in_c "$DRIVE check node-client | grep -q '\"keys\":1'"
+expect_ok "the daemon's client reads as authority (the probe and the fleet document)"  in_c "$DRIVE check node-client | grep -q '\"keys\":2'"
 expect_ok "the peer port takes only the peer CA"    in_c "! curl -s --http1.1 --max-time 3 --cacert /root/.hobby/fleet/authority/ca/peer-ca.crt --cert $CERTS/root.crt --key $CERTS/root.key https://$MESH_IP:2380/members"
 expect_ok "and answers the voter certificate"       in_c "curl -sS --http1.1 --max-time 3 --cacert /root/.hobby/fleet/authority/ca/peer-ca.crt --cert $CERTS/etcd-peer.crt --key $CERTS/etcd-peer.key https://$MESH_IP:2380/members 2>&1 | tee /work/members.txt | grep -q authority || { cat /work/members.txt; exit 1; }"
 
@@ -149,6 +161,67 @@ expect_ok "its pre-auth key was single-use and is spent" in_c "headscale preauth
 hdr "a second init on a finished authority"
 again="$(in_c "$DRIVE init acme $FLEET_HOST /work/pki/hs.crt /work/pki/hs.key" 2>/dev/null || true)"
 if printf '%s' "$again" | grep -q 'every step of making it is done'; then pass "refused, nothing changed"; else fail "not refused: $again"; fi
+
+hdr "the fleet document"
+doc="$(in_c "$DRIVE document" 2>&1 || true)"
+printf '%s\n' "$doc" > "$WORK/document.json"
+if python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["accepted"] and d["sameAsLocal"] and d["epoch"]==1 and d["members"]==["authority:authority:"+sys.argv[2]] and d["forged"]=="signature", d' "$WORK/document.json" "$MESH_IP" 2>/dev/null; then
+  pass "/hobby/v1/fleet verifies against the fleet CA: epoch 1, the authority its only member, the same as document.json, and a forged one refused :: $(cat "$WORK/document.json")"
+else
+  fail "the fleet document :: $doc"
+fi
+CLUSTER_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["etcdClusterId"])' "$WORK/document.json" 2>/dev/null || echo none)"
+expect_ok "the document's etcdClusterId is etcd's cluster id ($CLUSTER_ID)" in_c "$ECTL --cert $CERTS/root.crt --key $CERTS/root.key endpoint status -w json | grep -q '\"cluster_id\":$CLUSTER_ID[,}]'"
+
+hdr "the recovery key and the export"
+expect_ok "the recovery key file is 0600 and holds one age identity" in_c "[ \$(stat -c %a /work/recovery.key) = 600 ] && grep -c '^AGE-SECRET-KEY-1' /work/recovery.key | grep -qx 1"
+expect_refused "no AGE-SECRET-KEY anywhere on the authority's state" in_c "grep -rl AGE-SECRET-KEY /root/.hobby /etc/headscale /var/lib/headscale"
+expect_ok "fleet.json keeps only the public half" in_c "grep -q '\"recoveryRecipient\": \"age1' /root/.hobby/fleet/authority/fleet.json"
+exp="$(in_c "$DRIVE export /work/acme.tar.age" 2>&1 || true)"
+if printf '%s' "$exp" | grep -q '"out":"/work/acme.tar.age"'; then pass "hobby fleet authority export :: $(printf '%s' "$exp" | cut -c1-160)"; else fail "export :: $exp"; fi
+expect_ok "the export is 0600 and an age file" in_c "[ \$(stat -c %a /work/acme.tar.age) = 600 ] && head -c 21 /work/acme.tar.age | grep -q 'age-encryption.org/v1'"
+expect_refused "nothing in it is readable without the key" in_c "grep -a -q 'PRIVATE KEY' /work/acme.tar.age"
+expect_ok "the age command opens it with the recovery key" in_c "rm -rf /tmp/restore && mkdir /tmp/restore && age -d -i /work/recovery.key /work/acme.tar.age | tar -x -C /tmp/restore"
+expect_ok "it holds both CA keys, the certificates, the document and the manifest" in_c "cd /tmp/restore && for f in manifest.json authority/ca/fleet-ca.key authority/ca/peer-ca.key authority/ca/peer-ca.crl authority/fleet.json certs/root.key document.json headscale/noise_private.key headscale/config.yaml tailscale/tailscaled.state etcd/snapshot.db; do [ -s \$f ] || { echo missing \$f; exit 1; }; done && cmp authority/ca/fleet-ca.key /root/.hobby/fleet/authority/ca/fleet-ca.key"
+expect_ok "every file matches the manifest's sha256" in_c "cd /tmp/restore && bun -e 'const m=JSON.parse(require(\"fs\").readFileSync(\"manifest.json\",\"utf8\"));for(const f of m.files){const h=new Bun.CryptoHasher(\"sha256\").update(require(\"fs\").readFileSync(f.path)).digest(\"hex\");if(h!==f.sha256){console.log(\"bad\",f.path);process.exit(1)}}'"
+expect_ok "the Headscale copy lists the authority's node" in_c "sqlite3 /tmp/restore/headscale/db.sqlite 'select given_name from nodes' | grep -qx authority"
+expect_ok "the etcd snapshot passes etcdutl's check" in_c "etcdutl snapshot status /tmp/restore/etcd/snapshot.db -w table"
+RESTORE_PORT=23799
+expect_ok "the snapshot restores into an etcd that serves the fleet document" in_c "set -e; rm -rf /tmp/etcd-restored
+  etcdutl snapshot restore /tmp/restore/etcd/snapshot.db --data-dir /tmp/etcd-restored --name restored --initial-cluster restored=http://127.0.0.1:23800 --initial-advertise-peer-urls http://127.0.0.1:23800 >/dev/null 2>&1
+  cd /tmp/restore; nohup etcd --name restored --data-dir /tmp/etcd-restored --listen-client-urls https://$MESH_IP:$RESTORE_PORT --advertise-client-urls https://$MESH_IP:$RESTORE_PORT --listen-peer-urls http://127.0.0.1:23800 --initial-advertise-peer-urls http://127.0.0.1:23800 --initial-cluster restored=http://127.0.0.1:23800 --cert-file certs/etcd-server.crt --key-file certs/etcd-server.key --trusted-ca-file authority/ca/fleet-ca.crt --client-cert-auth > /work/logs/etcd-restored.log 2>&1 &
+  echo \$! > /run/hobby-test/etcd-restored.pid
+  for i in \$(seq 1 30); do etcdctl --endpoints https://$MESH_IP:$RESTORE_PORT --cacert authority/ca/fleet-ca.crt --cert certs/root.crt --key certs/root.key get /hobby/v1/fleet --print-value-only 2>/dev/null > /tmp/restored.jwt && [ -s /tmp/restored.jwt ] && break; sleep 1; done
+  [ \"\$(tr -d '\n' < /tmp/restored.jwt)\" = \"\$(bun -e 'console.log(JSON.parse(require(\"fs\").readFileSync(\"/root/.hobby/fleet/document.json\",\"utf8\")).jwt)')\" ]
+  kill \$(cat /run/hobby-test/etcd-restored.pid)"
+expect_ok "an export over an existing file is refused" in_c "$DRIVE export /work/acme.tar.age | grep -q 'already exists'"
+
+hdr "authority mode: the daemon from hobby.service, on a box with no Docker"
+expect_refused "there is no docker on this box" in_c "command -v docker"
+expect_ok "hobby.service sets HOBBY_FLEET_ROLE=authority" in_c "grep -qx 'Environment=HOBBY_FLEET_ROLE=authority' /etc/systemd/system/hobby.service"
+in_c "printf '#!/bin/sh\nexec bun /repo/packages/cli/bin/hobby.js \"\$@\"\n' > /usr/local/bin/hobby && chmod 755 /usr/local/bin/hobby"
+in_c "$DRIVE start hobby"
+if in_c "for i in \$(seq 1 40); do grep -q 'authority mode, the fleet listener answers at https://$MESH_IP:7438' /work/logs/hobby.log && exit 0; sleep 0.5; done; exit 1"; then
+  pass "the daemon started in authority mode with the fleet listener at https://$MESH_IP:7438"
+else
+  fail "the daemon in authority mode :: $(in_c 'tail -n 15 /work/logs/hobby.log' 2>&1 | tr '\n' ' ')"
+fi
+expect_ok "the control socket answers" in_c "curl -sf --unix-socket /root/.hobby/hobby.sock http://hobby/v1/health"
+expect_ok "hobby new is refused: an authority holds no projects" in_c "HOBBY_HOME=/root/.hobby hobby new shop 2>&1 | grep -q 'an authority holds no projects'"
+for port in 5432 7432 7433 7434; do
+  expect_refused "nothing listens on $port (no proxy, API, router or queue endpoint)" in_c "exec 3<>/dev/tcp/127.0.0.1/$port"
+done
+FL="https://$MESH_IP:7438/v1/fleet/health"
+CURL="curl -sS --max-time 5 --cacert /root/.hobby/fleet/authority/ca/fleet-ca.crt -o /tmp/fl.json -w %{http_code}"
+expect_ok "the listener answers the authority's client certificate" in_c "c=\$($CURL --cert $CERTS/node-client.crt --key $CERTS/node-client.key $FL); echo \$c \$(cat /tmp/fl.json); [ \$c = 200 ] && grep -q '\"caller\":\"authority\"' /tmp/fl.json"
+expect_ok "and refuses the root certificate (not a member's) with 403" in_c "[ \$($CURL --cert $CERTS/root.crt --key $CERTS/root.key $FL) = 403 ]"
+expect_ok "and the listener certificate (serverAuth only) with 403" in_c "[ \$($CURL --cert $CERTS/listener.crt --key $CERTS/listener.key $FL) = 403 ]"
+expect_ok "and the etcd server certificate (clientAuth, but not listed) with 403" in_c "[ \$($CURL --cert $CERTS/etcd-server.crt --key $CERTS/etcd-server.key $FL) = 403 ]"
+expect_ok "and a certificate from another CA with 403" in_c "[ \$($CURL --cert /work/pki/hs.crt --key /work/pki/hs.key $FL) = 403 ]"
+expect_ok "and no certificate with 401" in_c "[ \$($CURL $FL) = 401 ]"
+expect_refused "the listener is on the mesh address only" in_c "exec 3<>/dev/tcp/127.0.0.1/7438"
+log "the daemon's log:"; in_c "tail -n 25 /work/logs/hobby.log" | sed "s/^/    /"
+in_c "$DRIVE stop hobby"
 
 in_c 'kill $(cat /run/hobby-test/*.pid) 2>/dev/null || true'
 summary
