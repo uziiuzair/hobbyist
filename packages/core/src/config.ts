@@ -42,6 +42,13 @@ export interface Paths {
   // The per-install secret Better Auth signs and encrypts with. Losing it
   // while identity.db survives is refused at start, never repaired.
   identitySecretPath: string
+  // Everything about this box's place in a fleet (ADR 0024). Absent on a box
+  // that never joined or made one, which is how a solo box is told apart.
+  fleetDir: string
+  // The authority's two CAs, their keys and the peer revocation list
+  // (docs/fleet/specs/2026-11-23-mesh-and-membership-design.md, F1). Only
+  // the authority has this directory.
+  fleetCaDir: string
   // The resource's own directory, holding whichever parts its kind uses.
   resourceDir(project: string, resource: string): string
   resourcePath(project: string, resource: string, part: ResourcePart): string
@@ -59,6 +66,8 @@ export function resolvePaths(env: NodeJS.ProcessEnv = process.env): Paths {
     boxConfigPath: join(home, 'config.json'),
     identityDbPath: join(home, 'identity.db'),
     identitySecretPath: join(home, 'identity.secret'),
+    fleetDir: join(home, 'fleet'),
+    fleetCaDir: join(home, 'fleet', 'authority', 'ca'),
     resourceDir(project: string, resource: string): string {
       return join(projectsDir, project, resource)
     },
