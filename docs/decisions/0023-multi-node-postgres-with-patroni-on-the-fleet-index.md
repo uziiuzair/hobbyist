@@ -1,6 +1,9 @@
 # 0023. Multi-node Postgres with Patroni on the fleet index
 
-Status: PROPOSED
+Status: ACCEPTED on 2026-12-15 for the `staging` branch, with the draft's defaults
+        (failsafe on, `sync` the default mode, no rewind, asides kept until
+        `hobby delete`). Not on `main` yet. The compromised-voter decision in
+        Security must be settled by the owner before replication is built
 Date:   2026-12-09, rewritten 2026-12-14 around Patroni
 
 This replaces the ADR 0023 drafted on PR #225 (a standby pair), which was

@@ -55,17 +55,19 @@ with `network: host`.
 
 **Ports 80 and 443 reachable.** Certificate issuance needs them.
 
-## Known gaps
+## Where certificates live
 
-<p class="state state--failed">certificates are not persisted</p>
+Caddy's certificate store is `$HOBBY_HOME/caddy/data` on the host, mounted
+into the container at `/data`. Removing or replacing the `hobby-caddy`
+container keeps every certificate, so it does not count against Let's
+Encrypt's rate limits again. A `hobby-caddy` container created by a daemon
+older than this mount keeps its own store until it is next replaced; that one
+replacement issues afresh, and none after it do.
 
-The Caddy container is created with no volume, so replacing it re-issues every
-certificate it holds. On a busy box that runs into Let's Encrypt rate limits.
-Avoid recreating the container casually until this is fixed.
+## Worth knowing
 
-The other gap is not a defect but is worth knowing: on-demand TLS is asked for
-rather than assumed, so a hostname Hobbyist does not recognise does not get a
-certificate issued on its behalf.
+On-demand TLS is asked for rather than assumed, so a hostname Hobbyist does
+not recognise does not get a certificate issued on its behalf.
 
 ## The alternative
 

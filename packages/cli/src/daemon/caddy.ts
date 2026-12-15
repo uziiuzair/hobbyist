@@ -22,7 +22,7 @@
 // hand-edit.
 
 import { mkdir, writeFile } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { dirname, join } from 'node:path'
 import { HobbyError, type ComputeRuntime } from '@hobby.sh/core'
 import { waitForHttpReachable } from './preflight.js'
 
@@ -30,6 +30,11 @@ const CADDY_CONTAINER_NAME = 'hobby-caddy'
 // Where the image's own default Caddyfile lives, and therefore where the
 // bootstrap file below is bind-mounted so `caddy run` reads ours instead.
 const CADDY_CONFIG_PATH = '/etc/caddy/Caddyfile'
+// The caddy image sets XDG_DATA_HOME=/data, so its certificate store (ACME
+// account, issued certificates, OCSP staples) lives under /data/caddy. A
+// directory under HOBBY_HOME is bind-mounted here so that store outlives the
+// container (issue #18).
+const CADDY_DATA_PATH = '/data'
 export const CADDY_IMAGE = 'caddy:2-alpine'
 const CADDY_SERVER_NAME = 'hobby'
 const FALLBACK_ROUTE_ID = 'hobby-fallback'
@@ -114,6 +119,19 @@ export interface CreateCaddyManagerOptions {
   // never answers. Optional only so the unit tests, whose fake runtime
   // mounts nothing, can leave it out; startDaemon always passes it.
   caddyfilePath?: string
+  // A directory under HOBBY_HOME bind-mounted over the image's /data, which
+  // is where Caddy keeps its certificate store (issue #18). Without it the
+  // store lived in the container's own layer, so replacing the container
+  // re-issued every certificate, and a few replacements in a week could hit
+  // Let's Encrypt's rate limits and leave every app without HTTPS. Optional
+  // for the same reason as caddyfilePath; startDaemon always passes it.
+  dataPath?: string
+}
+
+// Where the daemon keeps Caddy's two host-side files, both under HOBBY_HOME
+// so they move, back up and get deleted with the rest of the box's state.
+export function caddyHostPaths(home: string): { caddyfilePath: string; dataPath: string } {
+  return { caddyfilePath: join(home, 'caddy', 'Caddyfile'), dataPath: join(home, 'caddy', 'data') }
 }
 
 // Caddy reads its admin address from the config it is running, so the
@@ -263,6 +281,16 @@ export function createCaddyManager(runtime: ComputeRuntime, opts: CreateCaddyMan
         await mkdir(dirname(opts.caddyfilePath), { recursive: true })
         await writeFile(opts.caddyfilePath, renderBootstrapCaddyfile(admin.host, admin.port), 'utf8')
         binds.push({ host: opts.caddyfilePath, container: CADDY_CONFIG_PATH })
+      }
+      // Created here rather than left to docker, which would create a
+      // missing bind source itself but owned by root. A hobby-caddy
+      // container made before this mount existed keeps its own store until
+      // it is next replaced, since ensureCreated leaves an existing
+      // container as it is; the replacement after that is the last one that
+      // issues afresh.
+      if (opts.dataPath !== undefined) {
+        await mkdir(opts.dataPath, { recursive: true })
+        binds.push({ host: opts.dataPath, container: CADDY_DATA_PATH })
       }
       await runtime.ensureCreated({
         name: CADDY_CONTAINER_NAME,

@@ -1,6 +1,6 @@
 # Multi-node Postgres with Patroni: design
 
-Status: PROPOSED (ADR 0023, pending approval)
+Status: ACCEPTED (ADR 0023, accepted 2026-12-15 for `staging`, with the defaults the ADR lists)
 Date:   2026-12-09, rewritten 2026-12-14 around Patroni
 
 **Nothing in this document is built.** Every command, key, route, setting

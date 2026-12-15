@@ -127,6 +127,46 @@ function forwardableHeaders(req: IncomingMessage): Record<string, string | strin
     }
     out[name] = value
   }
+  return withForwardingHeaders(out, req.socket.remoteAddress)
+}
+
+function isLoopbackAddress(address: string): boolean {
+  return address === '::1' || address.startsWith('127.')
+}
+
+// X-Forwarded-For and X-Forwarded-Proto, as every reverse proxy sets them
+// (issue #69). With Caddy off nothing else would, and an app could not tell
+// its client's address or scheme.
+//
+// X-Forwarded-For is appended to, never replaced: the chain's last element is
+// the hop this router actually received the request from, which is the
+// reading `throttleKey` (packages/cli/src/daemon/studio/routes.ts) depends
+// on. Behind Caddy that makes it `<client>, 127.0.0.1`; an app wanting the
+// client takes the element before its trusted hops, as with any proxy.
+//
+// X-Forwarded-Proto is kept only from a loopback peer, which is Caddy (the
+// router binds loopback, see startHttpRouter) and the only caller that
+// terminated TLS. From anything else it is this hop's own scheme, plain
+// http, so a client cannot claim it arrived over https.
+export function withForwardingHeaders(
+  headers: Record<string, string | string[] | undefined>,
+  remoteAddress: string | undefined
+): Record<string, string | string[]> {
+  const out: Record<string, string | string[]> = {}
+  for (const [name, value] of Object.entries(headers)) {
+    if (value !== undefined) out[name] = value
+  }
+  const peer = (remoteAddress ?? '').replace(/^::ffff:/, '')
+  const prior = out['x-forwarded-for']
+  const chain = Array.isArray(prior) ? prior.join(', ') : prior
+  if (peer.length > 0) {
+    out['x-forwarded-for'] = chain === undefined || chain.trim().length === 0 ? peer : `${chain}, ${peer}`
+  }
+  const proto = out['x-forwarded-proto']
+  const trusted = isLoopbackAddress(peer) && typeof proto === 'string' && proto.length > 0
+  if (!trusted) {
+    out['x-forwarded-proto'] = 'http'
+  }
   return out
 }
 
@@ -490,8 +530,7 @@ export function createHttpRouter(deps: HttpProxyDeps, opts: HttpRouterOptions = 
 
       upstream.on('connect', () => {
         const lines = [`${req.method ?? 'GET'} ${req.url ?? '/'} HTTP/${req.httpVersion}`]
-        for (const [name, value] of Object.entries(req.headers)) {
-          if (value === undefined) continue
+        for (const [name, value] of Object.entries(withForwardingHeaders(req.headers, req.socket.remoteAddress))) {
           for (const single of Array.isArray(value) ? value : [value]) {
             lines.push(`${name}: ${single}`)
           }

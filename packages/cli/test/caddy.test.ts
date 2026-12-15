@@ -5,7 +5,7 @@
 
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -13,6 +13,7 @@ import { test } from 'node:test'
 import { createFakeRuntime, HobbyError, openStore, resolvePaths, type ComputeRuntime, type HobbyConfig, type Store } from '@hobby.sh/core'
 import { ActivityTracker } from '@hobby.sh/proxy'
 import {
+  caddyHostPaths,
   createCaddyManager,
   createDefaultKindRegistry,
   startDaemon,
@@ -547,6 +548,34 @@ test('ensureRunning writes a bootstrap Caddyfile with the configured admin addre
   assert.equal(readFileSync(caddyfilePath, 'utf8'), '{\n\tadmin 127.0.0.1:16520\n}\n')
   const spec = runtime._specs.get('hobby-caddy')
   assert.deepEqual(spec?.binds, [{ host: caddyfilePath, container: '/etc/caddy/Caddyfile' }])
+  rmSync(home, { recursive: true, force: true })
+})
+
+// --- the certificate store survives container replacement (issue #18) -----
+
+test("ensureRunning mounts a directory under HOBBY_HOME over caddy's /data, so certificates outlive the container", async () => {
+  const runtime = createFakeRuntime()
+  const fetchFn = (async () => new Response('{}', { status: 200 })) as typeof fetch
+  const home = mkdtempSync(join(tmpdir(), 'hobby-caddy-home-'))
+  const paths = caddyHostPaths(home)
+  assert.equal(paths.caddyfilePath, join(home, 'caddy', 'Caddyfile'))
+  assert.equal(paths.dataPath, join(home, 'caddy', 'data'))
+  const manager = createCaddyManager(runtime, { adminPort: 16520, fetchFn, ...paths })
+
+  await manager.ensureRunning()
+
+  assert.ok(statSync(paths.dataPath).isDirectory(), 'the data directory exists before docker binds it')
+  const spec = runtime._specs.get('hobby-caddy')
+  assert.deepEqual(spec?.binds, [
+    { host: paths.caddyfilePath, container: '/etc/caddy/Caddyfile' },
+    { host: paths.dataPath, container: '/data' },
+  ])
+
+  // Replacing the container (docker rm, then the next daemon start) creates
+  // it again with the same bind, which is what keeps the ACME store.
+  await runtime.remove('hobby-caddy')
+  await manager.ensureRunning()
+  assert.deepEqual(runtime._specs.get('hobby-caddy')?.binds?.[1], { host: paths.dataPath, container: '/data' })
   rmSync(home, { recursive: true, force: true })
 })
 

@@ -1,8 +1,8 @@
 # 0024. A fleet of whole boxes, joined by a mesh and a shared index
 
-Status: PROPOSED
+Status: ACCEPTED on 2026-12-15 by the owner (verbal go-ahead, relayed by Fahed), for the `staging` branch. Not on `main` yet
 Date:   2026-11-23, revised 2026-12-09 after review on PR #230 and the local
-        F0 run
+        F0 run, and 2026-12-15 to name the open-source tools it uses
 
 This ADR lands after PR #231. It depends on ADR 0025 (Hobbyist is the
 infrastructure a business runs on, which supersedes ADR 0007) and ADR 0026
@@ -61,7 +61,10 @@ the first etcd voter. It is the box `hobby fleet init` runs on, it must have a
 public address and a DNS name the operator controls, and it runs the daemon in
 authority mode: no proxy, no Caddy and no containers. Headscale runs on the
 authority only, and etcd on the authority and on data nodes that vote, both
-as pinned, checksum-verified binaries the daemon supervises. Putting these on a box with no projects means the box
+as pinned, checksum-verified binaries run as system services the installer
+writes (systemd units on Linux, launchd daemons on macOS). The daemon
+supervises neither: it writes their configuration and asks the service
+manager to restart them. Putting these on a box with no projects means the box
 whose loss stops joins and signing is never also a box whose projects are
 down. Its state is one folder, exported after every membership change and
 every hour, encrypted to a recovery key whose private half the operator keeps
@@ -74,8 +77,9 @@ the authority.** Headscale (BSD-3) with the official Tailscale client
 a join token, and a mesh that keeps working while the coordinator is down.
 `tailscaled` runs on the host in kernel mode, so Postgres, the proxy and the
 daemon can bind to the mesh address. The operator installs it, through
-`install.sh --fleet`. The daemon runs `tailscale up` once and then only reads
-its status, and never installs anything.
+`install.sh --fleet`, as a system service like Headscale and etcd. The
+daemon runs `tailscale up` once and then only reads its status, and never
+installs anything.
 
 **4. Shared truth lives in etcd, the number of voters is always odd, and a
 vote needs a direct path.** etcd (Apache-2.0) has the primitives needed: a
@@ -98,7 +102,7 @@ one that already does.
 **5. The index holds pointers, never data, and nothing in it grants access
 unless the authority signed it.** Who is in the fleet, which certificates are
 revoked, where the voters are and which key the identity node signs with live
-in one **fleet document**, signed with the fleet CA key, with an epoch that
+in one **fleet document**, a JWT signed with the fleet CA key, with an epoch that
 only goes up. Every node verifies it against the CA it pinned at join, keeps
 the highest epoch it has seen, and ignores anything lower, unsigned or
 deleted. Beside it, etcd holds:
@@ -194,6 +198,29 @@ projects it covers.
 exactly as today. The index holds no data, so leaving needs nothing from it.
 `hobby fleet leave` returns a node to a single box with its projects intact.
 
+**12. Where a stable open-source tool exists, the fleet uses it instead of
+rebuilding it.** That is the owner's rule, and it settles the parts this ADR
+would otherwise build by hand:
+
+- **Keeping programs running:** systemd and launchd (decision 2), not a
+  supervisor in the daemon.
+- **Certificates and the peer revocation list:** `@peculiar/x509` (MIT), in
+  the daemon on the authority.
+- **The fleet document and the one-use assertions:** JWTs signed and checked
+  with `jose` (MIT), using the standard claims `aud`, `exp`, `iat` and `jti`.
+  Nothing is signed in a format of our own.
+- **Exports:** a tar archive encrypted to the recovery key with
+  `age-encryption` (typage, BSD-3). Headscale's SQLite database is copied
+  with `VACUUM INTO` and etcd with `etcdctl snapshot save`, since copying a
+  live database's files is unsafe.
+
+What stays the fleet's own: mutual TLS between daemons, because a Tailscale
+identity names a machine, not a process, and any container on a node shares
+its mesh address; leases, names and reconcile, which are etcd's own
+primitives or product logic; and the invite secret, for now (the spec's
+open questions). Whether two libraries work inside the compiled Bun binary is
+checked in the first step.
+
 ## What this does not decide
 
 - **Standbys, read copies, failover.** The multi-node Postgres ADR, which is
@@ -240,6 +267,14 @@ exactly as today. The index holds no data, so leaving needs nothing from it.
 - **ZeroTier, Netmaker.** Licence: ZeroTier's controller is source-available
   since 1.16, and Netmaker's `ee` module is still SSPL.
 - **Kubernetes or k3s.** The thing the project exists to not require.
+- **step-ca as the fleet's CA.** A second daemon on the authority to run and
+  back up, with CRL support marked experimental, and the rules for what to
+  sign would still be ours, as its webhooks.
+- **Vault.** BUSL since 1.15.
+- **restic for exports.** No public-key encryption (restic issue 187), so a
+  data node holding an export could not be kept from reading it.
+- **The daemon supervising Headscale and etcd as child processes.** systemd
+  and launchd already do it, and keep them up when the daemon restarts.
 
 ## Consequences accepted
 
@@ -299,6 +334,12 @@ exactly as today. The index holds no data, so leaving needs nothing from it.
   leaves and joins a new one. No project data is affected.
 - **Hobbyist now runs `tailscale up` on fleet nodes,** which `tailnet.ts`
   deliberately did not. It never edits routes, DNS or firewall rules.
+- **The daemon manages system services as root.** On Linux it already runs
+  as root. On macOS that means LaunchDaemons, which the owner has still to
+  accept. The authority's systemd unit does not require Docker, unlike
+  `scripts/hobby.service` today.
+- **The `etcd3` client is a dependency to watch.** Its last release was 1.1.2,
+  in October 2023. One module speaks to etcd, so replacing it stays small.
 - **A Mac is a voter only if measured to work,** and a laptop or any box that
   sleeps should never be one. etcd runs as a binary on the host, so it can
   bind the mesh address on macOS, but that is confirmed in the first step,

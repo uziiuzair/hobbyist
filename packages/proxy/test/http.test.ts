@@ -12,7 +12,14 @@ import { createServer, get as httpGet, type Server } from 'node:http'
 import net, { type AddressInfo } from 'node:net'
 import { test } from 'node:test'
 import { ActivityTracker } from '../src/activity.js'
-import { hostnameFrom, startHttpRouter, TLS_ASK_PATH, type HttpProxyDeps, type HttpTarget } from '../src/http.js'
+import {
+  hostnameFrom,
+  startHttpRouter,
+  TLS_ASK_PATH,
+  withForwardingHeaders,
+  type HttpProxyDeps,
+  type HttpTarget,
+} from '../src/http.js'
 
 function listenOn(server: Server): Promise<number> {
   return new Promise((resolve) => {
@@ -379,6 +386,108 @@ test('hop-by-hop headers are not forwarded to the upstream', async () => {
     await router.close()
     await closeServer(server)
   }
+})
+
+// Issue #69: with Caddy off nothing set X-Forwarded-For or
+// X-Forwarded-Proto, so an app could not tell the client's address or
+// scheme. With Caddy on, Caddy's own values must survive the second hop.
+function echoHeadersUpstream(): { server: Server; seen: () => Record<string, unknown> } {
+  let seen: Record<string, unknown> = {}
+  const server = createServer((req, res) => {
+    seen = { ...req.headers }
+    res.writeHead(200)
+    res.end('ok')
+  })
+  return { server, seen: () => seen }
+}
+
+async function routerTo(port: number): Promise<Awaited<ReturnType<typeof startHttpRouter>>> {
+  return startHttpRouter(
+    {
+      async resolve(): Promise<HttpTarget> {
+        return { resourceId: 'r1', host: '127.0.0.1', port, state: 'running' }
+      },
+      async wake(): Promise<void> {},
+      activity: new ActivityTracker(),
+    },
+    { port: 0 }
+  )
+}
+
+function getWithHeaders(port: number, headers: Record<string, string>): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const req = httpGet({ host: '127.0.0.1', port, path: '/', headers }, (res) => {
+      res.resume()
+      res.on('end', () => resolve())
+    })
+    req.on('error', reject)
+  })
+}
+
+test('a direct request reaches the app with X-Forwarded-For naming the peer and X-Forwarded-Proto http', async () => {
+  const upstream = echoHeadersUpstream()
+  const port = await listenOn(upstream.server)
+  const router = await routerTo(port)
+  try {
+    await getWithHeaders(router.port, { host: 'web.blog.localhost' })
+    assert.equal(upstream.seen()['x-forwarded-for'], '127.0.0.1')
+    assert.equal(upstream.seen()['x-forwarded-proto'], 'http')
+  } finally {
+    await router.close()
+    await closeServer(upstream.server)
+  }
+})
+
+test("a request Caddy forwarded keeps Caddy's chain and scheme, with the router's peer appended", async () => {
+  const upstream = echoHeadersUpstream()
+  const port = await listenOn(upstream.server)
+  const router = await routerTo(port)
+  try {
+    await getWithHeaders(router.port, {
+      host: 'web.blog.localhost',
+      'x-forwarded-for': '203.0.113.7',
+      'x-forwarded-proto': 'https',
+    })
+    assert.equal(upstream.seen()['x-forwarded-for'], '203.0.113.7, 127.0.0.1')
+    assert.equal(upstream.seen()['x-forwarded-proto'], 'https')
+  } finally {
+    await router.close()
+    await closeServer(upstream.server)
+  }
+})
+
+test('an upgraded request carries the forwarding headers too', async () => {
+  let seen: Record<string, unknown> = {}
+  const upstreamSockets: net.Socket[] = []
+  const server = createServer()
+  server.on('upgrade', (req, socket) => {
+    seen = { ...req.headers }
+    upstreamSockets.push(socket as net.Socket)
+    socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n')
+  })
+  const port = await listenOn(server)
+  const router = await routerTo(port)
+  try {
+    const client = await upgradeThrough(router.port, 'web.blog.localhost')
+    assert.equal(seen['x-forwarded-for'], '127.0.0.1')
+    assert.equal(seen['x-forwarded-proto'], 'http')
+    client.destroy()
+  } finally {
+    for (const s of upstreamSockets) s.destroy()
+    await router.close()
+    await closeServer(server)
+  }
+})
+
+test('withForwardingHeaders trusts a forwarded scheme only from a loopback peer', () => {
+  const fromCaddy = withForwardingHeaders({ 'x-forwarded-proto': 'https' }, '::ffff:127.0.0.1')
+  assert.equal(fromCaddy['x-forwarded-proto'], 'https')
+  assert.equal(fromCaddy['x-forwarded-for'], '127.0.0.1', 'the v4-mapped prefix is dropped')
+  const fromElsewhere = withForwardingHeaders({ 'x-forwarded-proto': 'https', 'x-forwarded-for': '10.0.0.9' }, '192.0.2.4')
+  assert.equal(fromElsewhere['x-forwarded-proto'], 'http', 'a stranger cannot claim https')
+  assert.equal(fromElsewhere['x-forwarded-for'], '10.0.0.9, 192.0.2.4', 'the chain is appended to, so its last hop is the peer')
+  const repeated = withForwardingHeaders({ 'x-forwarded-for': ['198.51.100.1', '198.51.100.2'] }, '127.0.0.1')
+  assert.equal(repeated['x-forwarded-for'], '198.51.100.1, 198.51.100.2, 127.0.0.1')
 })
 
 // Caddy's on-demand TLS ask endpoint. It is the one unauthenticated surface

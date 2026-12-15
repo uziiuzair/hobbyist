@@ -65,8 +65,8 @@ that matters, because it is the difference between a decision and a dogma.
 | [0020](0020-no-autoprewarm-and-no-declared-roles-or-databases.md) | No autoprewarm after a wake, and no declared roles or databases |
 | [0021](0021-the-proxy-sees-passwords-for-serverless-driver-traffic.md) | The proxy handles passwords for serverless driver traffic only, and requires TLS for it from other machines |
 | [0022](0022-no-pg-cron-and-no-preload-outside-an-allowlist.md) | No pg_cron, and no preload library outside an allowlist (`pg_stat_statements`, `auto_explain`) |
-| [0023](0023-multi-node-postgres-with-patroni-on-the-fleet-index.md) | PROPOSED. Multi-node Postgres: an operator-placed standby and read replicas, with Patroni deciding the primary through the fleet's etcd |
-| [0024](0024-a-fleet-of-whole-boxes-joined-by-a-mesh-and-a-shared-index.md) | PROPOSED. A fleet of whole boxes, joined by a Headscale mesh and an etcd index of who owns what |
+| [0023](0023-multi-node-postgres-with-patroni-on-the-fleet-index.md) | ACCEPTED (staging). Multi-node Postgres: an operator-placed standby and read replicas, with Patroni deciding the primary through the fleet's etcd |
+| [0024](0024-a-fleet-of-whole-boxes-joined-by-a-mesh-and-a-shared-index.md) | ACCEPTED (staging). A fleet of whole boxes, joined by a Headscale mesh and an etcd index of who owns what |
 
 0007 supersedes the scope section of the original root `CLAUDE.md` and is the one
 to read first if you are wondering why this is bigger than a database tool. 0001
@@ -81,15 +81,15 @@ autoprewarm after a wake (measured slower for the first queries), and declared
 roles and databases (they would change the routing contract or make the daemon
 a user store). 0019 already records the third, proxy login throttling.
 
-0024 is PROPOSED and reopens part of the root `CLAUDE.md`'s "multi-node
-anything" line: mesh and membership only. 0023 (PROPOSED, #225, a standby
-pair) was held for rework on top of it, which is why 0024 skips that number.
+0024 is ACCEPTED for `staging` (2026-12-15) and reopens part of the root
+`CLAUDE.md`'s "multi-node anything" line: mesh and membership only. 0023
+builds on it, which is why 0024 skips that number.
 
 0023 was redrafted on 2026-12-09 on top of 0024, and replaces the #225 draft,
-which was never accepted. On 2026-12-14, still PROPOSED, it was rewritten to
-use Patroni instead of failover logic built into the daemon, after Uzair's
-2026-12-13 rule to use a stable open source tool where one exists. It reopens
-the rest of that line for replicated Postgres only, and lists the changes it
-needs from 0024 in its spec
-(`docs/engine/specs/2026-12-09-multi-node-postgres-design.md`, "Changes to
-ADR 0024").
+which was never accepted. On 2026-12-14 it was rewritten to use Patroni
+instead of failover logic built into the daemon, after Uzair's 2026-12-13 rule
+to use a stable open source tool where one exists, and on 2026-12-15 it was
+accepted for `staging` with the draft's defaults. It reopens the rest of that
+line for replicated Postgres only, and lists the changes it needs from 0024 in
+its spec (`docs/engine/specs/2026-12-09-multi-node-postgres-design.md`,
+"Changes to ADR 0024").

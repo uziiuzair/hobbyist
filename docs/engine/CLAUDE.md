@@ -345,7 +345,7 @@ Docker.
 "Multi-node anything. One host." in the out-of-scope list above is reopened
 for one thing only, by ADR 0023
 (`docs/decisions/0023-multi-node-postgres-with-patroni-on-the-fleet-index.md`,
-PROPOSED, not built, rewritten on 2026-12-14 around Patroni): a project's
+rewritten on 2026-12-14 around Patroni, ACCEPTED for `staging` on 2026-12-15, not built): a project's
 Postgres with an operator-placed standby and read replicas on other nodes of
 an ADR 0024 fleet, with Patroni deciding which copy is primary.
 `docs/fleet/CLAUDE.md` sends that design here, since it is about where a

@@ -430,6 +430,7 @@ test('startPostgres fails fast with wake_failed and the server message when the 
 // the next wake's `docker start` did nothing and timed out all over again.
 test('startPostgres stops the container it started when readiness never arrives, and names a held port', async () => {
   const store = openStore(':memory:')
+  let portChecks = 0
   try {
     const project = store.createProject({ name: 'blog', sleepAfterSeconds: 300 })
     const runtime = createFakeRuntime()
@@ -466,7 +467,9 @@ test('startPostgres stops the container it started when readiness never arrives,
             paths,
             config: { ...testHobbyConfig(), wakeTimeoutMs: 10, readinessPollMs: 5 },
             probeFactory: () => async () => false,
-            isHostPortFree: async () => false,
+            // Free when the wake starts (so the pre-start check passes),
+            // taken by another process while readiness was being waited on.
+            isHostPortFree: async () => (portChecks++ === 0),
           },
           expectKind(resource, 'postgres')
         ),
@@ -479,6 +482,91 @@ test('startPostgres stops the container it started when readiness never arrives,
     )
     assert.equal(store.getResource(resource.id)?.state, 'failed')
     assert.equal((await runtime.inspect('hobby-blog-primary')).running, false)
+  } finally {
+    store.close()
+  }
+})
+
+// Issue #56: a host port another process holds was found only after the
+// whole wakeTimeoutMs (30 s by default), because the probe reached the other
+// process, was hung up on, and read that as "not up yet". With the container
+// stopped docker holds nothing, so a held port is a definitive failure, and
+// it is reported before docker start, with no probe at all.
+test('startPostgres fails at once, before starting, when another process holds the host port', async () => {
+  const store = openStore(':memory:')
+  try {
+    const project = store.createProject({ name: 'blog', sleepAfterSeconds: 300 })
+    const resource = store.createResource({
+      projectId: project.id,
+      kind: 'postgres',
+      name: 'primary',
+      config: { ...sampleConfig(), containerName: 'hobby-blog-primary' },
+    })
+    const runtime = createFakeRuntime()
+    const paths = resolvePaths({ HOBBY_HOME: join(tmpdir(), `hobby-pg-test-${randomUUID()}`) })
+    await runtime.ensureCreated({ name: 'hobby-blog-primary', image: 'postgres:18-alpine', env: {}, ports: [], binds: [] })
+
+    let probes = 0
+    await assert.rejects(
+      () =>
+        startPostgres(
+          {
+            store,
+            runtime,
+            paths,
+            config: { ...testHobbyConfig(), wakeTimeoutMs: 30_000, readinessPollMs: 5 },
+            probeFactory: () => async () => {
+              probes++
+              return false
+            },
+            isHostPortFree: async () => false,
+          },
+          expectKind(resource, 'postgres')
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof HobbyError)
+        assert.equal(err.code, 'wake_failed')
+        assert.match(err.message, /^postgres blog\/primary cannot start: host port 15432 is held by another process/)
+        assert.match(err.hint ?? '', /free it/)
+        return true
+      }
+    )
+    assert.equal(probes, 0, 'no readiness wait at all')
+    assert.equal((await runtime.inspect('hobby-blog-primary')).running, false, 'docker start was never called')
+    assert.equal(store.getResource(resource.id)?.state, 'failed')
+  } finally {
+    store.close()
+  }
+})
+
+test('a held host port is not a false alarm when the container itself is already running', async () => {
+  const store = openStore(':memory:')
+  try {
+    const project = store.createProject({ name: 'blog', sleepAfterSeconds: 300 })
+    const resource = store.createResource({
+      projectId: project.id,
+      kind: 'postgres',
+      name: 'primary',
+      config: { ...sampleConfig(), containerName: 'hobby-blog-primary' },
+    })
+    const runtime = createFakeRuntime()
+    const paths = resolvePaths({ HOBBY_HOME: join(tmpdir(), `hobby-pg-test-${randomUUID()}`) })
+    await runtime.ensureCreated({ name: 'hobby-blog-primary', image: 'postgres:18-alpine', env: {}, ports: [], binds: [] })
+    await runtime.start('hobby-blog-primary')
+
+    await startPostgres(
+      {
+        store,
+        runtime,
+        paths,
+        config: { ...testHobbyConfig(), wakeTimeoutMs: 1_000, readinessPollMs: 5 },
+        probeFactory: () => async () => true,
+        // docker's own publish of the running container holds it.
+        isHostPortFree: async () => false,
+      },
+      expectKind(resource, 'postgres')
+    )
+    assert.equal(store.getResource(resource.id)?.state, 'running')
   } finally {
     store.close()
   }
