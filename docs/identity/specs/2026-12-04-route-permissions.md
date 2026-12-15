@@ -41,6 +41,7 @@ The permissions, what each covers, and which cannot be contained are in
 | `POST /v1/identity/admins/role` | socket-only |
 | `GET /v1/org` | `people.read` |
 | `POST /v1/org` | socket-only |
+| `POST /v1/fleet/init` | socket-only |
 | `GET /v1/people` | `people.read` |
 | `GET /v1/people/changes` | `people.read` |
 | `POST /v1/people` | `people.manage` |

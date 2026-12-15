@@ -43,6 +43,7 @@ import {
   type Identity,
 } from '@hobby.sh/identity'
 import { ensureIdentity } from './identity.js'
+import { initFleet } from './fleet/init.js'
 import { accessOfCaller } from './studio/authorize.js'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { existsSync } from 'node:fs'
@@ -3401,6 +3402,28 @@ export const ROUTES: readonly RouteDef[] = [
         throw new HobbyError('usage', 'name is required', 'POST /v1/org expects { "name": string }')
       }
       return { status: 201, body: { org: await createOrg(requireIdentity(ctx), { name }) } }
+    },
+  },
+
+  // --- the fleet (ADR 0024) ------------------------------------------------------
+
+  {
+    // POST /v1/fleet/init: make this box the authority of a new fleet
+    // (docs/fleet/specs/2026-11-23-mesh-and-membership-design.md, F1).
+    // Socket-only: it mints the keys every node of the fleet will trust, and
+    // the spec's Surface table keeps it off the network and off MCP. Only the
+    // CAs are built; the answer's `notBuilt` lists the steps still to come.
+    method: 'POST',
+    pattern: 'v1/fleet/init',
+    access: { class: 'socket-only' },
+    handler: async (ctx, req) => {
+      const body = await readJsonBody(req)
+      const name = isRecord(body) ? body['name'] : undefined
+      const host = isRecord(body) ? body['host'] : undefined
+      if (typeof name !== 'string' || typeof host !== 'string') {
+        throw new HobbyError('usage', 'name and host are required', 'POST /v1/fleet/init expects { "name": string, "host": string }')
+      }
+      return { status: 201, body: await initFleet(ctx, { name, host }) }
     },
   },
   {

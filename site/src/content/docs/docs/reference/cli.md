@@ -1051,6 +1051,22 @@ exits `7`. On a box with no Organization it says that first, and points at
 `hobby create org`, still with exit `7`. Any other name is a usage error,
 exit `2`.
 
+## Fleets
+
+Several boxes joined into one fleet (ADR 0024) are planned. Only the first
+step of making one is built.
+
+### `hobby fleet init --name <fleet> --host <dns name>`
+
+**Planned, not built.** Run on the box that will be the fleet's authority. It
+refuses a box that already has a project, an Organization or a fleet (exit
+`4`). Otherwise it makes the fleet's two certificate authorities under
+`$HOBBY_HOME/fleet/authority/ca/`, prints their SHA-256 fingerprints, and then
+says the rest (Headscale, the mesh, etcd, the recovery key) is not built and
+exits `7`. Running it again on the same box is refused. Works on the box
+itself only, like `hobby create org`. Accepts `--json`, which prints what was
+made and a `not_built` error envelope.
+
 ## Exit codes
 
 Seven codes a script can branch on. The mapping from the daemon's error codes to

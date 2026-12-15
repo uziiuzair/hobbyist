@@ -55,6 +55,7 @@ import {
   cmdWake,
   errorEnvelope,
   NotBuiltError,
+  cmdFleetInit,
   UsageError,
   type Ctx,
   type Flags,
@@ -233,6 +234,7 @@ const USAGE: ReadonlyArray<readonly [verb: string, usage: string, what: string]>
   ['create', 'hobby create <kind> <name> --project <p>', 'a resource with no code yet'],
   ['create', 'hobby create project <name>', 'the same as hobby new <name>, flags included'],
   ['create', 'hobby create org [name]', 'an organization for this box, with you as its first admin'],
+  ['fleet', 'hobby fleet init --name <fleet> --host <dns name>', "make this box a fleet's authority (planned, not built)"],
   ['env', 'hobby env set <target> K=V...', 'set variables on an app or worker, applied on its next wake'],
   ['env', 'hobby env set <target> --env-file <f>', 'the same, from a dotenv file'],
   ['env', 'hobby env ls <target>', 'its variable names (never the values)'],
@@ -594,6 +596,25 @@ export async function run(argv: string[], io: Io, deps: Partial<RunDeps> = {}): 
         )
       }
       return await cmdCreateOrg(io, paths, positionals, flags)
+    }
+    // `hobby fleet init`, before the Api is built, for the reason `create org`
+    // is: it mints the fleet's keys on this box and goes to the unix socket
+    // whatever else is configured. Only `init` exists; the other fleet verbs
+    // in the spec are not stubbed until they are designed into the CLI.
+    if (cmd === 'fleet') {
+      const { positionals, flags } = parseArgs(rest, { bool: ['json'], value: ['name', 'host'] })
+      if (positionals[0] !== 'init') {
+        throw new UsageError('usage: hobby fleet init --name <fleet> --host <dns name>')
+      }
+      const elsewhere = activeRemote(paths, io.env)
+      if (elsewhere !== null) {
+        throw new HobbyError(
+          'usage',
+          `a fleet is made on its authority box itself, and this machine is logged in to ${elsewhere.url}`,
+          'run `hobby fleet init` in a shell on that box'
+        )
+      }
+      return await cmdFleetInit(io, paths, positionals.slice(1), flags)
     }
     if (cmd === 'login') {
       const { positionals, flags } = parseArgs(rest, { bool: ['json'], value: ['name'] })

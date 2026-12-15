@@ -49,6 +49,7 @@ import {
   type RawResponse,
   createAdminOverSocket,
   createOrgOverSocket,
+  fleetInitOverSocket,
   orgStateOverSocket,
   setAdminPasswordOverSocket,
   setAdminRoleOverSocket,
@@ -3353,6 +3354,34 @@ export async function cmdCreateOrg(io: Io, paths: Paths, positionals: string[], 
   }
   io.out('Sign in to Studio as an admin to add people.')
   return 0
+}
+
+// `hobby fleet init --name <fleet> --host <dns name>`: make this box the
+// authority of a new fleet (ADR 0024; F1 of
+// docs/fleet/specs/2026-11-23-mesh-and-membership-design.md). Run on the box
+// itself, over the unix socket. The daemon makes the two CAs and says which
+// steps are not built; this prints what was made and then exits 7 for the
+// rest, so a script can never take a half-made fleet for a working one.
+export async function cmdFleetInit(io: Io, paths: Paths, positionals: string[], flags: Flags): Promise<number> {
+  const usage = 'usage: hobby fleet init --name <fleet> --host <dns name>'
+  const name = flags.name
+  const host = flags.host
+  if (positionals.length > 0 || typeof name !== 'string' || typeof host !== 'string') {
+    throw new UsageError(usage)
+  }
+  const result = await fleetInitOverSocket(paths.socketPath, { name, host })
+  if (flags.json === true) {
+    io.out(JSON.stringify(result))
+  } else {
+    io.out(`I made the two certificate authorities for the fleet ${result.fleet.name}, in ${result.ca.dir}.`)
+    io.out(`  fleet CA  sha256 ${result.ca.fleet.sha256}  valid until ${result.ca.fleet.notAfter.slice(0, 10)}`)
+    io.out(`  peer CA   sha256 ${result.ca.peer.sha256}  valid until ${result.ca.peer.notAfter.slice(0, 10)}`)
+    io.out('Their keys never leave this box. Keep it safe: every node of the fleet will trust them.')
+  }
+  throw new NotBuiltError(
+    'fleet init',
+    `check that ${result.fleet.host} points here, start Headscale, bring this box onto the mesh, start etcd as the first voter and make the recovery key`
+  )
 }
 
 // What `hobby add` will one day offer. Capabilities, not software: a person

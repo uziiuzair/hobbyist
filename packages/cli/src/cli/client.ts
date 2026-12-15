@@ -784,3 +784,21 @@ export function setAdminRoleOverSocket(
 ): Promise<{ account: { id: string; name: string; email: string; isAdmin: boolean } }> {
   return call(createClient(socketPath), 'POST', '/v1/identity/admins/role', input)
 }
+
+// POST /v1/fleet/init. Socket-only for the reason createOrgOverSocket is: the
+// daemon does not serve it over the network to anyone (F1 of
+// docs/fleet/specs/2026-11-23-mesh-and-membership-design.md).
+export interface FleetInitResponse {
+  fleet: { name: string; host: string; createdAt: string }
+  ca: {
+    dir: string
+    fleet: { subject: string; sha256: string; notAfter: string }
+    peer: { subject: string; sha256: string; notAfter: string }
+    peerRevocationList: { number: number; revoked: number }
+  }
+  notBuilt: string[]
+}
+
+export function fleetInitOverSocket(socketPath: string, input: { name: string; host: string }): Promise<FleetInitResponse> {
+  return call(createClient(socketPath), 'POST', '/v1/fleet/init', input)
+}
