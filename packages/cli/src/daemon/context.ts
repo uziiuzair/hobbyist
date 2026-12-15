@@ -48,6 +48,7 @@ import type { ProxyHealth } from './proxy-supervisor.js'
 import { allowlistOf, resolveProxyTarget } from './proxy-resolve.js'
 import { createTailnetDetector } from './tailnet.js'
 import type { FleetSystem } from './fleet/system.js'
+import type { FleetListenerControl } from './fleet/authority.js'
 import { formatRetryDelay, redactWakeError, wakeRetryDelayMs } from './wake-backoff.js'
 
 // Every kind this daemon knows how to run. One list, built here, read by
@@ -101,6 +102,10 @@ export interface DaemonContext {
   // defaultFleetSystem, the real ones; a test sets fakes, so the whole flow
   // runs with no root and no binaries.
   fleetSystem?: FleetSystem
+  // The fleet listener, in authority mode only (HOBBY_FLEET_ROLE=authority,
+  // fleet/listener.ts). Set by startDaemon; `hobby fleet init` asks it to
+  // start once the fleet exists.
+  fleetListener?: FleetListenerControl
   // Accounts, sessions and the org (ADR 0026), when this box has them.
   // Undefined on every box that never created an admin, which is every
   // install before Phase B and stays the default: such a box behaves exactly

@@ -7,8 +7,9 @@
 // 1.1.2, October 2023), which is why every call stays in this one file.
 //
 // Built so far: what `hobby fleet init` needs on the authority, a health
-// check and the users and roles F1 step 5 creates. The index itself (F4) is
-// not built.
+// check, the users and roles F1 step 5 creates, and a plain read and write of
+// one key, for the fleet document (F4, document.ts). The rest of the index
+// (F4) is not built.
 
 import { Etcd3, type IPermission } from 'etcd3'
 import { HobbyError } from '@hobby.sh/core'
@@ -37,6 +38,9 @@ export interface IndexStatus {
   version: string
   leader: string
   memberId: string
+  // The cluster id every response's header carries. The fleet document
+  // records it as `etcdClusterId` (F4).
+  clusterId: string
   authEnabled: boolean
 }
 
@@ -52,6 +56,9 @@ export interface IndexAdmin {
   // How many keys the caller can read under the prefix. A permission check
   // as much as a read: a user without read on it is refused.
   countKeys(prefix: string): Promise<number>
+  // One key's value as a string, or null when it is not there.
+  getKey(key: string): Promise<string | null>
+  putKey(key: string, value: string): Promise<void>
   close(): void
 }
 
@@ -95,7 +102,13 @@ export const openIndexAdmin: OpenIndexAdmin = (conn) => {
       try {
         const status = await client.maintenance.status(deadline())
         const auth = await client.auth.authStatus(deadline())
-        return { version: status.version, leader: status.leader, memberId: status.header.member_id, authEnabled: auth.enabled }
+        return {
+          version: status.version,
+          leader: status.leader,
+          memberId: status.header.member_id,
+          clusterId: status.header.cluster_id,
+          authEnabled: auth.enabled,
+        }
       } catch (err) {
         throw unavailable('a status request', err)
       }
@@ -147,6 +160,20 @@ export const openIndexAdmin: OpenIndexAdmin = (conn) => {
         return await client.getAll().prefix(prefix).count()
       } catch (err) {
         throw unavailable(`a read of ${prefix}`, err)
+      }
+    },
+    async getKey(key) {
+      try {
+        return await client.get(key).string()
+      } catch (err) {
+        throw unavailable(`a read of ${key}`, err)
+      }
+    },
+    async putKey(key, value) {
+      try {
+        await client.put(key).value(value)
+      } catch (err) {
+        throw unavailable(`a write of ${key}`, err)
       }
     },
     close() {

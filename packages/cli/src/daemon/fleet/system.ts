@@ -3,9 +3,12 @@
 // no binaries and no service manager. Production builds it with
 // defaultFleetSystem; a test sets DaemonContext.fleetSystem.
 
+import { execFile } from 'node:child_process'
 import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { runTailscale, runTailscaleStatus } from '../tailnet.js'
-import { HEADSCALE_CONFIG_PATH, HEADSCALE_TLS_DIR, headscaleCli, type HeadscaleClient } from './headscale.js'
+import { defaultDnsProbe, type DnsProbe } from './dns-check.js'
+import { HEADSCALE_CONFIG_PATH, HEADSCALE_STATE_DIR, HEADSCALE_TLS_DIR, headscaleCli, type HeadscaleClient } from './headscale.js'
 import { openIndexAdmin, type OpenIndexAdmin } from './index-client.js'
 import { serviceManagerFor, type ServiceManager } from './services.js'
 
@@ -33,6 +36,17 @@ export interface FleetSystem {
   openIndex: OpenIndexAdmin
   headscaleConfigPath: string
   headscaleTlsDir: string
+  // What an export copies (F7 "Losing the authority"): Headscale's SQLite
+  // database and its noise and relay keys, where renderHeadscaleConfig puts
+  // them, and tailscaled's state file, where Tailscale's own unit puts it.
+  headscaleDbPath: string
+  headscaleKeyFiles: string[]
+  tailscaleStatePath: string
+  // `etcdctl <args>`, for `snapshot save` as root (F7). Rejects on a
+  // non-zero exit with etcdctl's stderr.
+  etcdctl(args: string[]): Promise<void>
+  // The DNS check of F1 step 1 (dns-check.ts).
+  dns: DnsProbe
   // The group the vendor unit runs Headscale as, which must be able to read
   // an operator-provided key. Null when Headscale is not installed.
   headscaleGroupId(): number | null
@@ -62,6 +76,19 @@ export const realTailscale: TailscaleControl = {
   },
 }
 
+// Where Tailscale's tailscaled.service keeps its state
+// (`--state=/var/lib/tailscale/tailscaled.state`).
+export const TAILSCALE_STATE_PATH = '/var/lib/tailscale/tailscaled.state'
+
+export function runEtcdctl(args: string[]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    execFile('etcdctl', args, { timeout: 120_000, env: { ...process.env, ETCDCTL_API: '3' } }, (err, _stdout, stderr) => {
+      if (err) reject(new Error(`etcdctl ${args.filter((a) => !a.startsWith('--')).join(' ')}: ${String(stderr).trim() || err.message}`))
+      else resolve()
+    })
+  })
+}
+
 export function defaultFleetSystem(platform: NodeJS.Platform = process.platform): FleetSystem {
   return {
     platform,
@@ -71,6 +98,11 @@ export function defaultFleetSystem(platform: NodeJS.Platform = process.platform)
     openIndex: openIndexAdmin,
     headscaleConfigPath: HEADSCALE_CONFIG_PATH,
     headscaleTlsDir: HEADSCALE_TLS_DIR,
+    headscaleDbPath: join(HEADSCALE_STATE_DIR, 'db.sqlite'),
+    headscaleKeyFiles: [join(HEADSCALE_STATE_DIR, 'noise_private.key'), join(HEADSCALE_STATE_DIR, 'derp_server_private.key')],
+    tailscaleStatePath: TAILSCALE_STATE_PATH,
+    etcdctl: runEtcdctl,
+    dns: defaultDnsProbe(),
     headscaleGroupId() {
       try {
         return groupIdFrom(readFileSync('/etc/group', 'utf8'), 'headscale')

@@ -5,9 +5,10 @@
 // until cleared.
 
 import { X509Certificate } from 'node:crypto'
-import { mkdtempSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type { DnsProbe } from '../src/daemon/fleet/dns-check.js'
 import type { FleetSystem } from '../src/daemon/fleet/system.js'
 import type { FleetService } from '../src/daemon/fleet/services.js'
 import type { IndexConnection, IndexStatus } from '../src/daemon/fleet/index-client.js'
@@ -29,8 +30,13 @@ export interface FakeFleet {
     backend: 'NoState' | 'NeedsLogin' | 'Running'
     meshIp: string
     upExitsNonZero: boolean
-    etcd: { users: string[]; roles: string[]; authEnabled: boolean }
+    etcd: { users: string[]; roles: string[]; authEnabled: boolean; kv: Map<string, string> }
     connections: { cn: string; endpoints: readonly string[] }[]
+    // What the fake resolver answers for any name, and the box's addresses.
+    dns: { resolved: string[]; local: string[]; reachable: string[] }
+    // Every etcdctl argv, and what `snapshot save` writes.
+    etcdctl: string[][]
+    snapshotBytes: string
   }
   dir: string
 }
@@ -53,8 +59,11 @@ export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number |
     backend: 'NeedsLogin',
     meshIp: MESH_IP,
     upExitsNonZero: false,
-    etcd: { users: [], roles: ['root'], authEnabled: false },
+    etcd: { users: [], roles: ['root'], authEnabled: false, kv: new Map() },
     connections: [],
+    dns: { resolved: ['203.0.113.7'], local: ['127.0.0.1', '203.0.113.7'], reachable: [] },
+    etcdctl: [],
+    snapshotBytes: 'fake etcd snapshot',
   }
   const call = (name: string): void => {
     events.push(name)
@@ -139,7 +148,7 @@ export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number |
         async status(): Promise<IndexStatus> {
           call('index.status')
           ensureRunning()
-          return { version: '3.6.17', leader: '42', memberId: '42', authEnabled: state.etcd.authEnabled }
+          return { version: '3.6.17', leader: '42', memberId: '42', clusterId: '7', authEnabled: state.etcd.authEnabled }
         },
         async ensureAuthorityUsers() {
           call('index.ensureAuthorityUsers')
@@ -164,7 +173,17 @@ export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number |
         async countKeys(prefix) {
           call(`index.countKeys:${prefix}`)
           ensureRunning()
-          return 0
+          return [...state.etcd.kv.keys()].filter((k) => k.startsWith(prefix)).length
+        },
+        async getKey(key) {
+          call(`index.getKey:${key}`)
+          ensureRunning()
+          return state.etcd.kv.get(key) ?? null
+        },
+        async putKey(key, value) {
+          call(`index.putKey:${key}`)
+          ensureRunning()
+          state.etcd.kv.set(key, value)
         },
         close() {
           events.push('index.close')
@@ -173,6 +192,29 @@ export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number |
     },
     headscaleConfigPath: join(dir, 'etc-headscale', 'config.yaml'),
     headscaleTlsDir: join(dir, 'etc-headscale', 'tls'),
+    headscaleDbPath: join(dir, 'var-lib-headscale', 'db.sqlite'),
+    headscaleKeyFiles: [join(dir, 'var-lib-headscale', 'noise_private.key'), join(dir, 'var-lib-headscale', 'derp_server_private.key')],
+    tailscaleStatePath: join(dir, 'var-lib-tailscale', 'tailscaled.state'),
+    async etcdctl(args) {
+      call(`etcdctl:${args.filter((a) => !a.startsWith('--') && !a.startsWith('/') && !a.startsWith('https:')).join(' ')}`)
+      state.etcdctl.push(args)
+      if (args.includes('snapshot') && args.includes('save')) {
+        const out = args[args.length - 1] as string
+        mkdirSync(join(out, '..'), { recursive: true })
+        writeFileSync(out, state.snapshotBytes)
+      }
+    },
+    dns: {
+      async resolve() {
+        call('dns.resolve')
+        return [...state.dns.resolved]
+      },
+      localAddresses: () => [...state.dns.local],
+      async reachesThisBox(address) {
+        call(`dns.reachesThisBox:${address}`)
+        return state.dns.reachable.includes(address)
+      },
+    } satisfies DnsProbe,
     headscaleGroupId: () => (opts.groupId === undefined ? (process.getgid?.() ?? 0) : opts.groupId),
     timing: { pollMs: 0, headscaleReadyMs: 0, meshReadyMs: 0, etcdReadyMs: 0 },
     sleep: async () => {},

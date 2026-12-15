@@ -56,6 +56,7 @@ import {
   errorEnvelope,
   NotBuiltError,
   cmdFleetInit,
+  cmdFleetAuthorityExport,
   UsageError,
   type Ctx,
   type Flags,
@@ -234,7 +235,9 @@ const USAGE: ReadonlyArray<readonly [verb: string, usage: string, what: string]>
   ['create', 'hobby create <kind> <name> --project <p>', 'a resource with no code yet'],
   ['create', 'hobby create project <name>', 'the same as hobby new <name>, flags included'],
   ['create', 'hobby create org [name]', 'an organization for this box, with you as its first admin'],
-  ['fleet', 'hobby fleet init --name <fleet> --host <dns name> [--tls-cert <f> --tls-key <f>]', "make this box a fleet's authority (planned, not built)"],
+  ['fleet', 'hobby fleet init --name <fleet> --host <dns name> [--tls-cert <f> --tls-key <f>]', "make this box a fleet's authority, and show its recovery key once"],
+  ['fleet', 'hobby fleet init ... --recovery-key-out <file>', 'the same, writing the recovery key to a new 0600 file instead'],
+  ['fleet', 'hobby fleet authority export --out <file>', "the authority's state, encrypted to the recovery key"],
   ['env', 'hobby env set <target> K=V...', 'set variables on an app or worker, applied on its next wake'],
   ['env', 'hobby env set <target> --env-file <f>', 'the same, from a dotenv file'],
   ['env', 'hobby env ls <target>', 'its variable names (never the values)'],
@@ -597,23 +600,30 @@ export async function run(argv: string[], io: Io, deps: Partial<RunDeps> = {}): 
       }
       return await cmdCreateOrg(io, paths, positionals, flags)
     }
-    // `hobby fleet init`, before the Api is built, for the reason `create org`
-    // is: it mints the fleet's keys on this box and goes to the unix socket
-    // whatever else is configured. Only `init` exists; the other fleet verbs
-    // in the spec are not stubbed until they are designed into the CLI.
+    // `hobby fleet init` and `hobby fleet authority export`, before the Api
+    // is built, for the reason `create org` is: they mint or copy the fleet's
+    // keys on this box and go to the unix socket whatever else is
+    // configured. The other fleet verbs in the spec are not stubbed until
+    // they are designed into the CLI.
     if (cmd === 'fleet') {
-      const { positionals, flags } = parseArgs(rest, { bool: ['json'], value: ['name', 'host', 'tls-cert', 'tls-key'] })
-      if (positionals[0] !== 'init') {
-        throw new UsageError('usage: hobby fleet init --name <fleet> --host <dns name> [--tls-cert <file> --tls-key <file>]')
+      const fleetUsage =
+        'usage: hobby fleet init --name <fleet> --host <dns name> [--tls-cert <file> --tls-key <file>] [--recovery-key-out <file>]\n' +
+        '       hobby fleet authority export --out <file>'
+      const { positionals, flags } = parseArgs(rest, { bool: ['json'], value: ['name', 'host', 'tls-cert', 'tls-key', 'recovery-key-out', 'out'] })
+      const isInit = positionals[0] === 'init'
+      const isExport = positionals[0] === 'authority' && positionals[1] === 'export'
+      if (!isInit && !isExport) {
+        throw new UsageError(fleetUsage)
       }
       const elsewhere = activeRemote(paths, io.env)
       if (elsewhere !== null) {
         throw new HobbyError(
           'usage',
-          `a fleet is made on its authority box itself, and this machine is logged in to ${elsewhere.url}`,
-          'run `hobby fleet init` in a shell on that box'
+          `a fleet's authority is run on that box itself, and this machine is logged in to ${elsewhere.url}`,
+          `run \`hobby fleet ${isInit ? 'init' : 'authority export'}\` in a shell on that box`
         )
       }
+      if (isExport) return await cmdFleetAuthorityExport(io, paths, positionals.slice(2), flags)
       return await cmdFleetInit(io, paths, positionals.slice(1), flags)
     }
     if (cmd === 'login') {

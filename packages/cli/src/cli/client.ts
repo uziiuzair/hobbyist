@@ -800,12 +800,38 @@ export interface FleetInitResponse {
   headscale: { serverUrl: string; tls: 'acme' | 'files'; user: string }
   mesh: { ip: string; hostname: string; headscaleNodeId: string | null }
   etcd: { endpoint: string; version: string; memberId: string; authEnabled: boolean; made: string[] }
+  dns: {
+    host: string
+    resolved: string[]
+    verdict: 'here' | 'not-confirmed' | 'unresolved'
+    confirmedBy: { address: string; how: 'bound' | 'reached-back' } | null
+    warning: string | null
+  }
+  fleetDocument: { key: string; fleetId: string; epoch: number; authorityGeneration: number; members: string[] }
+  recoveryKey: { recipient: string; made: boolean }
+  listener: { running: boolean; url: string | null; reason: string | null }
   notBuilt: string[]
 }
 
 export function fleetInitOverSocket(
   socketPath: string,
-  input: { name: string; host: string; tlsCert?: string; tlsKey?: string }
+  input: { name: string; host: string; tlsCert?: string; tlsKey?: string; recoveryRecipient: string }
 ): Promise<FleetInitResponse> {
   return call(createClient(socketPath), 'POST', '/v1/fleet/init', input)
+}
+
+// POST /v1/fleet/authority/export, socket-only (F7 "Losing the authority").
+export interface FleetExportResponse {
+  out: string
+  bytes: number
+  sha256: string
+  recipient: string
+  fleet: { name: string; fleetId: string }
+  epoch: number
+  createdAt: string
+  files: string[]
+}
+
+export function fleetExportOverSocket(socketPath: string, input: { out: string }): Promise<FleetExportResponse> {
+  return call(createClient(socketPath), 'POST', '/v1/fleet/authority/export', input)
 }

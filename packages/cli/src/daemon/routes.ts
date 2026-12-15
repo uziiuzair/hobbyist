@@ -43,6 +43,7 @@ import {
   type Identity,
 } from '@hobby.sh/identity'
 import { ensureIdentity } from './identity.js'
+import { exportAuthority } from './fleet/export.js'
 import { initFleet } from './fleet/init.js'
 import { accessOfCaller } from './studio/authorize.js'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -3411,9 +3412,9 @@ export const ROUTES: readonly RouteDef[] = [
     // POST /v1/fleet/init: make this box the authority of a new fleet
     // (docs/fleet/specs/2026-11-23-mesh-and-membership-design.md, F1).
     // Socket-only: it mints the keys every node of the fleet will trust, and
-    // the spec's Surface table keeps it off the network and off MCP. The CAs,
-    // Headscale, the mesh join and the single-voter etcd are built; the
-    // answer's `notBuilt` lists the steps still to come.
+    // the spec's Surface table keeps it off the network and off MCP. Every F1
+    // step is built. It takes the recovery key's public half only: the CLI
+    // makes the key pair and keeps the private half.
     method: 'POST',
     pattern: 'v1/fleet/init',
     access: { class: 'socket-only' },
@@ -3423,16 +3424,18 @@ export const ROUTES: readonly RouteDef[] = [
       const host = isRecord(body) ? body['host'] : undefined
       const tlsCert = isRecord(body) ? body['tlsCert'] : undefined
       const tlsKey = isRecord(body) ? body['tlsKey'] : undefined
+      const recoveryRecipient = isRecord(body) ? body['recoveryRecipient'] : undefined
       if (
         typeof name !== 'string' ||
         typeof host !== 'string' ||
         (tlsCert !== undefined && typeof tlsCert !== 'string') ||
-        (tlsKey !== undefined && typeof tlsKey !== 'string')
+        (tlsKey !== undefined && typeof tlsKey !== 'string') ||
+        (recoveryRecipient !== undefined && typeof recoveryRecipient !== 'string')
       ) {
         throw new HobbyError(
           'usage',
           'name and host are required',
-          'POST /v1/fleet/init expects { "name": string, "host": string, "tlsCert"?: string, "tlsKey"?: string }'
+          'POST /v1/fleet/init expects { "name": string, "host": string, "tlsCert"?: string, "tlsKey"?: string, "recoveryRecipient"?: string }'
         )
       }
       return {
@@ -3442,8 +3445,26 @@ export const ROUTES: readonly RouteDef[] = [
           host,
           ...(tlsCert !== undefined ? { tlsCert } : {}),
           ...(tlsKey !== undefined ? { tlsKey } : {}),
+          ...(recoveryRecipient !== undefined ? { recoveryRecipient } : {}),
         }),
       }
+    },
+  },
+  {
+    // POST /v1/fleet/authority/export: the authority's state, encrypted to
+    // the recovery key, written to `out` on this box (F7, fleet/export.ts).
+    // Socket-only, and off MCP, by the spec's Surface table: it copies the
+    // CA keys, even if only in a form no box can read.
+    method: 'POST',
+    pattern: 'v1/fleet/authority/export',
+    access: { class: 'socket-only' },
+    handler: async (ctx, req) => {
+      const body = await readJsonBody(req)
+      const out = isRecord(body) ? body['out'] : undefined
+      if (typeof out !== 'string') {
+        throw new HobbyError('usage', 'out is required', 'POST /v1/fleet/authority/export expects { "out": string }, an absolute path for a new file')
+      }
+      return { status: 201, body: await exportAuthority(ctx, { out }) }
     },
   },
   {

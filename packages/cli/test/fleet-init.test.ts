@@ -1,9 +1,8 @@
 // `hobby fleet init` and POST /v1/fleet/init (ADR 0024, F1 "Creating a
-// fleet"). Built: the CAs, Headscale, the mesh join, the authority's
-// certificates and etcd as the only voter with its users. Every system
-// service is a fake (fleet-fakes.ts), so these run with no root and no
-// binaries. The command still exits 7 for the DNS check, the fleet document
-// and the recovery key.
+// fleet"). Every step: the DNS check, the CAs, Headscale, the mesh join, the
+// authority's certificates, etcd as the only voter with its users, the first
+// fleet document and the recovery key. Every system service is a fake
+// (fleet-fakes.ts), so these run with no root and no binaries.
 
 // @peculiar/x509 needs the metadata polyfill loaded first, as in ca.ts.
 import 'reflect-metadata'
@@ -22,6 +21,9 @@ import { ensureIdentity } from '../src/daemon/identity.js'
 import { caFiles, loadAuthorityCa, readPeerRevocationList } from '../src/daemon/fleet/ca-store.js'
 import { fleetLayout } from '../src/daemon/fleet/etcd-config.js'
 import { INIT_STEPS, NOT_BUILT_STEPS, certPaths } from '../src/daemon/fleet/init.js'
+import { certificateFingerprint, verifyFleetDocument } from '../src/daemon/fleet/document.js'
+import { readRecoveryKeyFile } from '../src/daemon/fleet/recovery.js'
+import { identityToRecipient } from 'age-encryption'
 import { actions, fakeFleet, MESH_IP, type FakeFleet } from './fleet-fakes.js'
 import { ADA, withSocketDaemon } from './identity-helpers.js'
 
@@ -48,6 +50,15 @@ async function hobby(argv: string[], env: NodeJS.ProcessEnv, cwd?: string): Prom
 
 const INIT = ['fleet', 'init', '--name', 'acme', '--host', 'auth.acme.test']
 
+// --json needs somewhere to put the recovery key: a new file each time.
+function jsonFlags(): string[] {
+  return ['--json', '--recovery-key-out', join(mkdtempSync(join(tmpdir(), 'hobby-fleet-key-')), 'recovery.key')]
+}
+
+function walk(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(join(dir, e.name)) : e.isFile() ? [join(dir, e.name)] : []))
+}
+
 async function withFleet(fn: (env: NodeJS.ProcessEnv, ctx: DaemonContext, fake: FakeFleet) => Promise<void>, fake: FakeFleet = fakeFleet()): Promise<void> {
   await withSocketDaemon(async (env, ctx) => {
     ctx.fleetSystem = fake.system
@@ -70,17 +81,26 @@ const FRESH_ACTIONS = [
   'index.ensureAuthorityUsers',
 ]
 
-test('on a fresh box it runs every built step in order, then says the rest is not built (exit 7)', async () => {
+test('on a fresh box it runs every step in order and shows the recovery key once', async () => {
   await withFleet(async (env, ctx, fake) => {
     const res = await hobby(INIT, env)
-    assert.equal(res.code, 7, res.err.join('\n'))
+    assert.equal(res.code, 0, res.err.join('\n'))
     const out = res.out.join('\n')
     assert.match(out, /I made the two certificate authorities for the fleet acme/)
     assert.match(out, /Headscale answers at https:\/\/auth\.acme\.test, with a certificate from its built-in ACME/)
     assert.match(out, new RegExp(`on the mesh as authority, at ${MESH_IP.replace(/\./g, '\\.')}`))
     assert.match(out, /etcd 3\.6\.17 is running as the only voter at https:\/\/100\.64\.0\.1:2379, with authentication on/)
-    assert.match(res.err.join('\n'), /hobby fleet init is not built yet/)
-    assert.match(res.err.join('\n'), /write the first fleet document and make the recovery key/)
+    assert.match(out, /auth\.acme\.test points at this box \(203\.0\.113\.7\)/)
+    assert.match(out, /The fleet document is at epoch 1, signed by the fleet CA, with this box its only member/)
+    assert.match(out, /The fleet listener is not running: this daemon is not in authority mode/)
+    assert.match(out, /This is the fleet's recovery key\. I show it once and keep it nowhere/)
+    const shown = /^ {2}(AGE-SECRET-KEY-1[0-9A-Z]+)$/m.exec(out)?.[1]
+    assert.ok(shown !== undefined, out)
+    assert.deepEqual(res.err, [])
+    // Only the public half reached the daemon, and only it is on disk.
+    const rec = record(ctx) as { recoveryRecipient?: string }
+    assert.equal(rec.recoveryRecipient, await identityToRecipient(shown))
+    for (const file of walk(ctx.paths.home)) assert.doesNotMatch(readFileSync(file, 'latin1'), /AGE-SECRET-KEY/, file)
 
     assert.deepEqual(actions(fake.events), FRESH_ACTIONS)
     const up = fake.events.find((e) => e.startsWith('tailscale.up.args:'))
@@ -93,9 +113,8 @@ test('on a fresh box it runs every built step in order, then says the rest is no
     assert.ok(fake.events.indexOf('tailscale.status') < fake.events.indexOf('tailscale.up'))
     assert.ok(fake.events.indexOf('index.status') < fake.events.indexOf('index.ensureAuthorityUsers'))
 
-    const rec = record(ctx)
-    assert.deepEqual(rec.done, [...INIT_STEPS])
-    assert.equal(rec.meshIp, MESH_IP)
+    assert.deepEqual(record(ctx).done, [...INIT_STEPS])
+    assert.equal(record(ctx).meshIp, MESH_IP)
     assert.equal(statSync(fleetLayout(ctx.paths.fleetDir).authorityRecord).mode & 0o777, 0o600)
     for (const kind of ['fleet', 'peer'] as const) {
       assert.equal(statSync(caFiles(ctx.paths.fleetCaDir, kind).key).mode & 0o777, 0o600)
@@ -106,11 +125,15 @@ test('on a fresh box it runs every built step in order, then says the rest is no
   })
 })
 
-test('--json prints the whole result on stdout and a not_built envelope on stderr', async () => {
-  await withFleet(async (env) => {
-    const res = await hobby([...INIT, '--json'], env)
-    assert.equal(res.code, 7)
-    const body = JSON.parse(res.out.join(''))
+test('--json prints the whole result, and the recovery key goes only to --recovery-key-out', async () => {
+  await withFleet(async (env, ctx) => {
+    const flags = jsonFlags()
+    const keyFile = flags[2] as string
+    const res = await hobby([...INIT, ...flags], env)
+    assert.equal(res.code, 0, res.err.join('\n'))
+    const text = res.out.join('')
+    assert.doesNotMatch(text, /AGE-SECRET-KEY/)
+    const body = JSON.parse(text)
     assert.equal(body.fleet.name, 'acme')
     assert.equal(body.resumed, false)
     assert.match(body.ca.fleet.sha256, /^[0-9a-f]{64}$/)
@@ -121,8 +144,114 @@ test('--json prints the whole result on stdout and a not_built envelope on stder
     assert.equal(body.etcd.endpoint, 'https://100.64.0.1:2379')
     assert.equal(body.etcd.authEnabled, true)
     assert.deepEqual(body.etcd.made, ['role authority', 'user root', 'user authority', 'authentication'])
+    assert.equal(body.dns.verdict, 'here')
+    assert.deepEqual(body.dns.confirmedBy, { address: '203.0.113.7', how: 'bound' })
+    assert.equal(body.fleetDocument.key, '/hobby/v1/fleet')
+    assert.equal(body.fleetDocument.epoch, 1)
+    assert.deepEqual(body.fleetDocument.members, ['authority'])
+    assert.equal(body.fleetDocument.fleetId, (record(ctx) as { fleetId?: string }).fleetId)
+    assert.equal(body.recoveryKey.made, true)
+    assert.equal(body.recoveryKey.file, keyFile)
+    assert.match(body.recoveryKey.recipient, /^age1[0-9a-z]{58}$/)
     assert.deepEqual(body.notBuilt, [...NOT_BUILT_STEPS])
-    assert.equal(JSON.parse(res.err.join('')).error.code, 'not_built')
+    assert.deepEqual(body.notBuilt, [])
+    // The file is 0600 in age-keygen's format, and its key is the one the
+    // daemon encrypts to.
+    assert.equal(statSync(keyFile).mode & 0o777, 0o600)
+    const identity = readRecoveryKeyFile(readFileSync(keyFile, 'utf8'))
+    assert.equal(await identityToRecipient(identity), body.recoveryKey.recipient)
+    assert.match(readFileSync(keyFile, 'utf8'), new RegExp(`^# public key: ${body.recoveryKey.recipient}$`, 'm'))
+  })
+})
+
+test('--json without --recovery-key-out is refused before anything runs, and so is a key file that exists', async () => {
+  await withFleet(async (env, ctx, fake) => {
+    const res = await hobby([...INIT, '--json'], env)
+    assert.equal(res.code, 2)
+    assert.match(res.err.join('\n'), /with --json, give --recovery-key-out <file>/)
+    const existing = join(mkdtempSync(join(tmpdir(), 'hobby-fleet-key-')), 'taken')
+    writeFileSync(existing, 'mine')
+    const taken = await hobby([...INIT, '--recovery-key-out', existing], env)
+    assert.equal(taken.code, 2)
+    assert.match(taken.err.join('\n'), /already exists, and I will not write a recovery key over it/)
+    assert.equal(readFileSync(existing, 'utf8'), 'mine')
+    assert.equal(existsSync(ctx.paths.fleetDir), false)
+    assert.deepEqual(fake.events, [])
+  })
+})
+
+test('a failed run removes the empty key file, and a run after the key was made writes none', async () => {
+  await withFleet(async (env, ctx, fake) => {
+    fake.failAt.add('services.restart:etcd')
+    const flags = jsonFlags()
+    const failed = await hobby([...INIT, ...flags], env)
+    assert.equal(failed.code, 1)
+    assert.equal(existsSync(flags[2] as string), false)
+    fake.failAt.clear()
+    assert.equal((await hobby(INIT, env)).code, 0)
+    const recipient = (record(ctx) as { recoveryRecipient?: string }).recoveryRecipient
+    // Everything is done now; take the last step back to see a resumed run
+    // that only has the recovery key left.
+    const layout = fleetLayout(ctx.paths.fleetDir)
+    const rec = JSON.parse(readFileSync(layout.authorityRecord, 'utf8'))
+    rec.done = rec.done.filter((s: string) => s !== 'fleet-document')
+    writeFileSync(layout.authorityRecord, JSON.stringify(rec))
+    const again = jsonFlags()
+    const res = await hobby([...INIT, ...again], env)
+    assert.equal(res.code, 0, res.err.join('\n'))
+    const body = JSON.parse(res.out.join(''))
+    assert.equal(body.recoveryKey.made, false)
+    assert.equal(body.recoveryKey.recipient, recipient)
+    assert.equal(body.recoveryKey.file, null)
+    assert.equal(existsSync(again[2] as string), false)
+    // The kept document was written again, not signed a second time.
+    assert.equal(body.fleetDocument.epoch, 1)
+  })
+})
+
+test('the DNS check only warns: a name that does not resolve, or resolves elsewhere, still makes the fleet', async () => {
+  const fake = fakeFleet()
+  fake.state.dns.resolved = []
+  await withFleet(async (env) => {
+    const res = await hobby(INIT, env)
+    assert.equal(res.code, 0, res.err.join('\n'))
+    assert.match(res.err.join('\n'), /warning: auth\.acme\.test does not resolve/)
+  }, fake)
+  const elsewhere = fakeFleet()
+  elsewhere.state.dns.resolved = ['198.51.100.9']
+  await withFleet(async (env) => {
+    const res = await hobby(INIT, env)
+    assert.equal(res.code, 0, res.err.join('\n'))
+    assert.match(res.err.join('\n'), /resolves to 198\.51\.100\.9, which I could not confirm is this box/)
+    assert.ok(elsewhere.events.includes('dns.reachesThisBox:198.51.100.9'))
+  }, elsewhere)
+})
+
+test('the fleet document: in etcd and on disk, signed by the fleet CA, the authority its only member', async () => {
+  await withFleet(async (env, ctx, fake) => {
+    await hobby(INIT, env)
+    const layout = fleetLayout(ctx.paths.fleetDir)
+    const jwt = fake.state.etcd.kv.get('/hobby/v1/fleet')
+    assert.ok(jwt !== undefined)
+    assert.equal(JSON.parse(readFileSync(layout.document, 'utf8')).jwt, jwt)
+    const fleetId = (record(ctx) as { fleetId?: string }).fleetId as string
+    const verdict = await verifyFleetDocument(jwt, { fleetCa: readFileSync(caFiles(ctx.paths.fleetCaDir, 'fleet').certificate, 'utf8'), fleetId })
+    assert.ok(verdict.accepted, JSON.stringify(verdict))
+    const doc = verdict.verified.document
+    assert.equal(doc.epoch, 1)
+    assert.equal(doc.authorityGeneration, 1)
+    assert.equal(doc.name, 'acme')
+    assert.equal(doc.authorityHost, 'auth.acme.test')
+    assert.equal(doc.etcdClusterId, '7')
+    assert.equal(doc.protocol, 1)
+    assert.deepEqual(doc.revoked, [])
+    assert.equal(doc.identity, null)
+    assert.equal(doc.members.length, 1)
+    const member = doc.members[0]
+    assert.equal(member?.id, 'authority')
+    assert.equal(member?.role, 'authority')
+    assert.equal(member?.meshAddress, MESH_IP)
+    assert.deepEqual(member?.certFingerprints, [certificateFingerprint(readFileSync(certPaths(layout, 'node-client').cert, 'utf8'))])
   })
 })
 
@@ -165,8 +294,8 @@ test('--tls-cert and --tls-key: copied beside the config, the key readable by th
   await withFleet(async (env, _ctx, fake) => {
     const cwd = mkdtempSync(join(tmpdir(), 'hobby-fleet-tls-'))
     await writeSelfSigned(cwd, 'auth.acme.test')
-    const res = await hobby([...INIT, '--tls-cert', 'auth.acme.test.crt', '--tls-key', 'auth.acme.test.key', '--json'], env, cwd)
-    assert.equal(res.code, 7, res.err.join('\n'))
+    const res = await hobby([...INIT, '--tls-cert', 'auth.acme.test.crt', '--tls-key', 'auth.acme.test.key', ...jsonFlags()], env, cwd)
+    assert.equal(res.code, 0, res.err.join('\n'))
     assert.equal(JSON.parse(res.out.join('')).headscale.tls, 'files')
     const config = readFileSync(fake.system.headscaleConfigPath, 'utf8')
     const certPath = join(fake.system.headscaleTlsDir, 'server.crt')
@@ -259,9 +388,10 @@ test('etcd is set up as root, and then read as the authority user', async (t) =>
   await withFleet(async (env, _ctx, fake) => {
     await hobby(INIT, env)
     const users = fake.state.connections.map((c) => c.cn)
-    // Waiting for health, making the users, checking auth, then the
-    // authority's own read, then the final health check.
-    assert.deepEqual(users, ['root', 'root', 'root', 'authority', 'root'])
+    // Waiting for health, making the users, checking auth, the authority's
+    // own read, the cluster id for the fleet document, the document written
+    // as the authority, then the final health check.
+    assert.deepEqual(users, ['root', 'root', 'root', 'authority', 'root', 'authority', 'root'])
     assert.ok(fake.state.connections.every((c) => c.endpoints.length === 1 && c.endpoints[0] === 'https://100.64.0.1:2379'))
     assert.ok(fake.events.includes('index.countKeys:/hobby/v1/'))
     // Every connection is closed.
@@ -275,7 +405,7 @@ test('a stale error from tailscale up does not fail the join: the backend state 
   fake.state.upExitsNonZero = true
   await withFleet(async (env, ctx) => {
     const res = await hobby(INIT, env)
-    assert.equal(res.code, 7, res.err.join('\n'))
+    assert.equal(res.code, 0, res.err.join('\n'))
     assert.deepEqual(record(ctx).done, [...INIT_STEPS])
   }, fake)
 })
@@ -310,6 +440,7 @@ const FAILURES: Array<{ at: string; step: string; done: string[]; firstActions: 
   { at: 'index.status', step: 'etcd', done: ['ca', 'headscale', 'mesh', 'certificates'], firstActions: FRESH_ACTIONS.slice(0, 6) },
   { at: 'index.ensureAuthorityUsers', step: 'etcd-users', done: ['ca', 'headscale', 'mesh', 'certificates', 'etcd'], firstActions: FRESH_ACTIONS },
   { at: 'index.countKeys:/hobby/v1/', step: 'etcd-users', done: ['ca', 'headscale', 'mesh', 'certificates', 'etcd'], firstActions: FRESH_ACTIONS },
+  { at: 'index.putKey:/hobby/v1/fleet', step: 'fleet-document', done: ['ca', 'headscale', 'mesh', 'certificates', 'etcd', 'etcd-users'], firstActions: FRESH_ACTIONS },
 ]
 
 for (const failure of FAILURES) {
@@ -326,9 +457,11 @@ for (const failure of FAILURES) {
 
       fake.failAt.clear()
       fake.events.length = 0
-      const second = await hobby([...INIT, '--json'], env)
-      assert.equal(second.code, 7, second.err.join('\n'))
-      assert.equal(JSON.parse(second.out.join('')).resumed, true)
+      const second = await hobby([...INIT, ...jsonFlags()], env)
+      assert.equal(second.code, 0, second.err.join('\n'))
+      const body = JSON.parse(second.out.join(''))
+      assert.equal(body.resumed, true)
+      assert.equal(body.recoveryKey.made, true)
       assert.deepEqual(record(ctx).done, [...INIT_STEPS])
       // Nothing before the failed step is done again, and nothing is made
       // twice in Headscale or used twice from it.
@@ -353,7 +486,7 @@ test('a mesh step that stopped after tailscale up is not run again: the box is a
     fake.failAt.clear()
     fake.events.length = 0
     const second = await hobby(INIT, env)
-    assert.equal(second.code, 7, second.err.join('\n'))
+    assert.equal(second.code, 0, second.err.join('\n'))
     assert.equal(actions(fake.events).includes('tailscale.up'), false)
     assert.equal(fake.state.keys.length, 1)
   })
@@ -388,7 +521,7 @@ test('a finished fleet, or another name or host on a started one, is refused and
       assert.match(res.err.join('\n'), /already part of a fleet/)
       assert.match(res.err.join('\n'), /authority of acme \(auth\.acme\.test\)/)
     }
-    assert.equal((await hobby(INIT, env)).code, 7)
+    assert.equal((await hobby(INIT, env)).code, 0)
     const done = await hobby(INIT, env)
     assert.equal(done.code, 4)
     assert.match(done.err.join('\n'), /already the authority of acme, and every step of making it is done/)
@@ -406,7 +539,7 @@ test('a fleet left by F1a (a record with no steps) carries on from Headscale', a
     writeFileSync(layout.authorityRecord, JSON.stringify({ version: 1, name: rec.name, host: rec.host, createdAt: rec.createdAt }))
     fake.failAt.clear()
     const res = await hobby(INIT, env)
-    assert.equal(res.code, 7, res.err.join('\n'))
+    assert.equal(res.code, 0, res.err.join('\n'))
     assert.deepEqual(record(ctx).done, [...INIT_STEPS])
   })
 })
@@ -465,7 +598,7 @@ test('accounts without an Organization do not stop it', async () => {
   await withFleet(async (env, ctx) => {
     await createAdmin(await ensureIdentity(ctx), ADA)
     const res = await hobby(INIT, env)
-    assert.equal(res.code, 7, res.err.join('\n'))
+    assert.equal(res.code, 0, res.err.join('\n'))
   })
 })
 
@@ -496,14 +629,15 @@ test('it refuses to run against another box this machine is logged in to', async
     saveRemote(ctx.paths, { url: 'https://box.example.test', token: 'hob_x', name: 'laptop', addedAt: '2026-12-02T00:00:00.000Z' })
     const res = await hobby(INIT, env)
     assert.equal(res.code, 2)
-    assert.match(res.err.join('\n'), /on its authority box itself/)
+    assert.match(res.err.join('\n'), /is run on that box itself/)
     assert.equal(existsSync(ctx.paths.fleetDir), false)
   })
 })
 
-test('hobby --help lists fleet init under planned, not built', async () => {
+test('hobby --help lists fleet init and the export as built', async () => {
   const res = await hobby(['--help'], {})
   const text = res.out.join('\n')
-  const planned = text.slice(text.indexOf('planned, not built:'))
-  assert.match(planned, /hobby fleet init --name <fleet> --host <dns name> \[--tls-cert <f> --tls-key <f>\]/)
+  const built = text.slice(0, text.indexOf('planned, not built:'))
+  assert.match(built, /hobby fleet init --name <fleet> --host <dns name> \[--tls-cert <f> --tls-key <f>\]/)
+  assert.match(built, /hobby fleet authority export --out <file>/)
 })

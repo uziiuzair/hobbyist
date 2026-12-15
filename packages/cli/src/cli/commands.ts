@@ -9,7 +9,8 @@
 
 import { spawn, spawnSync } from 'node:child_process'
 import { hostname } from 'node:os'
-import { existsSync } from 'node:fs'
+import { closeSync, existsSync, openSync, rmSync, writeFileSync } from 'node:fs'
+import { generateRecoveryKey, recoveryKeyFile } from '../daemon/fleet/recovery.js'
 import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { basename, dirname, join as joinPath, resolve as resolvePath } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -49,6 +50,7 @@ import {
   type RawResponse,
   createAdminOverSocket,
   createOrgOverSocket,
+  fleetExportOverSocket,
   fleetInitOverSocket,
   orgStateOverSocket,
   setAdminPasswordOverSocket,
@@ -3357,54 +3359,136 @@ export async function cmdCreateOrg(io: Io, paths: Paths, positionals: string[], 
 }
 
 // `hobby fleet init --name <fleet> --host <dns name> [--tls-cert <file>
-// --tls-key <file>]`: make this box the authority of a new fleet (ADR 0024;
-// F1 of docs/fleet/specs/2026-11-23-mesh-and-membership-design.md). Run on
-// the box itself, over the unix socket. The daemon makes the CAs, starts
-// Headscale, brings the box onto the mesh and starts etcd as the only voter,
-// and says which steps are not built; this prints what was done and then
-// exits 7 for the rest, so a script can never take a half-made fleet for a
-// working one. Run again with the same name and host after a failure, it
-// carries on from the step that failed.
+// --tls-key <file>] [--recovery-key-out <file>]`: make this box the authority
+// of a new fleet (ADR 0024; F1 of
+// docs/fleet/specs/2026-11-23-mesh-and-membership-design.md). Run on the box
+// itself, over the unix socket. The daemon makes the CAs, starts Headscale,
+// brings the box onto the mesh, starts etcd as the only voter and writes the
+// first fleet document. Run again with the same name and host after a
+// failure, it carries on from the step that failed.
+//
+// The recovery key (F1 step 6) is made here, in the CLI, and only its public
+// half goes to the daemon. The private half is written to
+// --recovery-key-out, created 0600 before anything else happens so a bad
+// path fails first, or printed once. --json never carries it: a JSON body is
+// what scripts log, so --json needs --recovery-key-out.
 export async function cmdFleetInit(io: Io, paths: Paths, positionals: string[], flags: Flags): Promise<number> {
-  const usage = 'usage: hobby fleet init --name <fleet> --host <dns name> [--tls-cert <file> --tls-key <file>]'
+  const usage = 'usage: hobby fleet init --name <fleet> --host <dns name> [--tls-cert <file> --tls-key <file>] [--recovery-key-out <file>]'
   const name = flags.name
   const host = flags.host
   const tlsCert = flags['tls-cert']
   const tlsKey = flags['tls-key']
+  const keyOut = flags['recovery-key-out']
   if (
     positionals.length > 0 ||
     typeof name !== 'string' ||
     typeof host !== 'string' ||
     (tlsCert !== undefined && typeof tlsCert !== 'string') ||
-    (tlsKey !== undefined && typeof tlsKey !== 'string')
+    (tlsKey !== undefined && typeof tlsKey !== 'string') ||
+    (keyOut !== undefined && typeof keyOut !== 'string')
   ) {
     throw new UsageError(usage)
   }
-  // The daemon reads the files, from its own working directory.
-  const result = await fleetInitOverSocket(paths.socketPath, {
-    name,
-    host,
-    ...(typeof tlsCert === 'string' ? { tlsCert: resolvePath(io.cwd, tlsCert) } : {}),
-    ...(typeof tlsKey === 'string' ? { tlsKey: resolvePath(io.cwd, tlsKey) } : {}),
-  })
+  const json = flags.json === true
+  if (json && typeof keyOut !== 'string') {
+    throw new HobbyError('usage', 'with --json, give --recovery-key-out <file>', 'I never put the recovery key into JSON output, which scripts tend to log')
+  }
+  let keyFile: string | null = null
+  if (typeof keyOut === 'string') {
+    keyFile = resolvePath(io.cwd, keyOut)
+    try {
+      closeSync(openSync(keyFile, 'wx', 0o600))
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      throw new HobbyError(
+        'usage',
+        code === 'EEXIST' ? `${keyFile} already exists, and I will not write a recovery key over it` : `I cannot write the recovery key to ${keyFile}: ${String(code ?? err)}`,
+        'give --recovery-key-out a new file'
+      )
+    }
+  }
+  const key = await generateRecoveryKey()
+  let result: Awaited<ReturnType<typeof fleetInitOverSocket>>
+  try {
+    // The daemon reads the TLS files, from its own working directory.
+    result = await fleetInitOverSocket(paths.socketPath, {
+      name,
+      host,
+      ...(typeof tlsCert === 'string' ? { tlsCert: resolvePath(io.cwd, tlsCert) } : {}),
+      ...(typeof tlsKey === 'string' ? { tlsKey: resolvePath(io.cwd, tlsKey) } : {}),
+      recoveryRecipient: key.recipient,
+    })
+  } catch (err) {
+    if (keyFile !== null) rmSync(keyFile, { force: true })
+    throw err
+  }
+  if (keyFile !== null) {
+    if (result.recoveryKey.made) writeFileSync(keyFile, recoveryKeyFile(key, result.fleet.name), { mode: 0o600 })
+    else rmSync(keyFile, { force: true })
+  }
+  if (result.dns.warning !== null) io.err(`warning: ${result.dns.warning}`)
+  if (json) {
+    io.out(JSON.stringify({ ...result, recoveryKey: { ...result.recoveryKey, file: result.recoveryKey.made ? keyFile : null } }))
+    return 0
+  }
+  io.out(
+    result.resumed
+      ? `I carried on making the fleet ${result.fleet.name} from where it stopped.`
+      : `I made the two certificate authorities for the fleet ${result.fleet.name}, in ${result.ca.dir}.`
+  )
+  io.out(`  fleet CA  sha256 ${result.ca.fleet.sha256}  valid until ${result.ca.fleet.notAfter.slice(0, 10)}`)
+  io.out(`  peer CA   sha256 ${result.ca.peer.sha256}  valid until ${result.ca.peer.notAfter.slice(0, 10)}`)
+  io.out('Their keys never leave this box. Keep it safe: every node of the fleet will trust them.')
+  if (result.dns.verdict === 'here') {
+    io.out(`${result.fleet.host} points at this box (${result.dns.confirmedBy?.address}).`)
+  }
+  io.out(
+    `Headscale answers at ${result.headscale.serverUrl}, with ${result.headscale.tls === 'acme' ? 'a certificate from its built-in ACME' : 'the certificate you gave me'}.`
+  )
+  io.out(`This box is on the mesh as ${result.mesh.hostname}, at ${result.mesh.ip}.`)
+  io.out(`etcd ${result.etcd.version} is running as the only voter at ${result.etcd.endpoint}, with authentication on.`)
+  io.out(`The fleet document is at epoch ${result.fleetDocument.epoch}, signed by the fleet CA, with this box its only member.`)
+  io.out(
+    result.listener.running
+      ? `The fleet listener answers at ${result.listener.url}, to fleet certificates only.`
+      : `The fleet listener is not running: ${result.listener.reason ?? 'unknown'}.`
+  )
+  io.out('')
+  if (!result.recoveryKey.made) {
+    io.out(`The recovery key was made on an earlier run and shown then. I keep only its public half, ${result.recoveryKey.recipient}.`)
+  } else if (keyFile !== null) {
+    io.out(`I wrote the fleet's recovery key to ${keyFile}, readable by you only.`)
+    io.out('Move it off this box now and keep it with your other recovery codes, off every box in the fleet.')
+    io.out('It is the only thing that opens the authority\'s exports, so without it a lost authority cannot be replaced.')
+  } else {
+    io.out('This is the fleet\'s recovery key. I show it once and keep it nowhere:')
+    io.out('')
+    io.out(`  ${key.identity}`)
+    io.out('')
+    io.out('Write it down now and keep it with your other recovery codes, off every box in the fleet.')
+    io.out('It is the only thing that opens the authority\'s exports, so without it a lost authority cannot be replaced.')
+  }
+  return 0
+}
+
+// `hobby fleet authority export --out <file>`: the authority's state as one
+// tar encrypted to the recovery key (F7 "Losing the authority",
+// fleet/export.ts). The daemon writes the file, 0600, and refuses one that
+// exists. Only the recovery key opens it, and no box holds that.
+export async function cmdFleetAuthorityExport(io: Io, paths: Paths, positionals: string[], flags: Flags): Promise<number> {
+  const out = flags.out
+  if (positionals.length > 0 || typeof out !== 'string') {
+    throw new UsageError('usage: hobby fleet authority export --out <file>')
+  }
+  const result = await fleetExportOverSocket(paths.socketPath, { out: resolvePath(io.cwd, out) })
   if (flags.json === true) {
     io.out(JSON.stringify(result))
-  } else {
-    io.out(
-      result.resumed
-        ? `I carried on making the fleet ${result.fleet.name} from where it stopped.`
-        : `I made the two certificate authorities for the fleet ${result.fleet.name}, in ${result.ca.dir}.`
-    )
-    io.out(`  fleet CA  sha256 ${result.ca.fleet.sha256}  valid until ${result.ca.fleet.notAfter.slice(0, 10)}`)
-    io.out(`  peer CA   sha256 ${result.ca.peer.sha256}  valid until ${result.ca.peer.notAfter.slice(0, 10)}`)
-    io.out('Their keys never leave this box. Keep it safe: every node of the fleet will trust them.')
-    io.out(
-      `Headscale answers at ${result.headscale.serverUrl}, with ${result.headscale.tls === 'acme' ? 'a certificate from its built-in ACME' : 'the certificate you gave me'}.`
-    )
-    io.out(`This box is on the mesh as ${result.mesh.hostname}, at ${result.mesh.ip}.`)
-    io.out(`etcd ${result.etcd.version} is running as the only voter at ${result.etcd.endpoint}, with authentication on.`)
+    return 0
   }
-  throw new NotBuiltError('fleet init', `check that ${result.fleet.host} points here, write the first fleet document and make the recovery key`)
+  io.out(`I wrote the authority of ${result.fleet.name} to ${result.out}, ${result.bytes} bytes, encrypted to the recovery key ${result.recipient}.`)
+  io.out(`It holds the CAs, this box's certificates, the fleet document at epoch ${result.epoch}, Headscale's database and keys, tailscaled's state and an etcd snapshot.`)
+  io.out('Only the recovery key opens it. Keep a copy off this box.')
+  return 0
 }
 
 // What `hobby add` will one day offer. Capabilities, not software: a person

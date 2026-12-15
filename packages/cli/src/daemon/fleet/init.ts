@@ -12,10 +12,18 @@
 //   etcd          step 5: etcd.conf.yml, then restart etcd as the only voter
 //   etcd-users    step 5: the root and authority users, the authority role,
 //                 `auth enable`, then a read as each user
+//   fleet-document  step 5: the first fleet document, epoch 1, the authority
+//                 its only member, signed with the fleet CA (document.ts),
+//                 kept in fleet/document.json and written to /hobby/v1/fleet
+//   recovery-key  step 6: the recovery key's public half, kept in fleet.json.
+//                 The CLI made the key pair and keeps the private half
+//                 (recovery.ts); the daemon never sees it.
 //
-// Not built: the DNS check of step 1, the first fleet document of step 5,
-// the recovery key of step 6, and authority mode. The route answers with
-// them in `notBuilt`, and the CLI exits 7.
+// Step 1's DNS check runs first on every run, and only warns: whether the
+// name points at this box cannot be decided reliably from behind a
+// provider's NAT (dns-check.ts, and the spec's amendment of 2026-12-15).
+// Once every step is done, init asks the fleet listener to start, which it
+// does when the daemon runs in authority mode (listener.ts).
 //
 // The CA step is the 2026-12-15 F1a slice and works as it did: everything is
 // made in a staging directory and renamed into place as fleet/. Every later
@@ -30,27 +38,39 @@
 // The system services are reached only through `FleetSystem` (system.ts), so
 // the whole flow is tested against fakes.
 
-import { X509Certificate, createPrivateKey, randomBytes } from 'node:crypto'
+import { X509Certificate, createPrivateKey, randomBytes, randomUUID } from 'node:crypto'
 import { chmodSync, chownSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { HobbyError, normalizeHostname, validateName } from '@hobby.sh/core'
 import { getOrg } from '@hobby.sh/identity'
 import { parseTailscaleIp } from '../tailnet.js'
 import type { DaemonContext } from '../context.js'
-import { caFiles, createAuthorityCas, loadAuthorityCa, readPeerRevocationList, writeFileAtomic } from './ca-store.js'
 import {
-  AUTHORITY_NODE_ID,
-  certificateToPem,
-  generateLeafKeys,
-  issueCertificate,
-  privateKeyToPem,
-  type CertificateAuthority,
-  type LeafProfile,
-} from './ca.js'
-import { ETCD_CLIENT_PORT, fleetLayout, renderEtcdConfig, type FleetLayout } from './etcd-config.js'
+  AUTHORITY_CERTS,
+  INIT_STEPS,
+  certPaths,
+  doneSteps,
+  isFinished,
+  publishFleetDocument,
+  readAuthorityRecord,
+  saveAuthorityRecord,
+  withAuthorityIndex,
+  writeFleetDocumentToIndex,
+  type AuthorityRecord,
+  type FleetListenerState,
+  type InitStep,
+} from './authority.js'
+import { caFiles, createAuthorityCas, loadAuthorityCa, readPeerRevocationList, writeFileAtomic } from './ca-store.js'
+import { AUTHORITY_NODE_ID, certificateToPem, generateLeafKeys, issueCertificate, privateKeyToPem, type CertificateAuthority } from './ca.js'
+import { checkDns, type DnsCheck } from './dns-check.js'
+import { FLEET_DOCUMENT_KEY, FLEET_PROTOCOL, certificateFingerprint, readLocalFleetDocument, type FleetDocument } from './document.js'
+import { ETCD_CLIENT_PORT, fleetLayout, renderEtcdConfig } from './etcd-config.js'
 import { FLEET_HEADSCALE_USER, renderHeadscaleConfig, type HeadscaleTls } from './headscale.js'
-import { INDEX_PREFIX, type IndexAdmin, type IndexConnection, type IndexStatus } from './index-client.js'
+import { INDEX_PREFIX, type IndexAdmin, type IndexStatus } from './index-client.js'
+import { checkRecoveryRecipient } from './recovery.js'
 import { defaultFleetSystem, type FleetSystem } from './system.js'
+
+export { INIT_STEPS, certPaths, type InitStep }
 
 export interface FleetInitInput {
   name: string
@@ -59,6 +79,9 @@ export interface FleetInitInput {
   // neither; neither means Headscale's built-in ACME.
   tlsCert?: string
   tlsKey?: string
+  // The recovery key's public half, an age X25519 recipient (recovery.ts).
+  // Required until the recovery-key step is done; ignored after.
+  recoveryRecipient?: string
 }
 
 export interface CaSummary {
@@ -68,11 +91,9 @@ export interface CaSummary {
   notAfter: string
 }
 
-export const INIT_STEPS = ['ca', 'headscale', 'mesh', 'certificates', 'etcd', 'etcd-users'] as const
-export type InitStep = (typeof INIT_STEPS)[number]
-
-// The F1 steps this build does not do yet, in order.
-export const NOT_BUILT_STEPS = ['dns-check', 'fleet-document', 'recovery-key'] as const
+// The F1 steps this build does not do yet, in order. None since F1c: the
+// field stays in the answer so a script that reads it keeps working.
+export const NOT_BUILT_STEPS: readonly string[] = []
 
 export interface FleetInitResult {
   fleet: { name: string; host: string; createdAt: string }
@@ -82,6 +103,13 @@ export interface FleetInitResult {
   headscale: { serverUrl: string; tls: HeadscaleTls['mode']; user: string }
   mesh: { ip: string; hostname: string; headscaleNodeId: string | null }
   etcd: { endpoint: string; version: string; memberId: string; authEnabled: boolean; made: string[] }
+  dns: DnsCheck
+  fleetDocument: { key: string; fleetId: string; epoch: number; authorityGeneration: number; members: string[] }
+  // `made` is false when an earlier run made it: the private half was shown
+  // then, and the recipient sent this time was not used.
+  recoveryKey: { recipient: string; made: boolean }
+  // Whether the fleet listener is serving, which it does in authority mode.
+  listener: FleetListenerState
   notBuilt: string[]
 }
 
@@ -89,35 +117,6 @@ export interface FleetInitResult {
 export const AUTHORITY_HOSTNAME = AUTHORITY_NODE_ID
 // A pre-auth key for the authority's own join. It is used at once.
 const AUTHORITY_KEY_EXPIRY = '10m'
-
-// fleet/authority/fleet.json. Version 1 from F1a had name, host and
-// createdAt only; `done` and the rest are added by this slice, and a record
-// without `done` is a fleet whose CA step finished.
-interface AuthorityRecord {
-  version: 1
-  name: string
-  host: string
-  createdAt: string
-  done?: InitStep[]
-  tls?: HeadscaleTls['mode']
-  // Set just before `tailscale up`, so a run that stopped after it knows the
-  // tailnet tailscaled is on is the fleet's own.
-  meshJoining?: boolean
-  meshIp?: string
-}
-
-// The certificates the authority holds for itself, as F1's table lists them.
-const AUTHORITY_CERTS: ReadonlyArray<{ file: string; profile: LeafProfile; ca: 'fleet' | 'peer'; meshIp: boolean; nodeId: boolean }> = [
-  { file: 'node-client', profile: 'node-client', ca: 'fleet', meshIp: false, nodeId: true },
-  { file: 'listener', profile: 'listener', ca: 'fleet', meshIp: true, nodeId: true },
-  { file: 'etcd-server', profile: 'etcd-server', ca: 'fleet', meshIp: true, nodeId: true },
-  { file: 'etcd-peer', profile: 'etcd-peer', ca: 'peer', meshIp: true, nodeId: false },
-  { file: 'root', profile: 'root', ca: 'fleet', meshIp: false, nodeId: false },
-]
-
-export function certPaths(layout: FleetLayout, file: string): { cert: string; key: string } {
-  return { cert: join(layout.certsDir, `${file}.crt`), key: join(layout.certsDir, `${file}.key`) }
-}
 
 async function summarize(ca: CertificateAuthority): Promise<CaSummary> {
   const digest = Buffer.from(await ca.certificate.getThumbprint('SHA-256')).toString('hex')
@@ -162,19 +161,6 @@ function readTlsFiles(input: FleetInitInput, host: string): TlsFiles | null {
   }
   if (!matches) throw new HobbyError('usage', `the key in ${input.tlsKey} does not belong to the certificate in ${input.tlsCert}`)
   return { cert, key }
-}
-
-function readRecord(layout: FleetLayout): AuthorityRecord | null {
-  if (!existsSync(layout.authorityRecord)) return null
-  return JSON.parse(readFileSync(layout.authorityRecord, 'utf8')) as AuthorityRecord
-}
-
-function saveRecord(layout: FleetLayout, record: AuthorityRecord): void {
-  writeFileAtomic(layout.authorityRecord, `${JSON.stringify(record, null, 2)}\n`, 0o600)
-}
-
-function doneSteps(record: AuthorityRecord): InitStep[] {
-  return record.done ?? ['ca']
 }
 
 async function waitFor<T>(system: FleetSystem, limitMs: number, attempt: () => Promise<T | null>): Promise<{ value: T | null; lastError: unknown }> {
@@ -233,7 +219,7 @@ async function runInit(
 
   let record: AuthorityRecord | null = null
   if (existsSync(paths.fleetDir)) {
-    record = readRecord(layout)
+    record = readAuthorityRecord(layout)
     if (record === null || record.name !== input.name || record.host !== host) {
       throw new HobbyError(
         'conflict',
@@ -241,7 +227,7 @@ async function runInit(
         record === null ? `its fleet state is in ${paths.fleetDir}` : `it is the authority of ${record.name} (${record.host}); its fleet state is in ${paths.fleetDir}`
       )
     }
-    if (INIT_STEPS.every((step) => doneSteps(record as AuthorityRecord).includes(step))) {
+    if (isFinished(record)) {
       throw new HobbyError('conflict', `this box is already the authority of ${record.name}, and every step of making it is done`, `its fleet state is in ${paths.fleetDir}`)
     }
   }
@@ -279,6 +265,19 @@ async function runInit(
     throw new HobbyError('usage', 'there is no headscale group on this box, so Headscale could not read the TLS key', 'install the fleet authority first: ./install.sh --fleet-authority, as root')
   }
 
+  // The recovery key's public half is needed at the last step, and asked
+  // for before the first, so a run never stops there for want of it.
+  let recoveryRecipient: string | null = null
+  if (record === null || !doneSteps(record).includes('recovery-key')) {
+    if (input.recoveryRecipient === undefined) {
+      throw new HobbyError('usage', 'fleet init needs the recovery key\'s public half', '`hobby fleet init` makes the key pair and sends it; POST /v1/fleet/init takes it as recoveryRecipient')
+    }
+    recoveryRecipient = checkRecoveryRecipient(input.recoveryRecipient)
+  }
+
+  // Step 1, as a warning (dns-check.ts).
+  const dns = await checkDns(host, system.dns)
+
   if (record === null) {
     record = await createFleetWithCas(paths.fleetDir, input.name, host, now)
   }
@@ -287,7 +286,7 @@ async function runInit(
   const mark = (step: InitStep): void => {
     const done = doneSteps(current)
     if (!done.includes(step)) current.done = [...done, step]
-    saveRecord(layout, current)
+    saveAuthorityRecord(layout, current)
   }
   const isDone = (step: InitStep): boolean => doneSteps(current).includes(step)
   // A failed step says which it was and how to carry on. Nothing is undone:
@@ -347,7 +346,7 @@ async function runInit(
       const userId = await fleetUserId(system)
       const key = await system.headscale.createPreAuthKey(userId, AUTHORITY_KEY_EXPIRY)
       current.meshJoining = true
-      saveRecord(layout, current)
+      saveAuthorityRecord(layout, current)
       await system.services.start('tailscaled')
       // The exit code of `tailscale up` is not trusted (F2 step 2): once in
       // the F0 run it reported a stale error after a join that worked. The
@@ -403,24 +402,8 @@ async function runInit(
   })
 
   const endpoint = `https://${meshIp}:${ETCD_CLIENT_PORT}`
-  const connectAs = (file: 'root' | 'node-client'): IndexConnection => {
-    const files = certPaths(layout, file)
-    return {
-      endpoints: [endpoint],
-      serverName: AUTHORITY_NODE_ID,
-      caPem: readFileSync(caFiles(paths.fleetCaDir, 'fleet').certificate, 'utf8'),
-      certPem: readFileSync(files.cert, 'utf8'),
-      keyPem: readFileSync(files.key, 'utf8'),
-    }
-  }
-  const withIndex = async <T>(file: 'root' | 'node-client', use: (admin: IndexAdmin) => Promise<T>): Promise<T> => {
-    const admin = system.openIndex(connectAs(file))
-    try {
-      return await use(admin)
-    } finally {
-      admin.close()
-    }
-  }
+  const withIndex = <T>(file: 'root' | 'node-client', use: (admin: IndexAdmin) => Promise<T>): Promise<T> =>
+    withAuthorityIndex(system, paths, meshIp, file, use)
   const waitForEtcd = async (): Promise<IndexStatus> => {
     const healthy = await waitFor(system, system.timing.etcdReadyMs, () => withIndex('root', (admin) => admin.status()))
     if (healthy.value === null) {
@@ -462,7 +445,58 @@ async function runInit(
     await withIndex('node-client', (admin) => admin.countKeys(INDEX_PREFIX))
   })
 
+  await step('fleet-document', async () => {
+    if (current.fleetId === undefined) {
+      current.fleetId = randomUUID()
+      saveAuthorityRecord(layout, current)
+    }
+    const fleetId = current.fleetId
+    // A run that stopped after signing kept the document: write that one
+    // again rather than sign a second epoch 1.
+    const kept = await readLocalFleetDocument(layout.document, { fleetCa: fleetCa.certificate, fleetId })
+    if (kept !== null) {
+      await writeFleetDocumentToIndex(system, paths, meshIp, kept.jwt)
+      return
+    }
+    const etcdStatus = await waitForEtcd()
+    const document: FleetDocument = {
+      epoch: 1,
+      authorityGeneration: 1,
+      fleetId,
+      name: current.name,
+      authorityHost: current.host,
+      protocol: FLEET_PROTOCOL,
+      etcdClusterId: etcdStatus.clusterId,
+      members: [
+        {
+          id: AUTHORITY_NODE_ID,
+          label: AUTHORITY_NODE_ID,
+          meshAddress: meshIp,
+          role: 'authority',
+          certFingerprints: [certificateFingerprint(readFileSync(certPaths(layout, 'node-client').cert, 'utf8'))],
+          joinedAt: current.createdAt,
+        },
+      ],
+      revoked: [],
+      identity: null,
+    }
+    await publishFleetDocument(system, paths, meshIp, document, now)
+  })
+
+  let recoveryMade = false
+  await step('recovery-key', async () => {
+    if (recoveryRecipient === null) throw new HobbyError('internal', 'no recovery recipient at the recovery-key step')
+    current.recoveryRecipient = recoveryRecipient
+    recoveryMade = true
+  })
+
   const status = await waitForEtcd()
+  const kept = await readLocalFleetDocument(layout.document, { fleetCa: fleetCa.certificate, fleetId: current.fleetId as string })
+  if (kept === null) throw new HobbyError('internal', 'the fleet-document step is recorded as done with no document')
+  const listener: FleetListenerState =
+    ctx.fleetListener === undefined
+      ? { running: false, url: null, reason: 'this daemon is not in authority mode (HOBBY_FLEET_ROLE=authority)' }
+      : await ctx.fleetListener.refresh()
   let headscaleNodeId: string | null = null
   try {
     const node = (await system.headscale.listNodes()).find((n) => n.ipAddresses.includes(meshIp))
@@ -483,6 +517,16 @@ async function runInit(
     headscale: { serverUrl: `https://${host}`, tls: current.tls ?? tls.mode, user: FLEET_HEADSCALE_USER },
     mesh: { ip: meshIp, hostname: AUTHORITY_HOSTNAME, headscaleNodeId },
     etcd: { endpoint, version: status.version, memberId: status.memberId, authEnabled: status.authEnabled, made },
+    dns,
+    fleetDocument: {
+      key: FLEET_DOCUMENT_KEY,
+      fleetId: kept.document.fleetId,
+      epoch: kept.document.epoch,
+      authorityGeneration: kept.document.authorityGeneration,
+      members: kept.document.members.map((m) => m.id),
+    },
+    recoveryKey: { recipient: current.recoveryRecipient as string, made: recoveryMade },
+    listener,
     notBuilt: [...NOT_BUILT_STEPS],
   }
 }
