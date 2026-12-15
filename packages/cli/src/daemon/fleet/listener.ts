@@ -39,7 +39,7 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http'
 import net from 'node:net'
 import type tls from 'node:tls'
 import { HobbyError } from '@hobby.sh/core'
-import { startTlsTerminator, type TlsTerminator } from '@hobby.sh/proxy'
+import { holdUntilPiped, startTlsTerminator, type TlsTerminator } from '@hobby.sh/proxy'
 import type { DaemonContext } from '../context.js'
 import { matchRoute, type RouteResult } from '../route-table.js'
 import { certPaths, readAuthorityRecord, isFinished, type FleetListenerControl, type FleetListenerState } from './authority.js'
@@ -240,14 +240,23 @@ export async function startFleetListener(opts: FleetListenerOptions): Promise<Fl
   const appPort = (app.address() as net.AddressInfo).port
 
   // A decrypted connection, piped to the internal HTTP server.
+  // Every connection, so close() can end them: a client that keeps its
+  // connection open would otherwise hold close() up (Bun's https client
+  // keeps one even with no agent).
+  const open = new Set<net.Socket>()
+  const track = (socket: net.Socket): void => {
+    open.add(socket)
+    socket.once('close', () => open.delete(socket))
+  }
   const onTls = (socket: tls.TLSSocket): void => {
+    track(socket)
     const raw = socket.getPeerCertificate(true) as { raw?: Buffer } | null
     const peer: PeerCertificate = {
       der: raw?.raw !== undefined && raw.raw.length > 0 ? new Uint8Array(raw.raw) : null,
       authorized: socket.authorized === true,
       error: socket.authorizationError === undefined || socket.authorizationError === null ? null : String(socket.authorizationError),
     }
-    socket.pause()
+    const pipeTo = holdUntilPiped(socket)
     const upstream = net.createConnection({ host: '127.0.0.1', port: appPort })
     let key: number | null = null
     const finish = (): void => {
@@ -265,7 +274,7 @@ export async function startFleetListener(opts: FleetListenerOptions): Promise<Fl
     upstream.once('connect', () => {
       key = upstream.localPort ?? null
       if (key !== null) peers.set(key, peer)
-      socket.pipe(upstream)
+      pipeTo(upstream)
       upstream.pipe(socket)
     })
   }
@@ -279,6 +288,7 @@ export async function startFleetListener(opts: FleetListenerOptions): Promise<Fl
   }
   const outer = net.createServer((socket) => {
     socket.on('error', () => {})
+    track(socket)
     terminator.relay(socket, undefined)
   })
   try {
@@ -299,7 +309,9 @@ export async function startFleetListener(opts: FleetListenerOptions): Promise<Fl
   return {
     port,
     async close() {
-      await new Promise<void>((resolve) => outer.close(() => resolve()))
+      const closing = new Promise<void>((resolve) => outer.close(() => resolve()))
+      for (const socket of open) socket.destroy()
+      await closing
       await terminator.close()
       app.closeAllConnections?.()
       await new Promise<void>((resolve) => app.close(() => resolve()))
