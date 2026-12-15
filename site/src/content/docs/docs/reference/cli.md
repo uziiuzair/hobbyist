@@ -1053,19 +1053,34 @@ exit `2`.
 
 ## Fleets
 
-Several boxes joined into one fleet (ADR 0024) are planned. Only the first
-step of making one is built.
+Several boxes joined into one fleet (ADR 0024) are planned. Making the
+fleet's authority is partly built.
 
 ### `hobby fleet init --name <fleet> --host <dns name>`
 
-**Planned, not built.** Run on the box that will be the fleet's authority. It
-refuses a box that already has a project, an Organization or a fleet (exit
-`4`). Otherwise it makes the fleet's two certificate authorities under
-`$HOBBY_HOME/fleet/authority/ca/`, prints their SHA-256 fingerprints, and then
-says the rest (Headscale, the mesh, etcd, the recovery key) is not built and
-exits `7`. Running it again on the same box is refused. Works on the box
+**Planned, not built.** Run on the box that will be the fleet's authority, a
+Linux box installed with `./install.sh --fleet-authority` (as root), which
+puts Headscale, etcd and tailscale on it as system services. It refuses a
+box that is not Linux, is missing those services (exit `2`), or already has
+a project, an Organization or a fleet (exit `4`).
+
+It makes the fleet's two certificate authorities under
+`$HOBBY_HOME/fleet/authority/ca/`, writes Headscale's config and restarts it,
+brings the box onto the fleet's mesh, starts etcd as the fleet's only voter
+with authentication on, and prints the fingerprints, the mesh address and
+etcd's address. Then it says the rest (checking the DNS name, the first
+fleet document, the recovery key) is not built and exits `7`.
+
+Headscale gets its certificate from its built-in ACME, which needs
+`<dns name>` to point at this box and port 443 open to the internet. With
+`--tls-cert <file> --tls-key <file>` it uses that certificate and key
+instead, which must name `<dns name>`.
+
+If a step fails, it says which and exits non-zero. Running it again with the
+same `--name` and `--host` carries on from that step. Another name or host,
+or a fleet whose steps are all done, is refused (exit `4`). Works on the box
 itself only, like `hobby create org`. Accepts `--json`, which prints what was
-made and a `not_built` error envelope.
+done and a `not_built` error envelope.
 
 ## Exit codes
 
