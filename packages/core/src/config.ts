@@ -198,6 +198,16 @@ export interface HobbyConfig {
   // an operator who fronts Studio with their own reverse proxy or tunnel.
   // HOBBY_STUDIO_HOSTS, comma-separated. Optional, and absent means none.
   studioHosts?: string[]
+  // This box's role in a fleet (ADR 0024). `authority` is authority mode
+  // (docs/fleet/specs/2026-11-23-mesh-and-membership-design.md, F1): the
+  // daemon starts the fleet listener and nothing of the data plane, no
+  // proxy, no Caddy, no containers, no hibernator, and refuses new projects.
+  // HOBBY_FLEET_ROLE. Optional and absent on every other box, which behaves
+  // exactly as before.
+  fleetRole?: FleetRole
+  // The fleet listener's port, on the mesh address only (F5). Optional;
+  // absent means 7438. HOBBY_FLEET_PORT.
+  fleetPort?: number
   // The project this directory belongs to, written by `hobby link` (ADR 0018).
   // Null means unlinked, and commands that need a project ask for one.
   project: string | null
@@ -339,6 +349,9 @@ const PORT_MAX = 65535
 
 export type SleepMode = 'freeze' | 'stop'
 
+// Only the authority has a role so far. A data node's (F2) comes with joins.
+export type FleetRole = 'authority'
+
 export const DEFAULT_SLEEP_MODE: SleepMode = 'freeze'
 
 // An hour. Long enough that someone who steps away from a site and comes
@@ -422,6 +435,22 @@ function readEnvConfig(env: NodeJS.ProcessEnv): Partial<HobbyConfig> {
   }
   if (env.HOBBY_CADDY_STUDIO_HOST !== undefined) {
     config.caddyStudioHost = env.HOBBY_CADDY_STUDIO_HOST
+  }
+  // An empty value is unset, as a unit's `Environment=HOBBY_FLEET_ROLE=` is.
+  // Anything else but `authority` is refused: a typo must not start a
+  // fleet's authority as an ordinary box with Docker and a proxy.
+  if (env.HOBBY_FLEET_ROLE !== undefined && env.HOBBY_FLEET_ROLE !== '') {
+    if (env.HOBBY_FLEET_ROLE !== 'authority') {
+      throw new HobbyError(
+        'usage',
+        `HOBBY_FLEET_ROLE must be "authority", got ${JSON.stringify(env.HOBBY_FLEET_ROLE)}`,
+        'set it to authority on a fleet\'s authority box, and leave it unset everywhere else'
+      )
+    }
+    config.fleetRole = 'authority'
+  }
+  if (env.HOBBY_FLEET_PORT !== undefined) {
+    config.fleetPort = envInteger('HOBBY_FLEET_PORT', env.HOBBY_FLEET_PORT, 0, PORT_MAX)
   }
   if (env.HOBBY_STUDIO_HOSTS !== undefined) {
     config.studioHosts = env.HOBBY_STUDIO_HOSTS.split(',')

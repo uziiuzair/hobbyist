@@ -143,7 +143,8 @@ test('the authority daemon unit does not require docker.service', () => {
   assert.ok(unit.split('\n').includes('ExecStart=/usr/local/bin/hobby daemon'))
   assert.ok(unit.split('\n').includes('User=root'))
   assert.ok(unit.split('\n').includes('RestartForceExitStatus=75'))
-  assert.doesNotMatch(unit, /HOBBY_FLEET_ROLE/)
+  // Authority mode: the fleet listener, no proxy, Caddy or containers.
+  assert.ok(unit.split('\n').includes('Environment=HOBBY_FLEET_ROLE=authority'))
 })
 
 test('sh.hobbyist.etcd.plist: label, arguments, disabled until enabled, kept alive', () => {

@@ -3995,6 +3995,13 @@ async function dispatch(ctx: DaemonContext, req: IncomingMessage): Promise<Route
     throw new HobbyError('not_found', `unknown route: ${method} ${url.pathname}`, 'see docs/api/openapi.yaml for the route list')
   }
 
+  // Authority mode (ADR 0024 decision 2): the authority holds no projects,
+  // so every change to a project, a resource, a snapshot or an import is
+  // refused in one place. Reads answer as usual, with nothing in them.
+  if (ctx.config.fleetRole === 'authority' && method !== 'GET' && /^v1\/(projects|resources|snapshots|import)(\/|$)/.test(found.route.pattern)) {
+    throw new HobbyError('conflict', "this box is a fleet's authority, and an authority holds no projects", 'make projects on a data node of the fleet')
+  }
+
   // Decoded here, once, for every route, as the old chain did per branch.
   const params: Record<string, string> = {}
   for (const [key, value] of Object.entries(found.params)) {

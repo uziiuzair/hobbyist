@@ -39,6 +39,7 @@ import { drainableQueues, queueDeliverFn, queueStateOf, retentionTargets } from 
 import { deleteProject, handleRequest } from './routes.js'
 import { createStudioApp, FRONT_DOOR_HEADER } from './studio/routes.js'
 import { openIdentityIfPresent } from './identity.js'
+import { startFleetListenerManager } from './fleet/listener.js'
 import { resolveProxyHosts } from './proxy-hosts.js'
 
 const execFileAsync = promisify(execFile)
@@ -492,7 +493,9 @@ export async function startDaemon(
   // every start anyway.
   const frontDoorSecret = randomBytes(32).toString('base64url')
   let tcpServer: http.Server | null = null
-  if (opts.apiPort !== null) {
+  // Not in authority mode: Studio is reached through Caddy, which the
+  // authority does not run, and the authority has nothing to show in it.
+  if (opts.apiPort !== null && ctx.config.fleetRole !== 'authority') {
     // Wrapped in createStudioApp, unlike the unix socket above: this is the
     // listener Caddy is the sole intended caller of (ADR 0008), so it is
     // the one place login, logout, session-check and the session gate for
@@ -515,6 +518,117 @@ export async function startDaemon(
     await listen(tcpServer, { port: opts.apiPort, host: '127.0.0.1' })
   }
 
+  // Authority mode (HOBBY_FLEET_ROLE=authority, ADR 0024 F1): the fleet
+  // listener and nothing of the data plane. No proxy, no HTTP router, no
+  // Caddy, no hibernator, no queue endpoint and no container is touched,
+  // which is what lets the authority run with no Docker installed.
+  const authority = ctx.config.fleetRole === 'authority'
+  const dataPlane = authority ? null : await startDataPlane(ctx, opts, frontDoorSecret)
+  const fleetListener = authority ? startFleetListenerManager(ctx) : null
+  if (fleetListener !== null) {
+    ctx.fleetListener = fleetListener
+    const state = await fleetListener.refresh()
+    console.error(
+      state.running
+        ? `daemon: authority mode, the fleet listener answers at ${state.url}`
+        : `daemon: authority mode, the fleet listener is not running yet: ${state.reason ?? 'unknown'}`
+    )
+  }
+
+
+  let shutdownPromise: Promise<void> | null = null
+
+  // Idempotent and shared between the signal handlers and the returned
+  // close(): whichever fires first runs the real shutdown, and every other
+  // caller (including a second SIGTERM arriving while the first is still in
+  // flight) just awaits the same promise instead of racing a second one.
+  function performShutdown(mode: ShutdownMode): Promise<void> {
+    if (shutdownPromise !== null) {
+      return shutdownPromise
+    }
+    // Before anything else: a proxy lost from here on is not respawned.
+    dataPlane?.beginShutdown(mode)
+    shutdownPromise = (async () => {
+
+      // server.close() stops accepting new connections and waits for
+      // in-flight requests to finish before its callback fires: this is
+      // "stop accepting, finish in-flight requests" from the brief, for
+      // free, from node:http itself. The queue endpoint closes alongside the
+      // other two listeners for the same reason: a producer shim mid-send
+      // finishes its request, but no new enqueue is accepted once shutdown
+      // has started.
+      await Promise.all([
+        closeServer(socketServer),
+        tcpServer ? closeServer(tcpServer) : Promise.resolve(),
+        dataPlane?.stopAccepting() ?? Promise.resolve(),
+        fleetListener?.close() ?? Promise.resolve(),
+      ])
+
+      await dataPlane?.stop(mode)
+
+
+      try {
+        await rm(opts.socketPath, { force: true })
+      } catch (err) {
+        console.error(`daemon shutdown: failed to remove socket file: ${errorMessage(err)}`)
+      }
+
+      // Last, and never allowed to throw: releasing the lock is what lets the
+      // next daemon start, so a failure here must not become the reason the
+      // rest of a clean shutdown is reported as unclean.
+      try {
+        opts.onShutdown?.()
+      } catch (err) {
+        console.error(`daemon shutdown: failed to release the daemon lock: ${errorMessage(err)}`)
+      }
+    })()
+    return shutdownPromise
+  }
+
+  const shutdownAndExit = (mode: ShutdownMode, exitCode: number): void => {
+    performShutdown(mode)
+      .then(() => process.exit(exitCode))
+      .catch((err: unknown) => {
+        console.error(`daemon: shutdown failed: ${errorMessage(err)}`)
+        process.exit(1)
+      })
+  }
+
+  const onRestart = (): void => shutdownAndExit('restart', 0)
+  const onStop = (): void => shutdownAndExit('stop', 0)
+  const onTerm = (): void => {
+    const { mode, exitCode, requested } = onSigterm(ctx.paths.home, opts.sigterm ?? 'restart')
+    if (requested) console.error('daemon: restarting as `hobby daemon restart` asked; the proxy and its sessions stay up')
+    shutdownAndExit(mode, exitCode)
+  }
+  process.on('SIGTERM', onTerm)
+  process.on('SIGINT', onRestart)
+  process.on('SIGUSR2', onStop)
+
+  return {
+    async close(mode: ShutdownMode = 'stop'): Promise<void> {
+      process.off('SIGTERM', onTerm)
+      process.off('SIGINT', onRestart)
+      process.off('SIGUSR2', onStop)
+      await performShutdown(mode)
+    },
+  }
+}
+
+
+// The data plane: everything a box that holds projects runs beside the
+// control API, and everything authority mode leaves out. Started and stopped
+// as one, in the order the comments inside give.
+interface DataPlane {
+  // At the very start of shutdown, before anything is awaited.
+  beginShutdown(mode: ShutdownMode): void
+  // Stops taking new work, alongside the control listeners closing.
+  stopAccepting(): Promise<void>
+  // The rest of the shutdown, once the control listeners are closed.
+  stop(mode: ShutdownMode): Promise<void>
+}
+
+async function startDataPlane(ctx: DaemonContext, opts: StartDaemonOptions, frontDoorSecret: string): Promise<DataPlane> {
   // The wake-on-connect proxy: the keystone component (see root CLAUDE.md).
   // Started with the daemon's other listeners, bound to ctx.config.proxyPort,
   // and using the real ProxyDeps built from this same DaemonContext (see
@@ -817,37 +931,16 @@ export async function startDaemon(
     intervalMs: ALARM_MIRROR_TICK_MS,
   })
 
-  let shutdownPromise: Promise<void> | null = null
-
-  // Idempotent and shared between the signal handlers and the returned
-  // close(): whichever fires first runs the real shutdown, and every other
-  // caller (including a second SIGTERM arriving while the first is still in
-  // flight) just awaits the same promise instead of racing a second one.
-  function performShutdown(mode: ShutdownMode): Promise<void> {
-    if (shutdownPromise !== null) {
-      return shutdownPromise
-    }
-    const keepProxy = mode === 'restart' && proxyLink !== null
-    // Before anything else: a proxy lost from here on is not respawned.
-    proxyLink?.beginShutdown()
-    shutdownPromise = (async () => {
+  return {
+    beginShutdown(mode: ShutdownMode): void {
+      proxyLink?.beginShutdown()
       // From here on a wake the proxy asks for is answered "daemon leaving",
       // and the proxy asks the next daemon instead.
-      if (keepProxy) proxyLink?.beginLeaving()
-
-      // server.close() stops accepting new connections and waits for
-      // in-flight requests to finish before its callback fires: this is
-      // "stop accepting, finish in-flight requests" from the brief, for
-      // free, from node:http itself. The queue endpoint closes alongside the
-      // other two listeners for the same reason: a producer shim mid-send
-      // finishes its request, but no new enqueue is accepted once shutdown
-      // has started.
-      await Promise.all([
-        closeServer(socketServer),
-        tcpServer ? closeServer(tcpServer) : Promise.resolve(),
-        queueEndpoint.stop(),
-      ])
-
+      if (mode === 'restart' && proxyLink !== null) proxyLink.beginLeaving()
+    },
+    stopAccepting: () => queueEndpoint.stop(),
+    async stop(mode: ShutdownMode): Promise<void> {
+      const keepProxy = mode === 'restart' && proxyLink !== null
       if (caddy !== null) {
         // Best effort: a Caddy that will not stop must not prevent the
         // daemon closing its own listeners.
@@ -932,51 +1025,6 @@ export async function startDaemon(
       // Last thing touching the proxy: the link closes and the proxy keeps
       // running with its sessions.
       if (keepProxy) proxyLink?.detach()
-
-      try {
-        await rm(opts.socketPath, { force: true })
-      } catch (err) {
-        console.error(`daemon shutdown: failed to remove socket file: ${errorMessage(err)}`)
-      }
-
-      // Last, and never allowed to throw: releasing the lock is what lets the
-      // next daemon start, so a failure here must not become the reason the
-      // rest of a clean shutdown is reported as unclean.
-      try {
-        opts.onShutdown?.()
-      } catch (err) {
-        console.error(`daemon shutdown: failed to release the daemon lock: ${errorMessage(err)}`)
-      }
-    })()
-    return shutdownPromise
-  }
-
-  const shutdownAndExit = (mode: ShutdownMode, exitCode: number): void => {
-    performShutdown(mode)
-      .then(() => process.exit(exitCode))
-      .catch((err: unknown) => {
-        console.error(`daemon: shutdown failed: ${errorMessage(err)}`)
-        process.exit(1)
-      })
-  }
-
-  const onRestart = (): void => shutdownAndExit('restart', 0)
-  const onStop = (): void => shutdownAndExit('stop', 0)
-  const onTerm = (): void => {
-    const { mode, exitCode, requested } = onSigterm(ctx.paths.home, opts.sigterm ?? 'restart')
-    if (requested) console.error('daemon: restarting as `hobby daemon restart` asked; the proxy and its sessions stay up')
-    shutdownAndExit(mode, exitCode)
-  }
-  process.on('SIGTERM', onTerm)
-  process.on('SIGINT', onRestart)
-  process.on('SIGUSR2', onStop)
-
-  return {
-    async close(mode: ShutdownMode = 'stop'): Promise<void> {
-      process.off('SIGTERM', onTerm)
-      process.off('SIGINT', onRestart)
-      process.off('SIGUSR2', onStop)
-      await performShutdown(mode)
     },
   }
 }

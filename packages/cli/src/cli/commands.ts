@@ -395,7 +395,10 @@ export async function cmdDaemon(io: Io, paths: Paths, config: HobbyConfig): Prom
 
   const ctx = createDaemonContext({ paths, config })
   try {
-    await reconcile(ctx)
+    // Authority mode (HOBBY_FLEET_ROLE=authority) holds no projects and runs
+    // no Docker, so there is nothing to reconcile, and asking Docker would
+    // fail on a box that has none.
+    if (config.fleetRole !== 'authority') await reconcile(ctx)
     // The proxy runs as its own process and outlives a restart
     // (docs/proxy/specs/2026-11-18-proxy-outlives-the-daemon.md), unless
     // HOBBY_PROXY_MODE=in-process asks for the old single-process shape.

@@ -123,8 +123,9 @@ export function etcdLaunchdPlist(opts: EtcdServiceOptions & { logFile: string })
 // The daemon's unit on the authority. scripts/hobby.service with one change
 // the spec asks for (F1 "Installing"): no Requires=docker.service, since the
 // authority runs no containers. It starts after tailscaled, whose mesh address
-// it will listen on. Authority mode itself (HOBBY_FLEET_ROLE=authority: no
-// proxy, no Caddy, no containers) is not built, so this unit does not set it.
+// it will listen on. HOBBY_FLEET_ROLE=authority starts the daemon in
+// authority mode: the fleet listener, and no proxy, Caddy or containers
+// (server.ts startDaemon).
 export function authorityDaemonUnit(opts: { hobbyBin: string }): string {
   const bin = plainPath('hobbyBin', opts.hobbyBin)
   return `# Written by install.sh --fleet-authority. The daemon of a fleet's
@@ -147,6 +148,7 @@ TimeoutStopSec=90
 KillSignal=SIGTERM
 # The same stop and restart rules as scripts/hobby.service, which explains them.
 Environment=HOBBY_SIGTERM=stop
+Environment=HOBBY_FLEET_ROLE=authority
 RestartForceExitStatus=75
 KillMode=process
 NoNewPrivileges=true
