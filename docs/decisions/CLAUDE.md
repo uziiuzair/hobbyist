@@ -65,6 +65,7 @@ that matters, because it is the difference between a decision and a dogma.
 | [0020](0020-no-autoprewarm-and-no-declared-roles-or-databases.md) | No autoprewarm after a wake, and no declared roles or databases |
 | [0021](0021-the-proxy-sees-passwords-for-serverless-driver-traffic.md) | The proxy handles passwords for serverless driver traffic only, and requires TLS for it from other machines |
 | [0022](0022-no-pg-cron-and-no-preload-outside-an-allowlist.md) | No pg_cron, and no preload library outside an allowlist (`pg_stat_statements`, `auto_explain`) |
+| [0024](0024-a-fleet-of-whole-boxes-joined-by-a-mesh-and-a-shared-index.md) | PROPOSED. A fleet of whole boxes, joined by a Headscale mesh and an etcd index of who owns what |
 | [0025](0025-hobbyist-is-the-infrastructure-a-business-runs-on.md) | Hobbyist is the infrastructure a business runs on: two layers, one org per box, capabilities not software. Supersedes 0007 |
 | [0026](0026-accounts-and-one-org-with-better-auth-in-the-daemon.md) | Accounts and one org, with Better Auth inside the daemon. Supersedes 0008's single credential and 0018's tokens, phase by phase as each is built |
 
@@ -81,8 +82,12 @@ autoprewarm after a wake (measured slower for the first queries), and declared
 roles and databases (they would change the routing contract or make the daemon
 a user store). 0019 already records the third, proxy login throttling.
 
-0023 and 0024 are held by PR #225 and PR #230 and are not on this branch. 0025
+0023 is held by PR #225 and PR #235 and is not on this branch. 0025
 and 0026 were accepted on 2026-12-02. 0025 supersedes 0007 for scope. 0026
 replaces 0008's single credential and 0018's tokens only as each phase ships.
 As of 2026-12-02 accounts and the org exist beside them: the operator
 password and tokens of 0008 and 0018 still work, unchanged, as the box owner.
+
+0024 (PR #230) reopens part of the scope's "multi-node anything" line: mesh
+and membership only. 0023 (multi-node Postgres with Patroni, PR #235) builds
+on it.
