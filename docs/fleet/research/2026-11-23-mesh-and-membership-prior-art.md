@@ -123,6 +123,53 @@ Tempting (it is already there), but circular for Postgres failover: the store th
 
 ---
 
+## 4. Tools, 2026-12-15
+
+Added after the owner's rule: "for anything that has a stable Open Source
+tool, we use the available tools instead of rebuilding". What each part of
+the design now uses, and what was rejected. Written into ADR 0024 decision 12
+and the spec.
+
+- **Supervision: systemd and launchd.** Headscale's official `.deb` ships a
+  systemd unit [1]. `tailscaled install-system-daemon` on macOS writes
+  `/Library/LaunchDaemons/com.tailscale.tailscaled.plist` [2]. etcd gets a
+  unit and a plist from the installer. The daemon edits config and asks for a
+  restart, and supervises nothing.
+- **Certificates: `@peculiar/x509` (MIT)** [3], in the daemon, including the
+  DER peer CRL. v3 declares Node `^20.19` and needs a `Reflect` polyfill, so
+  F0 checks it inside the compiled Bun binary.
+- **step-ca, rejected** [4][5][6]. A second daemon on the authority; its CRL
+  support is marked experimental; the rules for what to sign would still be
+  ours, as webhooks. Renewal by mTLS is close to what F1 designs, which was
+  worth knowing but not worth the daemon.
+- **Vault, rejected.** BUSL since 1.15 [7].
+- **Signed fleet document and assertions: `jose` (MIT)** [8], JWS/JWT with
+  `aud`, `exp`, `iat`, `jti`, replacing hand-built canonical-JSON signing.
+- **Exports: `age-encryption` (typage, BSD-3)** [9], a tar encrypted to the
+  recovery key. Headscale's SQLite with `VACUUM INTO`, since copying a live
+  WAL database file by file is unsafe; etcd with `etcdctl snapshot save` as
+  `root`.
+- **restic, rejected.** No public-key encryption [10], so a data node could
+  not hold an export it cannot read.
+- **Kept as designed:** mTLS between daemons (a Tailscale identity names a
+  machine, not a process, and any container on the node shares the mesh IP);
+  leases, names and reconcile; the invite secret, an open question.
+- **To watch:** the `etcd3` npm client's last release was 1.1.2, October
+  2023.
+
+1. https://headscale.net/stable/setup/install/official/
+2. https://github.com/tailscale/tailscale/wiki/Tailscaled-on-macOS
+3. https://github.com/PeculiarVentures/x509
+4. https://smallstep.com/docs/step-ca/renewal/
+5. https://smallstep.com/docs/step-ca/configuration/
+6. https://smallstep.com/docs/step-ca/webhooks/
+7. https://github.com/hashicorp/vault/blob/main/LICENSE
+8. https://github.com/panva/jose
+9. https://github.com/FiloSottile/typage
+10. https://github.com/restic/restic/issues/187
+
+---
+
 ## Sources
 
 - Headscale README (single tailnet, container stance): https://raw.githubusercontent.com/juanfont/headscale/HEAD/README.md
