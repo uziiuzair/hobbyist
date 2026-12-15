@@ -1,6 +1,6 @@
 # `docs/fleet/` several boxes, one fleet
 
-**Status:** PROPOSED. Nothing here is built. ADR 0024
+**Status:** ACCEPTED for `staging` on 2026-12-15, being built (PR #236 onward). ADR 0024
 (`docs/decisions/0024-a-fleet-of-whole-boxes-joined-by-a-mesh-and-a-shared-index.md`)
 argues for the folder and is awaiting approval. The design is
 `specs/2026-11-23-mesh-and-membership-design.md`, and the evidence it rests on
