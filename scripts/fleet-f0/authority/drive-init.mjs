@@ -17,6 +17,9 @@
 //                                                                and a forged one refused
 //   bun drive-init.mjs export <out>                              hobby fleet authority export, as JSON
 //   bun drive-init.mjs start|stop <service>                      a service from its unit (hobby, etcd, ...)
+//   bun drive-init.mjs join <token file> <label> [--resume]      joinFleet (join.ts) on a data node, as JSON
+//   bun drive-init.mjs reuse <token file>                        the join endpoint called again with the
+//                                                                token's secret and new keys, as JSON
 
 import { spawn, execFileSync } from 'node:child_process'
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync, chownSync, chmodSync } from 'node:fs'
@@ -299,5 +302,54 @@ if (command === 'start' || command === 'stop') {
   process.exit(0)
 }
 
-process.stderr.write('usage: drive-init.mjs init <name> <host> <cert> <key> | check <cert name> | export <out> | start|stop <service>\n')
+if (command === 'join') {
+  const { joinFleet } = await import(`${DIST}/join.js`)
+  const [tokenFile, label, resume] = args
+  const ctx = {
+    paths,
+    config: {},
+    // A fresh data node: no projects and no Organization (both refusals are
+    // unit-tested).
+    store: { listProjects: () => [] },
+    identity: undefined,
+    fleetSystem: { ...defaultFleetSystem('linux'), services: unitServiceManager },
+  }
+  try {
+    const input = resume === '--resume' ? { resume: true } : { token: readFileSync(tokenFile, 'utf8'), label }
+    process.stdout.write(`${JSON.stringify(await joinFleet(ctx, input))}\n`)
+    process.exit(0)
+  } catch (err) {
+    process.stdout.write(`${JSON.stringify({ error: { code: err.code, message: err.message, hint: err.hint } })}\n`)
+    process.exit(3)
+  }
+}
+
+if (command === 'reuse') {
+  const { decodeJoinToken } = await import(`${DIST}/token.js`)
+  const { fleetRequest } = await import(`${DIST}/fleet-client.js`)
+  const { createSigningRequest, generateLeafKeys } = await import(`${DIST}/ca.js`)
+  const token = decodeJoinToken(readFileSync(args[0], 'utf8'))
+  const requests = {
+    client: await createSigningRequest(await generateLeafKeys(), 'again'),
+    listener: await createSigningRequest(await generateLeafKeys(), 'again'),
+  }
+  try {
+    const res = await fleetRequest({
+      host: token.meshIp,
+      port: token.port,
+      method: 'POST',
+      path: '/v1/fleet/join',
+      caPem: token.caPem,
+      expect: 'authority',
+      body: { secret: token.secret, label: 'again', requests, projects: [], org: null, assertionKey: null },
+    })
+    process.stdout.write(`${JSON.stringify(res)}\n`)
+    process.exit(0)
+  } catch (err) {
+    process.stdout.write(`${JSON.stringify({ error: { message: err.message } })}\n`)
+    process.exit(3)
+  }
+}
+
+process.stderr.write('usage: drive-init.mjs init <name> <host> <cert> <key> | check <cert name> | export <out> | start|stop <service> | join <token file> <label> | reuse <token file>\n')
 process.exit(2)
