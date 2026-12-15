@@ -1481,11 +1481,106 @@ the design above; nothing else in the accepted decisions moves.
 
 10. **Exports, as built.** Beyond the list in F7 the archive holds
     Headscale's relay key (`derp_server_private.key`), Headscale's config and
-    a `manifest.json` with each file's SHA-256. The invite file is not in it
-    until invites exist (F2). Building an export by hand is built (`hobby
+    a `manifest.json` with each file's SHA-256, and since F2 the invite
+    file, `authority/invites.json`. Building an export by hand is built (`hobby
     fleet authority export --out <file>`, `export.ts`); the hourly export,
     the push to data nodes, `fetch-export` and `restore` are not, since they
     need data nodes.
+
+### Building F2, 2026-12-15
+
+Building F2 (invites and joins, PR #236) found the following. As above,
+each item says what changes; the accepted decisions stay.
+
+11. **The join token carries the fleet CA certificate**, beside its
+    fingerprint. With the fingerprint alone the node cannot have OpenSSL
+    check the listener's chain before it sends the secret; with the
+    certificate it can, and the fingerprint still catches an edited CA
+    (`packages/cli/src/daemon/fleet/token.ts` `decodeJoinToken`). It also
+    carries the listener's port. Its form is `hobby-join-1.` and the
+    base64url of one JSON object, not a JWT: the only key that could sign
+    it is the fleet CA's, which the node cannot check before it trusts the
+    CA the token names, so a signature would add no check. The invite is
+    not in the token as an id: the authority finds it by the secret's hash.
+
+12. **How the node checks the authority before sending the secret.** Probed
+    under Bun 1.3.5 on 2026-12-15: Bun's `https.request` honours `ca` but
+    never calls `checkServerIdentity`; Bun's `fetch` calls it only after the
+    body is sent, and accepted a server that did not chain to its `tls.ca`;
+    Bun's `node:http` ignores `createConnection`. So the fleet client opens
+    a `tls.connect` socket against the pinned CA, checks OpenSSL's verdict,
+    the common name and the IP SAN itself, and only then writes one
+    HTTP/1.1 request with `Connection: close` (`fleet-client.ts`
+    `fleetRequest`, `checkServerCertificate`). Bun answers
+    `getPeerCertificate(false)` with an empty object, so the client asks
+    with `true`, as the listener does; the first Docker run caught it.
+    And Bun's HTTP server, behind the listener, kept the connection open
+    after a 2.9 KB answer to a request with `Connection: close`, so the
+    client finishes once `Content-Length` bytes are in rather than at the
+    end of the connection; the second Docker run caught that. The fleet listener now
+    always answers with a `Content-Length` (`listener.ts` `send`), the only
+    framing that client reads. Checked under Bun 1.3.14 by
+    `scripts/fleet-f0/75-join-in-docker.sh`.
+
+13. **What binds an invite to a box.** Step 4 says the authority checks the
+    invite; F5 says the join endpoint is authenticated by the secret. As
+    built it is both the secret and the box: the request's source address
+    on the mesh is looked up in Headscale, and the node there must have
+    joined with this invite's own pre-auth key (Headscale's
+    `pre_auth_key.id`, kept with the invite as `preAuthKeyId`). That is the
+    binding open question 7 describes; the secret is kept beside it, as the
+    question's default says (`invites.ts` `claimJoin`). A request from a
+    member's address is refused, and a refusal deletes only Headscale nodes
+    that are not members. A wrong secret changes nothing.
+
+14. **A fourth invite state, `joined`.** Step 6 keeps the invite `claimed`
+    "until the node confirms at the end of step 7"; the confirmation is
+    `POST /v1/fleet/join/confirm` on the authority's listener with the
+    node's new client certificate, and moves the invite to `joined`
+    (`invites.ts` `confirmJoin`). A resumed claim (same address, same keys,
+    same secret) gets the same node id and certificates back, and the
+    document is not changed twice.
+
+15. **The minute sweep spares `claimed` invites.** Between step 5 and step
+    6's new document the node is not yet a member, and its invite is not
+    `open`, so the sweep as written would take it off the mesh mid-join. A
+    `claimed` invite's node is left; an abandoned one is `hobby fleet
+    remove`'s, as the end of "Joining" says (`invites.ts` `sweepMeshNodes`,
+    run by the authority's listener manager).
+
+16. **"Under the invite file's lock" is the daemon's lock.** One daemon per
+    box (`single-instance.ts`) is the only writer of `invites.json`, and
+    every change to it is serialized in the daemon (`invites.ts`
+    `withInviteLock`), as is every change to the fleet document
+    (`authority.ts` `updateFleetDocument`, which renewal now uses too). No
+    second process writes either file.
+
+17. **What a refused join leaves.** The node treats any 4xx from the join
+    endpoint as a refusal: it logs tailscaled out, removes
+    `$HOBBY_HOME/fleet/`, and says to ask for a new invite. Anything else
+    (unreachable, the authority's etcd down, a lost answer) keeps
+    `join.json` and is carried on by `--resume` (`join.ts`).
+
+18. **A box with an Organization is refused for now.** It may join only as
+    the identity node, with its assertion key, and that key is ADR 0026
+    Phase E, not built. The node refuses before `tailscale up`, so the
+    invite is not spent; the authority makes every step 4 check anyway.
+    `hobby create org` is refused on a joined box (`routes.ts` `POST
+    v1/org`, `join.ts` `isFleetMember`), the guard the identity Phase G
+    item G4 asks for.
+
+19. **Labels, expiry.** A label follows the project-name rule and may not
+    be `authority`, `root` or start with `node-`; it defaults to the box's
+    host name (`invites.ts` `labelProblem`, `join.ts` `defaultLabel`).
+    `--expires` takes minutes, hours or days, from 5 minutes to 7 days,
+    and the pre-auth key gets the same lifetime in minutes.
+
+20. **Step 7's index work waits for F4.** The fleet stamp, the liveness key
+    and registering the box's projects are not built. Step 4's check of
+    project names reads `names/<name>` in the index, which nothing writes
+    until F4, so it passes today. Voter promotion (step 9) waits for F3,
+    and renewing a data node's certificates and its own fleet listener
+    wait for F1's renewal endpoint and F5.
 
 ## Open questions
 

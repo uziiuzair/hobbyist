@@ -1,6 +1,6 @@
 # `docs/fleet/` several boxes, one fleet
 
-**Status:** ACCEPTED for `staging` on 2026-12-15 (PR #236 onward). F1 is built, in three slices.
+**Status:** ACCEPTED for `staging` on 2026-12-15 (PR #236 onward). F1 is built, in three slices, and F2's invites and joins.
 
 - **F1a** (2026-12-15): the fleet CA and the peer CA, issuing every leaf
   certificate in F1's table, signing from a request, and the peer revocation
@@ -44,16 +44,46 @@
   instead of refusing. Checked in Docker by `70-authority-in-docker.sh`, and
   the libraries in a compiled Bun 1.3.14 binary by `65-f1c-in-bun.sh`.
 
+- **F2** (2026-12-15): invites and joins. `hobby fleet invite` on the
+  authority (`invites.ts` `createInvite`) makes a single-use Headscale
+  pre-auth key that expires with the invite, keeps the invite secret's
+  SHA-256 in `fleet/authority/invites.json` (open, claimed, joined or
+  refused) and prints the join token once (`token.ts`), or writes it to a
+  0600 file with `--out`. `hobby fleet join --token-file <file>` on a box
+  installed with `install.sh --fleet` (`join.ts` `joinFleet`) refuses a box
+  in a fleet, the authority, one with an Organization or on another tailnet
+  (`--replace-tailnet` logs it out), makes P-256 keys and signing requests,
+  runs `tailscale up` with the key, and calls the join endpoint on the
+  authority's fleet listener, the one route with no client certificate
+  (`listener.ts` `authorityRoutes`), after checking the listener chains to
+  the CA in the token, names its mesh IP and is `authority`
+  (`fleet-client.ts`). The authority (`invites.ts` `claimJoin`) binds the
+  invite to the box that spent its key (the caller's mesh address in
+  Headscale), lists every reason it refuses, signs the certificates with
+  `signRequest` for a new `node-<uuid>` and the mesh IP, makes the node's
+  etcd user and role, and publishes the next fleet document with the node
+  as a non-voter. The node checks all of it against the pinned CA, keeps
+  it, and confirms with its new client certificate. Each step is recorded in
+  `fleet/join.json`, and `--resume` carries on; a refused join is undone on
+  the box. Every minute the authority takes off the mesh nodes that joined
+  nothing (`sweepMeshNodes`). Checked in two Docker containers by
+  `scripts/fleet-f0/75-join-in-docker.sh`.
+
 Not built: restore and `fetch-export`, the hourly export and its push to
-data nodes (they need data nodes), renewal for any node but the authority,
-invites and joins (F2), voters beyond the authority (F3), the index (F4) and
+data nodes, renewal for any node but the authority (`POST
+/v1/fleet/certificates/renew`), a data node's own fleet listener (F5),
+`hobby fleet status`, a box with an Organization joining as the identity
+node (needs ADR 0026 Phase E), voters beyond the authority (F3), the index
+(F4: the fleet stamp, liveness keys and a joined box's projects) and
 everything after. Headscale's ACME is written into its config but has not
 been run against a public name (F0 item 7).
 
 What building F1 found for the spec (etcd's CRL flag, the node id name on
 the etcd server certificate, Tailscale's tarball, etcd as root, the
 Tailscale version policy, the DNS check and more) is recorded in the spec's
-"Amendment, 2026-12-15".
+"Amendment, 2026-12-15", and what building F2 found (the CA in the token,
+Bun's TLS client, the invite bound to the box, the `joined` state and more)
+in its "Building F2" items.
 
 ADR 0024
 (`docs/decisions/0024-a-fleet-of-whole-boxes-joined-by-a-mesh-and-a-shared-index.md`)
