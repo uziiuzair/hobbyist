@@ -26,9 +26,10 @@
 // tls.connect works the same in both runtimes: `authorized` is OpenSSL's
 // verdict against `ca`, and getPeerCertificate() gives the subject and SAN.
 // So the request is written only once those are checked, as one HTTP/1.1
-// request with `Connection: close`, and the answer read to the end of the
-// connection. The fleet listener always answers with a Content-Length
-// (listener.ts `send`), which is the only framing read here.
+// request with `Connection: close`, and the answer read until its
+// Content-Length is in, or the connection ends. The fleet listener always
+// answers with a Content-Length (listener.ts `send`), which is the only
+// framing read here.
 
 import { X509Certificate } from 'node:crypto'
 import tls from 'node:tls'
@@ -146,7 +147,9 @@ export const fleetRequest: FleetHttp = (request) => {
         done(new HobbyError('conflict', `the server at ${where} is not of this fleet: its certificate does not chain to the fleet CA (${String(socket.authorizationError ?? 'not verified')})`, 'check the token, or that the authority is the one that made it'))
         return
       }
-      const peer = socket.getPeerCertificate(false) as { raw?: Buffer } | null
+      // `true`: Bun answers getPeerCertificate(false) with an empty object
+      // (1.3.5 and 1.3.14), and `true` gives the leaf's raw DER in both.
+      const peer = socket.getPeerCertificate(true) as { raw?: Buffer } | null
       const wrong = checkServerCertificate(peer?.raw !== undefined ? new Uint8Array(peer.raw) : null, request.host, request.expect)
       if (wrong !== null) {
         done(new HobbyError('conflict', `the server at ${where} is not ${request.expect} of this fleet: ${wrong}`))
@@ -172,6 +175,20 @@ export const fleetRequest: FleetHttp = (request) => {
         return
       }
       chunks.push(chunk)
+      // Done once Content-Length bytes are in: Bun's HTTP server (1.3.14,
+      // the fleet listener's internal server) can keep the connection open
+      // after its answer even when asked to close it.
+      const raw = Buffer.concat(chunks)
+      const end = raw.indexOf('\r\n\r\n')
+      if (end < 0) return
+      const length = /\r\ncontent-length:\s*(\d+)/i.exec(raw.subarray(0, end).toString('latin1'))
+      if (length !== null && raw.length - (end + 4) >= Number(length[1])) {
+        try {
+          done(null, parseResponse(raw))
+        } catch (err) {
+          done(new HobbyError('runtime_unavailable', `the fleet listener at ${where} answered badly: ${err instanceof Error ? err.message : String(err)}`))
+        }
+      }
     })
     socket.once('end', () => {
       try {
