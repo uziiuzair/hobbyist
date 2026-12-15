@@ -2,7 +2,7 @@
 
 Status: PROPOSED (ADR 0024, pending approval)
 Date:   2026-11-23, revised 2026-12-09 after review on PR #230 and the local
-        F0 run
+        F0 run, and 2026-12-15 to name the open-source tools it uses
 
 Nothing in this document is built. Every command, key and endpoint below is a
 proposal. Evidence for the choices is in
@@ -66,7 +66,8 @@ are data nodes, and node-a is the identity node.
 | Tailnet noticed, never managed | `packages/cli/src/daemon/tailnet.ts` `parseTailscaleStatus` | The daemon runs `tailscale up` once on fleet nodes (F2). |
 | Proxy routes to loopback | `packages/cli/src/daemon/proxy-resolve.ts` `targetFor`, `ProxyTarget.host` in `packages/proxy/src/proxy.ts` | Unchanged. Routing traffic to another node is the front door design. |
 | API on `127.0.0.1:apiPort` only | `packages/cli/src/daemon/server.ts` (`listen(tcpServer, { port: opts.apiPort, host: '127.0.0.1' })`) | Unchanged. A separate fleet listener is added on the mesh address (F5). |
-| Supervised child process | `packages/cli/src/daemon/proxy-supervisor.ts` `superviseProxy` | The same pattern supervises Headscale and etcd. |
+| Supervised child process | `packages/cli/src/daemon/proxy-supervisor.ts` `superviseProxy` | Unchanged, and not reused. Headscale, etcd and `tailscaled` run as system services the installer writes (F1, "Installing"). The daemon only writes their configuration and asks the service manager to restart them. |
+| A systemd unit for the daemon | `scripts/hobby.service`, `Requires=docker.service` | The authority's unit must not require Docker, which it does not run (F1, "Installing"). |
 | Connection strings carry the password | `connectionRoute` in `packages/cli/src/daemon/routes.ts`, built from `resource.config.password` | Unchanged on the owner. Across nodes, see F5. |
 | Eject | `packages/cli/src/daemon/routes.ts` `ejectRoute`, `renderCompose` | Unchanged. Per node. |
 
@@ -151,6 +152,11 @@ findings written into F3 and F4.
     save` as `root` against a surviving member of a cluster that has lost
     its majority returns that member's data, as `hobby fleet recover`
     tries first (F7).
+12. **The libraries inside the compiled binary.** That `@peculiar/x509` and
+    `jose` work inside the compiled Bun binary: making a CA, signing a
+    request, building a DER CRL, and signing and verifying a JWT with the CA
+    key type F1 settles on. `@peculiar/x509` v3 declares Node `^20.19` and
+    needs a `Reflect` metadata polyfill, so this is checked, not assumed.
 
 **Exit:** the data node additions use under 200 MB resident on the 1 GB box,
 the authority fits in 512 MB, the three-voter etcd has no more than one
@@ -168,12 +174,39 @@ installs the Hobbyist daemon, the distribution's `tailscale` package, and
 pinned Headscale and etcd binaries. Their versions and SHA-256 checksums are
 pinned in `packages/cli/src/daemon/fleet/releases.ts`, and the install
 refuses a binary whose checksum does not match. The daemon never downloads
-anything itself. Docker is not needed on the authority.
+anything itself. Docker is not needed on the authority, so the authority's
+systemd unit for the daemon must not carry `Requires=docker.service`, as
+`scripts/hobby.service` does today.
 
 `install.sh --fleet` on a data node installs `tailscale` (refusing a version
 outside the range the pinned Headscale supports) and the pinned etcd binary.
-etcd runs as a supervised binary, not a container, so it can bind the mesh
+etcd runs as a binary on the host, not a container, so it can bind the mesh
 address on Linux and macOS alike.
+
+**Headscale, etcd and `tailscaled` are system services, not children of the
+daemon.** The installer writes them, and the service manager keeps them
+running, so a daemon restart or crash never takes them down:
+
+- **Linux, systemd.** Headscale is installed from its pinned, checksum-verified
+  `.deb`, which ships its own `headscale.service`. The distribution's
+  `tailscale` package ships `tailscaled.service`. The installer writes
+  `hobby-etcd.service` for etcd.
+- **macOS, launchd.** `tailscaled install-system-daemon` writes
+  `/Library/LaunchDaemons/com.tailscale.tailscaled.plist`. The installer
+  writes `/Library/LaunchDaemons/sh.hobbyist.etcd.plist` for etcd. Headscale
+  runs on the authority only, which is a Linux box.
+
+etcd reads everything from one config file,
+`$HOBBY_HOME/fleet/etcd/etcd.conf.yml` (`--config-file`), which both the unit
+and the plist point at, since launchd has no `EnvironmentFile`. On a node
+that is not a voter the etcd service is installed but not started. Wherever this
+spec says the daemon starts, restarts or stops etcd (a learner starting in
+F3, a demotion, a leave, a restore), the daemon writes that file and asks the
+service manager to act: `systemctl restart hobby-etcd`, or `launchctl
+kickstart -k system/sh.hobbyist.etcd` on macOS, and the matching stop. It does
+the same for Headscale's config. The daemon needs root for this, which it
+already has under `scripts/hobby.service` on Linux. Whether it may on macOS is
+open question 6.
 
 ### Creating a fleet
 
@@ -183,8 +216,9 @@ address on Linux and macOS alike.
    refuses a box that has any project or an org, since the authority holds
    neither (ADR 0024 decision 2). The DNS name is what lets a replacement
    authority take over (F7).
-2. Starts Headscale, supervised, with its state under
-   `$HOBBY_HOME/fleet/authority/headscale/` (mode 0700), on TCP 443 with a
+2. Writes Headscale's config, `/etc/headscale/config.yaml`, and starts its
+   service (`systemctl restart headscale`), with its state where its package
+   puts it, `/var/lib/headscale/` (mode 0700), on TCP 443 with a
    certificate from its built-in ACME, or from operator-provided files
    (`--tls-cert`, `--tls-key`) if F0 item 7 fails. The authority runs no
    Caddy, so 443 is free. Headscale's own relay is enabled. Tailscale's
@@ -203,13 +237,16 @@ address on Linux and macOS alike.
    list file is missing, empty or malformed (F3).
 4. Brings the authority onto the mesh with a pre-auth key from its own
    Headscale.
-5. Starts etcd as the only voter, enables etcd authentication, creates the
+5. Writes etcd's config file and starts its service as the only voter,
+   enables etcd authentication, creates the
    `authority` user (read-write on `/hobby/v1/`) and the `root` user etcd
    requires, and writes the first fleet document (F4, epoch 1). The `root`
    client certificate stays on the authority. Only `root` can take snapshots,
    change membership and manage users (F0 local results, "etcd permissions"),
    so those are the authority's jobs alone.
-6. Creates the **recovery key**, an X25519 key pair in the `age` format. The
+6. Creates the **recovery key**, an X25519 key pair in the `age` format,
+   generated with `age-encryption` (typage, the TypeScript implementation of
+   age, BSD-3). The
    authority keeps only the public half, and encrypts every export to it
    (F7). The private half is written to `--recovery-key-out <file>`, mode
    0600, or printed once, and is never stored on the authority. The docs tell
@@ -217,13 +254,19 @@ address on Linux and macOS alike.
    the fleet.
 
 The authority runs the daemon in authority mode
-(`HOBBY_FLEET_ROLE=authority`): the fleet listener, Headscale, etcd, and
-nothing else. It starts no proxy, no Caddy and no containers, and refuses
+(`HOBBY_FLEET_ROLE=authority`): the fleet listener, and the configuration of
+the Headscale and etcd services beside it, and nothing else. It starts no proxy, no Caddy and no containers, and refuses
 `hobby new`.
 
 ### Certificates
 
 The authority signs every certificate. No other box holds a CA key.
+Certificates, signing requests and revocation lists are made in the daemon
+with `@peculiar/x509` (MIT), on WebCrypto keys, not by a separate CA server.
+step-ca was considered and rejected: it is a second daemon to run and back
+up, its CRL support is marked experimental, and the rules for what to sign
+(below) would still be ours, written as its webhooks. Vault was rejected for
+its licence, BUSL since 1.15.
 
 | Certificate | CA | Held by | Common name | SAN | Usages |
 |---|---|---|---|---|---|
@@ -429,7 +472,8 @@ only, and:
   loads it with `--peer-crl-file` and rereads it on each new peer
   connection, so a removed voter's peer certificate cannot be used to join
   again. etcd refuses every peer connection, valid voters included, while the
-  file is PEM, empty or malformed. So the authority writes it in DER only,
+  file is PEM, empty or malformed. So the authority builds it with
+  `@peculiar/x509`'s CRL generator, writes it in DER only,
   and changes it one voter at a time: it sends the new list to that voter's
   daemon over the fleet listener, the daemon checks it parses and is signed
   by the peer CA, writes it to a temporary file and renames it into place,
@@ -499,7 +543,8 @@ the limit when it applies the change, and the authority, holding `root`:
    current peer revocation list and the member list.
 2. Adds node-a as a learner (`member add --learner` with
    `https://<node-a mesh IP>:2380` as its peer URL), and node-a's daemon
-   starts its etcd member with `--initial-cluster-state existing`.
+   writes its etcd config file with `initial-cluster-state: existing` and
+   asks the service manager to start it (F1, "Installing").
 3. Does steps 1 and 2 for node-b.
 4. Waits until both have caught up, which etcd reports by no longer refusing
    `member promote` with "can only promote a learner member which is in sync
@@ -573,7 +618,9 @@ made with a client certificate with `400 CommonName of client sending a
 request against gateway will be ignored`, so it cannot carry a per-node user
 at all (F0 local results, "The client from Bun"). The gRPC client carries
 the common name through to every permission check, so per-node passwords are
-not needed.
+not needed. The `etcd3` npm client's last release was 1.1.2, in October
+2023, so it is a dependency to watch. Keeping every etcd call in one module
+(below) is what keeps a replacement small.
 
 | Role | Read | Read-write |
 |---|---|---|
@@ -610,7 +657,11 @@ All keys sit under `/hobby/v1/`. Values are JSON.
 
 ### The fleet document
 
-One key, `fleet`, holds `{document, signature}`. The document is:
+One key, `fleet`, holds the document as a JWT in compact form, signed and
+verified with `jose` (MIT). No signing format is built by hand: no canonical
+JSON, no detached signature. The JWT carries the standard claims `aud` (the
+`fleetId`), `iat` and `jti`, and no `exp`, since a document stays valid
+until a higher epoch replaces it. The rest of the payload is the document:
 
 ```
 { epoch, authorityGeneration, fleetId, name, authorityHost, protocol,
@@ -629,7 +680,8 @@ replaces (F1, "Certificates"). `revoked` holds every peer and client
 certificate taken from a removed node, until its `notAfter` passes. Every
 node:
 
-- verifies the signature against the fleet CA it pinned at join
+- verifies the signature against the fleet CA it pinned at join, and that
+  `aud` is the fleet it joined (`jose`'s `jwtVerify`)
 - keeps the highest valid epoch it has seen in `$HOBBY_HOME/fleet/document.json`
 - ignores a lower epoch, a lower `authorityGeneration` (F7), an invalid
   signature, or the key's deletion
@@ -768,6 +820,11 @@ A new listener, `fleetPort` (default 7438, `HOBBY_FLEET_PORT`), on the mesh
 address only, with TLS from the fleet CA. Fleet nodes only. `apiPort` stays
 on `127.0.0.1`, exactly as `server.ts` binds it today.
 
+Mutual TLS between daemons stays, even though the mesh already knows which
+machine a packet came from. A Tailscale identity names a machine, not a
+process: any container on a node shares its mesh IP, so only a certificate
+says the caller is that node's daemon.
+
 - **The join endpoint** (authority only) is the one endpoint that takes no
   client certificate. It is authenticated by the invite secret (F2).
 - **Every other request** must present a client certificate signed by the
@@ -811,17 +868,18 @@ fleet action, R:
 3. The identity node resolves the token to a person exactly as it would for a
    local request (section 9.6 of the same design), and reads the person's
    role and project permissions live (sections 10.2 and 10.4). If allowed, it
-   returns an assertion signed with its assertion key: `{id, person, action,
-   projectId, audience: O, method, path, bodyDigest, issuedAt, expiresAt:
-   issuedAt + 30 s}`.
+   returns an assertion, a JWT signed with its assertion key through `jose`
+   (MIT), using the standard claims where one exists: `{jti, person, action,
+   projectId, aud: O, method, path, bodyDigest, iat, exp: iat + 30 s}`.
    If not, it returns the refusal, which R passes back unchanged.
 4. R forwards the request and the assertion to O's fleet listener. If R is
    O, it skips the hop.
 5. O, when the request's headers arrive and before reading the body, checks
    the signature against the identity node's key in the fleet document, that
-   the audience is itself, that it has not expired, that it was issued after
-   O's daemon started, and that its id is not in O's used list. Ids stay in
-   the used list until `expiresAt` plus the clock bound has passed. O also
+   `aud` is itself and that it has not expired (both by `jose`'s
+   `jwtVerify`), that `iat` is after O's daemon started, and that its `jti`
+   is not in O's used list. Ids stay in
+   the used list until `exp` plus the clock bound has passed. O also
    checks that the method and path are the ones in the assertion, and
    classifies them itself into an action and project, which must match. Once
    the body is read, O checks its digest. Then it runs the request through the
@@ -1017,8 +1075,14 @@ etcd server, peer and `root`), the peer revocation list, the invite file,
 the newest fleet document, and the newest etcd snapshot the authority took
 (F3). Because the authority's client certificate is in the export, a
 restored authority is still the member every node's listener knows. `hobby
-fleet authority export` writes it as one archive encrypted to the recovery
-key (F1).
+fleet authority export` writes it as one tar archive encrypted to the
+recovery key's public half with `age-encryption` (typage, BSD-3, F1). Two
+pieces are copied with their own tools rather than as files, because copying
+a live database's files is unsafe: Headscale's SQLite database with SQLite's
+`VACUUM INTO` (its WAL file may hold writes the main file does not), and etcd
+with `etcdctl snapshot save` as `root` (F3). restic was considered for
+exports and rejected: it has no public-key encryption (restic issue 187), so
+a data node holding an export could not be kept from reading it.
 
 The authority writes an export after every change to the fleet document and
 every hour, and sends it over the fleet listener to every data node, which
@@ -1248,7 +1312,8 @@ format and index layout. Each node publishes the protocols it supports in its
   node can reach every port of every other node on the mesh. Nothing relies
   on the mesh for access: etcd and the fleet listener both require mutual
   TLS, and anything else a node exposes on its mesh address is as reachable
-  as on any network it shares.
+  as on any network it shares. Whether to ship an ACL policy is open
+  question 8.
 - **No identity data and no project secrets are stored in etcd or cross the
   fleet listener without an assertion.**
 - **Public ports, to be confirmed by F0 item 6.** On the authority: TCP 443
@@ -1274,7 +1339,8 @@ the data directories. Leaving the fleet first is never required.
   - Reconcile against every case in F4, including a running create, a
     missing or redirected name, and the mass-removal guard.
   - Finding the owner with a duplicate `projectId` or name.
-  - The fleet document: a lower epoch, a bad signature, a deleted key.
+  - The fleet document: a lower epoch, a bad signature, another fleet's
+    `aud`, a deleted key.
   - Assertions: wrong audience, wrong digest, the query string changed,
     expired, replayed, issued before start, bad signature, clock skew, and a
     forwarded read (logs, status) refused without one.
@@ -1317,6 +1383,25 @@ the data directories. Leaving the fleet first is never required.
    possible. It is not designed here.
 4. **Rotating a CA.** The CAs last ten years. Replacing one before then means
    every node pinning a new fingerprint, and is not designed here.
+5. **Does a mature library count as "the tool"?** The owner's rule is to use
+   a stable open-source tool wherever one exists rather than rebuild it. This
+   spec reads it as covering libraries: certificates come from
+   `@peculiar/x509`, signed documents from `jose` and encryption from
+   `age-encryption`, all in the daemon, rather than from a separate CA server
+   such as step-ca. The owner confirms that reading.
+6. **System services as root on macOS.** On Linux the daemon already runs as
+   root and asks systemd to restart etcd. On macOS the same means the daemon
+   managing LaunchDaemons as root. Is that acceptable, or does a Mac voter
+   need its etcd managed by hand?
+7. **Dropping the invite secret.** Headscale records which pre-auth key each
+   node joined with (`AuthKeyID`), and each key is single-use and tied to one
+   invite. The join could be authenticated by that binding alone, with no
+   second secret in the token. The design keeps the secret until the owner
+   decides.
+8. **A Headscale ACL policy.** Headscale runs with no ACL today (Security).
+   A policy could limit the mesh to the fleet's own ports, 7438, 2379 and
+   2380. ADR 0023's multi-node Postgres will need more ports later, so the
+   policy would grow with it. Should the fleet ship one now?
 
 The etcd client was an open question until the local F0 run: it is the gRPC
 client (F3).
