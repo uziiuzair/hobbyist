@@ -21,6 +21,7 @@ host. `50-headscale.sh` and the `vps/` scripts need `python3` for JSON.
 | `40-etcd-voters.sh` | (F3, F7) | 1 to 3 voters through learners, the two-voter window, removal, majority loss, leases across a leader change, 3 to 1, restore from a snapshot |
 | `45-etcd-voter-window.sh` | (F3) | How long the fleet sits at two voters going from one to three, with default etcd and with `--max-learners 2` |
 | `50-headscale.sh` | 6, 7 | Single-use and expired pre-auth keys, client versions, direct versus relayed in `tailscale status --json`, key expiry, deleting a node, ACLs |
+| `60-x509-in-bun.sh` | 4 (F1a) | The daemon's certificate code (`packages/cli/src/daemon/fleet/ca.ts`, `@peculiar/x509`) compiled with `bun build --compile` on the host and in `oven/bun:1.3.14`, its output checked with openssl, then etcd started on it: mutual TLS, the DER list, a revoked voter refused. Needs a built tree |
 | `run-local.sh` | | All of the above, one summary line each |
 
 ```
