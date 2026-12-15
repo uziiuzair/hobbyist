@@ -261,10 +261,13 @@ test('Headscale CLI answers: users, nodes (null when empty) and a pre-auth key',
   assert.deepEqual(parseUsers('[{"id":1,"name":"fleet","created_at":{}}]'), [{ id: '1', name: 'fleet' }])
   assert.deepEqual(parseUsers('null'), [])
   assert.deepEqual(parseNodes('[{"id":3,"name":"authority","given_name":"authority","ip_addresses":["100.64.0.1","fd7a:115c:a1e0::1"],"user":{"id":1,"name":"fleet"}}]'), [
-    { id: '3', name: 'authority', givenName: 'authority', ipAddresses: ['100.64.0.1', 'fd7a:115c:a1e0::1'], user: 'fleet' },
+    { id: '3', name: 'authority', givenName: 'authority', ipAddresses: ['100.64.0.1', 'fd7a:115c:a1e0::1'], user: 'fleet', preAuthKeyId: null },
   ])
-  assert.equal(parsePreAuthKey('{"id":1,"key":"abc123","reusable":false}'), 'abc123')
+  // The key a node joined with, as Headscale v0.29 lists it.
+  assert.equal(parseNodes('[{"id":4,"name":"b","ip_addresses":["100.64.0.2"],"pre_auth_key":{"id":7,"used":true}}]')[0]?.preAuthKeyId, '7')
+  assert.deepEqual(parsePreAuthKey('{"id":1,"key":"abc123","reusable":false}'), { id: '1', key: 'abc123' })
   assert.throws(() => parsePreAuthKey('{"id":1}'), /did not carry one/)
+  assert.throws(() => parsePreAuthKey('{"key":"abc"}'), /did not carry its id/)
   assert.throws(() => parseUsers('Error: connection refused'), /was not JSON/)
 })
 
@@ -272,20 +275,23 @@ test('Headscale CLI: the exact commands, and a failure says Headscale failed', a
   const calls: string[] = []
   const run: CommandRunner = async (file, args) => {
     calls.push(`${file} ${args.join(' ')}`)
-    if (args[0] === 'preauthkeys') return { stdout: '{"key":"k1"}', stderr: '' }
+    if (args[0] === 'preauthkeys') return { stdout: '{"id":"5","key":"k1"}', stderr: '' }
+    if (args[0] === 'nodes' && args[1] === 'delete') return { stdout: '', stderr: '' }
     if (args[0] === 'nodes') throw new Error('dial unix /var/run/headscale/headscale.sock: connect: no such file')
     return { stdout: '[]', stderr: '' }
   }
   const hs = headscaleCli(run)
   await hs.createUser('fleet')
-  assert.equal(await hs.createPreAuthKey('1', '10m'), 'k1')
+  assert.deepEqual(await hs.createPreAuthKey('1', '10m'), { id: '5', key: 'k1' })
   await hs.ping()
   await assert.rejects(hs.listNodes(), /headscale nodes list failed: dial unix/)
+  await hs.deleteNode('4')
   assert.deepEqual(calls, [
     'headscale users create fleet',
     'headscale preauthkeys create --user 1 --expiration 10m -o json',
     'headscale users list -o json',
     'headscale nodes list -o json',
+    'headscale nodes delete --identifier 4 --force',
   ])
 })
 

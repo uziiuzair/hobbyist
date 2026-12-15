@@ -12,6 +12,7 @@ import type { DnsProbe } from '../src/daemon/fleet/dns-check.js'
 import type { FleetSystem } from '../src/daemon/fleet/system.js'
 import type { FleetService } from '../src/daemon/fleet/services.js'
 import type { IndexConnection, IndexStatus } from '../src/daemon/fleet/index-client.js'
+import type { HeadscaleNode } from '../src/daemon/fleet/headscale.js'
 
 export const MESH_IP = '100.64.0.1'
 
@@ -25,7 +26,10 @@ export interface FakeFleet {
     installed: Set<FleetService>
     running: Set<FleetService>
     users: { id: string; name: string }[]
-    keys: { key: string; userId: string; used: boolean }[]
+    keys: { id: string; key: string; userId: string; used: boolean; expiration: string }[]
+    // Headscale's nodes. A box's `tailscale up` adds itself here, on the
+    // fake whose Headscale it joins (`meshOf`).
+    nodes: HeadscaleNode[]
     // What `tailscale status --json` reports.
     backend: 'NoState' | 'NeedsLogin' | 'Running'
     meshIp: string
@@ -47,7 +51,9 @@ function commonName(certPem: string): string {
   return /CN=([^,\n]+)/.exec(new X509Certificate(certPem).subject.replace(/\n/g, ','))?.[1] ?? ''
 }
 
-export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number | null } = {}): FakeFleet {
+// `meshOf` is the authority's fake for a data node's: its `tailscale up`
+// spends a key from that fake's Headscale and appears in its node list.
+export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number | null; meshIp?: string; meshOf?: FakeFleet } = {}): FakeFleet {
   const dir = mkdtempSync(join(tmpdir(), 'hobby-fleet-sys-'))
   const events: string[] = []
   const failAt = new Set<string>()
@@ -56,8 +62,9 @@ export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number |
     running: new Set<FleetService>(),
     users: [],
     keys: [],
+    nodes: [],
     backend: 'NeedsLogin',
-    meshIp: MESH_IP,
+    meshIp: opts.meshIp ?? MESH_IP,
     upExitsNonZero: false,
     etcd: { users: [], roles: ['root'], authEnabled: false, kv: new Map() },
     connections: [],
@@ -109,15 +116,18 @@ export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number |
       },
       async createPreAuthKey(userId, expiration) {
         call(`headscale.createPreAuthKey:${userId}:${expiration}`)
-        const key = `hskey-${state.keys.length + 1}`
-        state.keys.push({ key, userId, used: false })
-        return key
+        const id = String(state.keys.length + 1)
+        const key = `hskey-${id}`
+        state.keys.push({ id, key, userId, used: false, expiration })
+        return { id, key }
       },
       async listNodes() {
         call('headscale.listNodes')
-        return state.backend === 'Running'
-          ? [{ id: '1', name: 'authority', givenName: 'authority', ipAddresses: [state.meshIp], user: 'fleet' }]
-          : []
+        return state.nodes.map((n) => ({ ...n, ipAddresses: [...n.ipAddresses] }))
+      },
+      async deleteNode(id) {
+        call(`headscale.deleteNode:${id}`)
+        state.nodes = state.nodes.filter((n) => n.id !== id)
       },
     },
     tailscale: {
@@ -130,12 +140,19 @@ export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number |
         call('tailscale.up')
         events.push(`tailscale.up.args:${args.join(' ')}`)
         const key = args[args.indexOf('--authkey') + 1]
-        const found = state.keys.find((k) => k.key === key && !k.used)
+        const mesh = (opts.meshOf ?? fake).state
+        const found = mesh.keys.find((k) => k.key === key && !k.used)
         if (found !== undefined) {
           found.used = true
           state.backend = 'Running'
+          const name = args[args.indexOf('--hostname') + 1] ?? ''
+          mesh.nodes.push({ id: String(mesh.nodes.length + 1), name, givenName: name, ipAddresses: [state.meshIp], user: 'fleet', preAuthKeyId: found.id })
         }
         if (state.upExitsNonZero) throw new Error('backend error: authkey expired (stale, fake)')
+      },
+      async logout() {
+        call('tailscale.logout')
+        state.backend = 'NeedsLogin'
       },
     },
     openIndex(conn: IndexConnection) {
@@ -167,6 +184,20 @@ export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number |
           if (!state.etcd.authEnabled) {
             state.etcd.authEnabled = true
             made.push('authentication')
+          }
+          return made
+        },
+        async ensureNodeUser(nodeId) {
+          call(`index.ensureNodeUser:${nodeId}`)
+          ensureRunning()
+          const made: string[] = []
+          if (!state.etcd.roles.includes(nodeId)) {
+            state.etcd.roles.push(nodeId)
+            made.push(`role ${nodeId}`)
+          }
+          if (!state.etcd.users.includes(nodeId)) {
+            state.etcd.users.push(nodeId)
+            made.push(`user ${nodeId}`)
           }
           return made
         },
@@ -218,8 +249,13 @@ export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number |
     headscaleGroupId: () => (opts.groupId === undefined ? (process.getgid?.() ?? 0) : opts.groupId),
     timing: { pollMs: 0, headscaleReadyMs: 0, meshReadyMs: 0, etcdReadyMs: 0 },
     sleep: async () => {},
+    async fleetHttp() {
+      call('fleetHttp')
+      throw new Error('no fleet listener in this fake')
+    },
   }
-  return { system, events, failAt, state, dir }
+  const fake: FakeFleet = { system, events, failAt, state, dir }
+  return fake
 }
 
 // The events that change something, without the reads and closes.

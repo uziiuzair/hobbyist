@@ -100,6 +100,13 @@ export function renderEtcdConfig(opts: EtcdConfigOptions): string {
 // Where this node's fleet files live under $HOBBY_HOME/fleet/.
 export interface FleetLayout {
   authorityRecord: string
+  // The authority's invites (F2, invites.ts), mode 0600.
+  invites: string
+  // A data node's join, step by step (F2, join.ts), mode 0600.
+  join: string
+  // The fleet CA certificate a data node pinned at join. The authority
+  // reads its own from fleet/authority/ca/.
+  nodeFleetCa: string
   // The newest fleet document this node holds (F4, document.ts).
   document: string
   certsDir: string
@@ -112,6 +119,9 @@ export function fleetLayout(fleetDir: string): FleetLayout {
   const etcdDir = join(fleetDir, 'etcd')
   return {
     authorityRecord: join(fleetDir, 'authority', 'fleet.json'),
+    invites: join(fleetDir, 'authority', 'invites.json'),
+    join: join(fleetDir, 'join.json'),
+    nodeFleetCa: join(fleetDir, 'fleet-ca.crt'),
     document: join(fleetDir, 'document.json'),
     certsDir: join(fleetDir, 'certs'),
     etcdDir,

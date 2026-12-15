@@ -8,16 +8,19 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { runTailscale, runTailscaleStatus } from '../tailnet.js'
 import { defaultDnsProbe, type DnsProbe } from './dns-check.js'
+import { fleetRequest, type FleetHttp } from './fleet-client.js'
 import { HEADSCALE_CONFIG_PATH, HEADSCALE_STATE_DIR, HEADSCALE_TLS_DIR, headscaleCli, type HeadscaleClient } from './headscale.js'
 import { openIndexAdmin, type OpenIndexAdmin } from './index-client.js'
 import { serviceManagerFor, type ServiceManager } from './services.js'
 
-// The two things the daemon does with tailscaled: read its status, and run
-// `tailscale up` once (F1 step 4). Both through tailnet.ts.
+// What the daemon does with tailscaled: read its status, run `tailscale up`
+// once (F1 step 4, F2 step 2), and `tailscale logout` (F2: `--replace-tailnet`,
+// and a refused join). All through tailnet.ts.
 export interface TailscaleControl {
   // `tailscale status --json`, raw.
   status(): Promise<string>
   up(args: string[]): Promise<void>
+  logout(): Promise<void>
 }
 
 export interface FleetTiming {
@@ -52,6 +55,9 @@ export interface FleetSystem {
   headscaleGroupId(): number | null
   timing: FleetTiming
   sleep(ms: number): Promise<void>
+  // Calls to another node's fleet listener (fleet-client.ts), F2's join and
+  // its confirmation.
+  fleetHttp: FleetHttp
 }
 
 export const DEFAULT_TIMING: FleetTiming = {
@@ -73,6 +79,9 @@ export const realTailscale: TailscaleControl = {
   status: () => runTailscaleStatus(),
   async up(args) {
     await runTailscale(['up', ...args], { timeout: 90_000 })
+  },
+  async logout() {
+    await runTailscale(['logout'], { timeout: 30_000 })
   },
 }
 
@@ -112,5 +121,6 @@ export function defaultFleetSystem(platform: NodeJS.Platform = process.platform)
     },
     timing: DEFAULT_TIMING,
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    fleetHttp: fleetRequest,
   }
 }

@@ -24,10 +24,10 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { HobbyError } from '@hobby.sh/core'
 import type { DaemonContext } from '../context.js'
-import { AUTHORITY_CERTS, certPaths, publishFleetDocument, readAuthorityRecord, isFinished, type AuthorityCertFile } from './authority.js'
+import { AUTHORITY_CERTS, certPaths, readAuthorityRecord, isFinished, updateFleetDocument, type AuthorityCertFile } from './authority.js'
 import { caFiles, loadAuthorityCa, writeFileAtomic } from './ca-store.js'
 import { AUTHORITY_NODE_ID, certificateToPem, generateLeafKeys, issueCertificate, parseCertificate, privateKeyToPem } from './ca.js'
-import { certificateFingerprint, nextFleetDocument, readLocalFleetDocument } from './document.js'
+import { certificateFingerprint, readLocalFleetDocument } from './document.js'
 import { fleetLayout } from './etcd-config.js'
 import type { FleetSystem } from './system.js'
 
@@ -78,7 +78,7 @@ export async function renewAuthorityCertificates(ctx: DaemonContext, system: Fle
     const self = doc.document.members.find((m) => m.id === AUTHORITY_NODE_ID)
     const held = certificateFingerprint(readFileSync(clientFile, 'utf8'))
     if (self !== undefined && self.certFingerprints.length > 1 && self.certFingerprints.includes(held)) {
-      await publishFleetDocument(system, paths, meshIp, nextFleetDocument(doc.document, (d) => setFingerprints(d, [held])))
+      await updateFleetDocument(system, paths, meshIp, fleetId, (d) => setFingerprints(d, [held]))
     }
   } catch (err) {
     result.reason = reason(err)
@@ -101,8 +101,7 @@ export async function renewAuthorityCertificates(ctx: DaemonContext, system: Fle
       const oldFingerprint = certificateFingerprint(readFileSync(files.cert, 'utf8'))
       const newFingerprint = certificateFingerprint(certPem)
       try {
-        const doc = await current()
-        await publishFleetDocument(system, paths, meshIp, nextFleetDocument(doc.document, (d) => setFingerprints(d, [oldFingerprint, newFingerprint])))
+        await updateFleetDocument(system, paths, meshIp, fleetId, (d) => setFingerprints(d, [oldFingerprint, newFingerprint]))
       } catch (err) {
         result.deferred.push(spec.file)
         result.reason = reason(err)
@@ -112,8 +111,7 @@ export async function renewAuthorityCertificates(ctx: DaemonContext, system: Fle
       writeFileAtomic(files.cert, certPem, 0o644)
       result.renewed.push(spec.file)
       try {
-        const doc = await current()
-        await publishFleetDocument(system, paths, meshIp, nextFleetDocument(doc.document, (d) => setFingerprints(d, [newFingerprint])))
+        await updateFleetDocument(system, paths, meshIp, fleetId, (d) => setFingerprints(d, [newFingerprint]))
       } catch (err) {
         result.reason = reason(err)
       }

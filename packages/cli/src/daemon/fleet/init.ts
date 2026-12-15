@@ -163,7 +163,7 @@ function readTlsFiles(input: FleetInitInput, host: string): TlsFiles | null {
   return { cert, key }
 }
 
-async function waitFor<T>(system: FleetSystem, limitMs: number, attempt: () => Promise<T | null>): Promise<{ value: T | null; lastError: unknown }> {
+export async function waitFor<T>(system: FleetSystem, limitMs: number, attempt: () => Promise<T | null>): Promise<{ value: T | null; lastError: unknown }> {
   const started = Date.now()
   let lastError: unknown = null
   for (;;) {
@@ -344,7 +344,7 @@ async function runInit(
         )
       }
       const userId = await fleetUserId(system)
-      const key = await system.headscale.createPreAuthKey(userId, AUTHORITY_KEY_EXPIRY)
+      const key = (await system.headscale.createPreAuthKey(userId, AUTHORITY_KEY_EXPIRY)).key
       current.meshJoining = true
       saveAuthorityRecord(layout, current)
       await system.services.start('tailscaled')
@@ -532,7 +532,7 @@ async function runInit(
 }
 
 // The mesh IP once tailscaled reports BackendState Running, else null.
-async function readMeshIp(system: FleetSystem): Promise<string | null> {
+export async function readMeshIp(system: FleetSystem): Promise<string | null> {
   let stdout: string
   try {
     stdout = await system.tailscale.status()
@@ -550,7 +550,7 @@ function isRunning(stdout: string): boolean {
   }
 }
 
-async function fleetUserId(system: FleetSystem): Promise<string> {
+export async function fleetUserId(system: FleetSystem): Promise<string> {
   const find = async (): Promise<string | undefined> => (await system.headscale.listUsers()).find((u) => u.name === FLEET_HEADSCALE_USER)?.id
   const existing = await find()
   if (existing !== undefined) return existing

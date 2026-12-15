@@ -7,9 +7,10 @@
 // 1.1.2, October 2023), which is why every call stays in this one file.
 //
 // Built so far: what `hobby fleet init` needs on the authority, a health
-// check, the users and roles F1 step 5 creates, and a plain read and write of
-// one key, for the fleet document (F4, document.ts). The rest of the index
-// (F4) is not built.
+// check, the users and roles F1 step 5 creates, a node's user and role (F2
+// step 6), and a plain read and write of one key, for the fleet document
+// (F4, document.ts) and the join's check of project names. The rest of the
+// index (F4) is not built.
 
 import { Etcd3, type IPermission } from 'etcd3'
 import { HobbyError } from '@hobby.sh/core'
@@ -53,6 +54,12 @@ export interface IndexAdmin {
   // if missing, so this can run again after a partial failure. Returns what
   // it made.
   ensureAuthorityUsers(): Promise<string[]>
+  // F2 step 6: an etcd user for a node that joined, named by its node id
+  // (its client certificate's common name), with a role of the same name:
+  // read on /hobby/v1/, read-write on /hobby/v1/nodes/<id>/ and
+  // /hobby/v1/names/ (F3 "Permissions for clients"). Made only where
+  // missing. Needs root. Returns what it made.
+  ensureNodeUser(nodeId: string): Promise<string[]>
   // How many keys the caller can read under the prefix. A permission check
   // as much as a read: a user without read on it is refused.
   countKeys(prefix: string): Promise<number>
@@ -152,6 +159,42 @@ export const openIndexAdmin: OpenIndexAdmin = (conn) => {
         }
       } catch (err) {
         throw unavailable('setting up its users and roles', err)
+      }
+      return made
+    },
+    async ensureNodeUser(nodeId) {
+      const made: string[] = []
+      const wanted: Array<{ permType: 'Read' | 'Readwrite'; prefix: string }> = [
+        { permType: 'Read', prefix: INDEX_PREFIX },
+        { permType: 'Readwrite', prefix: `${INDEX_PREFIX}nodes/${nodeId}/` },
+        { permType: 'Readwrite', prefix: `${INDEX_PREFIX}names/` },
+      ]
+      try {
+        if (!(await client.auth.roleList(deadline())).roles.includes(nodeId)) {
+          await client.auth.roleAdd({ name: nodeId }, deadline())
+          made.push(`role ${nodeId}`)
+        }
+        const perms = (await client.auth.roleGet({ role: nodeId }, deadline())).perm
+        for (const want of wanted) {
+          const key = Buffer.from(want.prefix)
+          const rangeEnd = prefixRangeEnd(want.prefix)
+          const granted = perms.some(
+            (p: IPermission) => String(p.permType) === want.permType && Buffer.from(p.key).equals(key) && Buffer.from(p.range_end).equals(rangeEnd)
+          )
+          if (!granted) {
+            await client.auth.roleGrantPermission({ name: nodeId, perm: { permType: want.permType, key, range_end: rangeEnd } }, deadline())
+            made.push(`${want.permType === 'Read' ? 'read' : 'read-write'} on ${want.prefix}`)
+          }
+        }
+        if (!(await client.auth.userList(deadline())).users.includes(nodeId)) {
+          await client.auth.userAdd({ name: nodeId, options: { no_password: true } }, deadline())
+          made.push(`user ${nodeId}`)
+        }
+        if (!(await client.auth.userGet({ name: nodeId }, deadline())).roles.includes(nodeId)) {
+          await client.auth.userGrantRole({ user: nodeId, role: nodeId }, deadline())
+        }
+      } catch (err) {
+        throw unavailable(`making the etcd user ${nodeId}`, err)
       }
       return made
     },

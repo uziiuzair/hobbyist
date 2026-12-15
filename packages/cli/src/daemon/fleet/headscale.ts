@@ -116,9 +116,21 @@ export interface HeadscaleNode {
   givenName: string
   ipAddresses: string[]
   user: string
+  // The id of the pre-auth key the node joined with, which Headscale keeps
+  // for every node (`pre_auth_key.id`). How the authority ties a box on the
+  // mesh to the invite whose key it used (F2 "Joining" step 4). Null for a
+  // node that joined another way.
+  preAuthKeyId: string | null
 }
 
-// What fleet init needs from Headscale. headscaleCli is the real one; tests
+// A pre-auth key as `preauthkeys create -o json` returns it. The id is kept
+// with an invite; the key itself only ever goes into the join token.
+export interface PreAuthKey {
+  id: string
+  key: string
+}
+
+// What fleet init and invites (invites.ts) need from Headscale. headscaleCli is the real one; tests
 // pass a fake.
 export interface HeadscaleClient {
   // Resolves once the server answers on its socket.
@@ -126,8 +138,11 @@ export interface HeadscaleClient {
   listUsers(): Promise<HeadscaleUser[]>
   createUser(name: string): Promise<void>
   // A single-use key, the default for `preauthkeys create`.
-  createPreAuthKey(userId: string, expiration: string): Promise<string>
+  createPreAuthKey(userId: string, expiration: string): Promise<PreAuthKey>
   listNodes(): Promise<HeadscaleNode[]>
+  // `nodes delete --force`: takes a box off the mesh (F2, a refused or
+  // abandoned join).
+  deleteNode(id: string): Promise<void>
 }
 
 function parseJson(what: string, stdout: string): unknown {
@@ -152,23 +167,31 @@ export function parseUsers(stdout: string): HeadscaleUser[] {
 export function parseNodes(stdout: string): HeadscaleNode[] {
   return asRecords('nodes list', parseJson('nodes list', stdout)).map((n) => {
     const user = n['user']
+    const key = n['pre_auth_key']
+    const keyId = typeof key === 'object' && key !== null ? (key as Record<string, unknown>)['id'] : undefined
     return {
       id: String(n['id']),
       name: String(n['name'] ?? ''),
       givenName: String(n['given_name'] ?? ''),
       ipAddresses: Array.isArray(n['ip_addresses']) ? n['ip_addresses'].map(String) : [],
       user: typeof user === 'object' && user !== null ? String((user as Record<string, unknown>)['name'] ?? '') : '',
+      preAuthKeyId: keyId === undefined || keyId === null || keyId === '' ? null : String(keyId),
     }
   })
 }
 
-export function parsePreAuthKey(stdout: string): string {
+export function parsePreAuthKey(stdout: string): PreAuthKey {
   const value = parseJson('preauthkeys create', stdout)
-  const key = typeof value === 'object' && value !== null ? (value as Record<string, unknown>)['key'] : undefined
+  const record = typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : {}
+  const key = record['key']
+  const id = record['id']
   if (typeof key !== 'string' || key === '') {
     throw new HobbyError('runtime_unavailable', 'Headscale made a pre-auth key but its answer did not carry one')
   }
-  return key
+  if ((typeof id !== 'string' && typeof id !== 'number') || String(id) === '') {
+    throw new HobbyError('runtime_unavailable', 'Headscale made a pre-auth key but its answer did not carry its id')
+  }
+  return { id: String(id), key }
 }
 
 export function headscaleCli(run: CommandRunner = execCommand, bin = 'headscale'): HeadscaleClient {
@@ -194,6 +217,9 @@ export function headscaleCli(run: CommandRunner = execCommand, bin = 'headscale'
     },
     async listNodes() {
       return parseNodes(await cli(['nodes', 'list', '-o', 'json']))
+    },
+    async deleteNode(id) {
+      await cli(['nodes', 'delete', '--identifier', id, '--force'])
     },
   }
 }

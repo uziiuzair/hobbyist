@@ -9,10 +9,21 @@ import { join } from 'node:path'
 import { HobbyError, type Paths } from '@hobby.sh/core'
 import { caFiles, loadAuthorityCa, writeFileAtomic } from './ca-store.js'
 import { AUTHORITY_NODE_ID, type LeafProfile } from './ca.js'
-import { FLEET_DOCUMENT_KEY, keepFleetDocument, signFleetDocument, type FleetDocument, type VerifiedFleetDocument } from './document.js'
+import {
+  FLEET_DOCUMENT_KEY,
+  keepFleetDocument,
+  nextFleetDocument,
+  readLocalFleetDocument,
+  signFleetDocument,
+  type FleetDocument,
+  type VerifiedFleetDocument,
+} from './document.js'
 import { ETCD_CLIENT_PORT, fleetLayout, type FleetLayout } from './etcd-config.js'
 import type { IndexAdmin, IndexConnection } from './index-client.js'
 import type { FleetSystem } from './system.js'
+
+// The fleet listener's port on the mesh address (F5, HOBBY_FLEET_PORT).
+export const DEFAULT_FLEET_PORT = 7438
 
 // The steps of `hobby fleet init`, in order (init.ts).
 export const INIT_STEPS = ['ca', 'headscale', 'mesh', 'certificates', 'etcd', 'etcd-users', 'fleet-document', 'recovery-key'] as const
@@ -127,6 +138,43 @@ export async function publishFleetDocument(system: FleetSystem, paths: Paths, me
   }
   await writeFleetDocumentToIndex(system, paths, meshIp, jwt)
   return verdict.verified
+}
+
+// One change to the fleet document at a time in this daemon: a join and a
+// renewal each read the current document, change it and sign the next
+// epoch, and two at once would sign the same epoch twice. The daemon is the
+// only writer (one per box, single-instance.ts), so a promise chain is the
+// lock.
+let documentQueue: Promise<unknown> = Promise.resolve()
+
+export function withFleetDocumentLock<T>(body: () => Promise<T>): Promise<T> {
+  const next = documentQueue.then(body, body)
+  documentQueue = next.catch(() => {})
+  return next
+}
+
+// Reads the authority's current document, applies `change` to the next
+// epoch and publishes it, under the lock. `change` returns false to leave
+// the document as it is (nothing to do), and then nothing is signed.
+export async function updateFleetDocument(
+  system: FleetSystem,
+  paths: Paths,
+  meshIp: string,
+  fleetId: string,
+  change: (draft: FleetDocument) => boolean | void
+): Promise<VerifiedFleetDocument> {
+  return withFleetDocumentLock(async () => {
+    const layout = fleetLayout(paths.fleetDir)
+    const fleetCaPem = readFileSync(caFiles(paths.fleetCaDir, 'fleet').certificate, 'utf8')
+    const current = await readLocalFleetDocument(layout.document, { fleetCa: fleetCaPem, fleetId })
+    if (current === null) throw new HobbyError('conflict', 'this authority holds no fleet document')
+    let changed = true
+    const next = nextFleetDocument(current.document, (draft) => {
+      changed = change(draft) !== false
+    })
+    if (!changed) return current
+    return publishFleetDocument(system, paths, meshIp, next)
+  })
 }
 
 export async function writeFleetDocumentToIndex(system: FleetSystem, paths: Paths, meshIp: string, jwt: string): Promise<void> {
