@@ -2,7 +2,10 @@
 
 Status: ACCEPTED (ADR 0024, accepted 2026-12-15 for `staging`)
 Date:   2026-11-23, revised 2026-12-09 after review on PR #230 and the local
-        F0 run, and 2026-12-15 to name the open-source tools it uses
+        F0 run, and 2026-12-15 to name the open-source tools it uses.
+        Amended 2026-12-15 with what building F1 found (see "Amendment,
+        2026-12-15" at the end), which takes precedence over the text above
+        where they differ.
 
 Nothing in this document is built. Every command, key and endpoint below is a
 proposal. Evidence for the choices is in
@@ -272,7 +275,7 @@ its licence, BUSL since 1.15.
 |---|---|---|---|---|---|
 | Node client | fleet | every node, the authority included | the node id (`authority` for the authority) | none | clientAuth |
 | Listener | fleet | every node | the node id | the node's mesh IP | serverAuth |
-| etcd server | fleet | every voter | the node id | the node's mesh IP | serverAuth and clientAuth |
+| etcd server | fleet | every voter | the node id | the node's mesh IP, and the node id as a DNS name | serverAuth and clientAuth |
 | etcd peer | peer | every voter | `hobby-voter` | the node's mesh IP | serverAuth and clientAuth |
 | `root` | fleet | the authority only | `root` | none | clientAuth |
 
@@ -1371,6 +1374,118 @@ the data directories. Leaving the fleet first is never required.
   - removing the identity node and joining its restored box
 - **Live (by hand, filed with hardware):** an authority and two data nodes on
   two providers plus one behind home NAT, through a real Headscale.
+
+## Amendment, 2026-12-15
+
+Building F1 (PR #236) found the following. Each item says what changes in
+the design above; nothing else in the accepted decisions moves.
+
+1. **The etcd server certificate names the node id too.** The `etcd3`
+   client (gRPC) sends the host it dials as the TLS server name, and Bun
+   refuses an IP address there. So the client dials the mesh IP with
+   `grpc.ssl_target_name_override` set to the node id, and the etcd server
+   certificate carries the node id as a DNS name beside the mesh IP
+   (`packages/cli/src/daemon/fleet/ca.ts` `PROFILES`, `nodeIdName`;
+   `index-client.ts` `openIndexAdmin`). The name resolves nowhere. The table
+   in F1 "Certificates" now says so.
+
+   **The consequence for F3:** the override is one name per client, so a
+   client of three voters cannot check each voter's certificate against
+   that voter's own id. F3 has to pick one of: a client per voter, with
+   failover between them written by us; or one shared name, `hobby-etcd`,
+   on every voter's server certificate beside its node id, with one client
+   dialling every voter. The proposal is the shared name: every voter is
+   equally trusted by etcd already, the mesh IP still pins where the
+   connection goes, and failover stays the client's own.
+
+2. **etcd cannot take the peer revocation list from its config file.** In
+   etcd v3.6.17 `--peer-crl-file` is a flag only (`securityConfig` in etcd's
+   `server/embed/config.go` has no CRL key), and once `--config-file` is
+   given etcd ignores every other flag and every `ETCD_*` variable. F1
+   "Installing" put everything in `etcd.conf.yml` because launchd has no
+   `EnvironmentFile`. A single voter has no peers to refuse, so the
+   authority alone is unaffected (`etcd-config.ts` says so), but F3 must
+   choose before the second voter. Short-lived peer certificates instead of
+   a list were considered and rejected: they would make removal wait for
+   expiry, which F6 refuses.
+
+   **The proposal:** drop `--config-file`. The daemon writes one file,
+   `$HOBBY_HOME/fleet/etcd/etcd.env`, with every setting as etcd's own
+   environment variable (`ETCD_NAME=...`, `ETCD_PEER_CRL_FILE=...`; etcd
+   reads every flag from `ETCD_<FLAG>` when no config file is given).
+   `hobby-etcd.service` reads it with `EnvironmentFile=`, and the
+   `sh.hobbyist.etcd` plist runs `/bin/sh -c 'set -a; . <file>; exec etcd'`.
+   It stays one file the daemon writes for both service managers, and the
+   restart rules of F1 "Installing" are unchanged.
+
+3. **Tailscale on Linux comes from Tailscale's static tarball**, pinned and
+   checksum-verified in `releases.ts` `TAILSCALE`, with the
+   `tailscaled.service` and `tailscaled.defaults` that ship inside it, not
+   from the distribution's package as F1 "Installing" says. A distribution's
+   package may be any version, and Tailscale's own apt repository is a
+   second source to trust. A `tailscale` already on the box is kept, under
+   item 5 (`scripts/fleet-install.sh` `fleet_install_tailscale`).
+
+4. **etcd runs as root** (`service-files.ts`, `User=root` in
+   `hobby-etcd.service`). Its data and keys sit under `$HOBBY_HOME`, which is
+   root's on the authority and on every Linux node, and a separate user
+   would need its own copies of the keys or group access to the daemon's.
+
+5. **The Tailscale version policy.** F1 "Installing" and F8 had `install.sh`
+   refuse a `tailscale` outside a range. Now it refuses only below the
+   tested minimum, 1.80.0 (the oldest client the pinned Headscale v0.29.7
+   took in F0), and above the newest tested version, 1.104.7, it keeps the
+   client and warns. A newer client is untested, not known to fail, and
+   Tailscale's packages update themselves past any pin, so a refusal would
+   break working boxes after an unattended update (`releases.ts`
+   `checkTailscaleVersion`, `TAILSCALE_RANGE`; `fleet-install.sh`
+   `fleet_tailscale_verdict`).
+
+6. **Step 1's DNS check warns and never refuses.** Whether `--host`
+   resolves to "this box's public address" cannot be decided from the box:
+   on most providers the public address is NATed and on no interface, and a
+   connection to it coming back depends on the provider's firewall and
+   hairpin NAT. `hobby fleet init` resolves the name and says it points here
+   when an address it resolves to is bound on this box, or when a short
+   connection to it reaches a one-off listener the box opened with a random
+   token; otherwise it warns that it could not confirm it, or that the name
+   does not resolve, and carries on (`dns-check.ts` `checkDns`).
+
+7. **The recovery key's private half never reaches the daemon.** The CLI
+   makes the key pair (`recovery.ts` `generateRecoveryKey`) and sends the
+   daemon only the public half; the daemon keeps it as `recoveryRecipient`
+   in `fleet/authority/fleet.json`. The private half is printed once, or
+   written to a new file given by `--recovery-key-out` (created 0600 before
+   anything else runs, in age-keygen's format, so the `age` command opens an
+   export with it). `--json` never carries it, and needs
+   `--recovery-key-out`.
+
+8. **Authority mode, as built.** `HOBBY_FLEET_ROLE=authority` (set by the
+   `hobby.service` `install.sh --fleet-authority` writes) starts the daemon
+   with its unix socket and the fleet listener only: no Postgres proxy, HTTP
+   router, Caddy, hibernator, queue endpoint, alarm or cron loop, no
+   reconcile, and no loopback API listener for Studio, since Studio is
+   reached through Caddy (`server.ts` `startDaemon`, `startDataPlane`). No
+   Docker is needed. Every change to a project, resource, snapshot or import
+   is refused in `routes.ts` `dispatch`.
+
+9. **The fleet listener's plumbing.** Bun's `node:https` server drops the
+   client certificate and its `setSecureContext()` does nothing, so the
+   listener reuses the Postgres proxy's TLS terminator
+   (`packages/proxy/src/tls.ts` `startTlsTerminator`, now able to ask for a
+   client certificate): a TCP listener on the mesh IP, an inner TLS server
+   rebuilt when the certificate files change, and an internal HTTP server
+   (`listener.ts`). That rebuild is how a renewed listener certificate is
+   served with no restart. Routes are a table matched by `route-table.ts`
+   `matchRoute`.
+
+10. **Exports, as built.** Beyond the list in F7 the archive holds
+    Headscale's relay key (`derp_server_private.key`), Headscale's config and
+    a `manifest.json` with each file's SHA-256. The invite file is not in it
+    until invites exist (F2). Building an export by hand is built (`hobby
+    fleet authority export --out <file>`, `export.ts`); the hourly export,
+    the push to data nodes, `fetch-export` and `restore` are not, since they
+    need data nodes.
 
 ## Open questions
 

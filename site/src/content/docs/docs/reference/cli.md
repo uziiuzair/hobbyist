@@ -1054,22 +1054,31 @@ exit `2`.
 ## Fleets
 
 Several boxes joined into one fleet (ADR 0024) are planned. Making the
-fleet's authority is partly built.
+fleet's authority is built; inviting and joining other boxes is not.
 
 ### `hobby fleet init --name <fleet> --host <dns name>`
 
-**Planned, not built.** Run on the box that will be the fleet's authority, a
-Linux box installed with `./install.sh --fleet-authority` (as root), which
-puts Headscale, etcd and tailscale on it as system services. It refuses a
-box that is not Linux, is missing those services (exit `2`), or already has
-a project, an Organization or a fleet (exit `4`).
+Run on the box that will be the fleet's authority, a Linux box installed
+with `./install.sh --fleet-authority` (as root), which puts Headscale, etcd
+and tailscale on it as system services and runs the daemon in authority
+mode. It refuses a box that is not Linux, is missing those services (exit
+`2`), or already has a project, an Organization or a fleet (exit `4`).
 
-It makes the fleet's two certificate authorities under
-`$HOBBY_HOME/fleet/authority/ca/`, writes Headscale's config and restarts it,
-brings the box onto the fleet's mesh, starts etcd as the fleet's only voter
-with authentication on, and prints the fingerprints, the mesh address and
-etcd's address. Then it says the rest (checking the DNS name, the first
-fleet document, the recovery key) is not built and exits `7`.
+It checks that `<dns name>` resolves, and warns, without stopping, when it
+cannot confirm the name points at this box (behind a provider's NAT it
+often cannot tell). It makes the fleet's two certificate authorities under
+`$HOBBY_HOME/fleet/authority/ca/`, writes Headscale's config and restarts
+it, brings the box onto the fleet's mesh, starts etcd as the fleet's only
+voter with authentication on, and publishes the first fleet document,
+signed by the fleet's certificate authority, with this box as its only
+member. It prints the fingerprints, the mesh address, etcd's address and
+the fleet listener's address (`https://<mesh address>:7438`).
+
+Last it prints the fleet's **recovery key**, once. It is kept nowhere: not on
+this box, not on any other. Write it down somewhere safe. Without it the
+fleet's exports cannot be opened, and a lost authority cannot be rebuilt.
+With `--recovery-key-out <file>` the key is written to that new file (mode
+`0600`, in the format the `age` command reads) instead of the terminal.
 
 Headscale gets its certificate from its built-in ACME, which needs
 `<dns name>` to point at this box and port 443 open to the internet. With
@@ -1077,10 +1086,21 @@ Headscale gets its certificate from its built-in ACME, which needs
 instead, which must name `<dns name>`.
 
 If a step fails, it says which and exits non-zero. Running it again with the
-same `--name` and `--host` carries on from that step. Another name or host,
-or a fleet whose steps are all done, is refused (exit `4`). Works on the box
-itself only, like `hobby create org`. Accepts `--json`, which prints what was
-done and a `not_built` error envelope.
+same `--name` and `--host` carries on from that step, and a recovery key
+already made is not made again. Another name or host, or a fleet whose steps
+are all done, is refused (exit `4`). Works on the box itself only, like
+`hobby create org`. Accepts `--json`, which needs `--recovery-key-out`, since
+the key never goes into JSON.
+
+### `hobby fleet authority export --out <file>`
+
+Writes everything the authority holds to `<file>`, which must be a new file
+given as an absolute path: both certificate authorities and their keys, the
+authority's certificates, the fleet document, a copy of Headscale's database
+and its keys, the box's Tailscale state and a snapshot of etcd, in one tar
+encrypted to the fleet's recovery key (mode `0600`). Open it with
+`age -d -i <recovery key file> <file> | tar -x`. Restoring an authority from
+it is not built. Works on the authority itself only. Accepts `--json`.
 
 ## Exit codes
 

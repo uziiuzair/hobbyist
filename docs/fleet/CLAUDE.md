@@ -1,6 +1,6 @@
 # `docs/fleet/` several boxes, one fleet
 
-**Status:** ACCEPTED for `staging` on 2026-12-15 (PR #236 onward). Two slices are built.
+**Status:** ACCEPTED for `staging` on 2026-12-15 (PR #236 onward). F1 is built, in three slices.
 
 - **F1a** (2026-12-15): the fleet CA and the peer CA, issuing every leaf
   certificate in F1's table, signing from a request, and the peer revocation
@@ -23,32 +23,41 @@
   with the same name and host carries on from it. Checked end to end in
   Docker by `scripts/fleet-f0/70-authority-in-docker.sh`.
 
-Not built: the DNS check of F1 step 1, the fleet document, the recovery key,
-authority mode (`HOBBY_FLEET_ROLE`), the fleet listener, invites and joins
-(F2), voters beyond the authority (F3), the index (F4) and everything after.
-Headscale's ACME is written into its config but has not been run against a
-public name (F0 item 7). `hobby fleet init` exits 7 for what is not built.
+- **F1c** (2026-12-15): the rest of F1. `hobby fleet init` checks the
+  name with a warning only (`dns-check.ts` `checkDns`), publishes the first
+  fleet document at `/hobby/v1/fleet`, epoch 1 with the authority its only
+  member, a JWT signed EdDSA by the fleet CA with jose and verified by
+  `document.ts` `verifyFleetDocument`, and kept at `fleet/document.json`.
+  The CLI makes the recovery key with age-encryption, prints it once (or
+  writes it to `--recovery-key-out`) and sends the daemon only the public
+  half (`recovery.ts`). `hobby fleet authority export --out <file>`
+  (`export.ts` `exportAuthority`) writes an age-encrypted tar of the CA keys,
+  certificates, the fleet document, Headscale's database (`VACUUM INTO`) and
+  keys, Tailscale's state and an `etcdctl snapshot save`. With
+  `HOBBY_FLEET_ROLE=authority` the daemon starts without its data plane
+  (`server.ts` `startDataPlane` skipped), refuses projects, and serves the
+  fleet listener on the mesh IP, port 7438 (`listener.ts`), over the proxy's
+  TLS terminator with client certificates checked against the fleet
+  document after the handshake. The authority renews its own certificates
+  60 days before expiry, hourly, the listener's with no restart
+  (`renewal.ts`). Tailscale above the newest tested version now warns
+  instead of refusing. Checked in Docker by `70-authority-in-docker.sh`, and
+  the libraries in a compiled Bun 1.3.14 binary by `65-f1c-in-bun.sh`.
 
-**Found while building F1b, for the spec:**
+Not built: restore and `fetch-export`, the hourly export and its push to
+data nodes (they need data nodes), renewal for any node but the authority,
+invites and joins (F2), voters beyond the authority (F3), the index (F4) and
+everything after. Headscale's ACME is written into its config but has not
+been run against a public name (F0 item 7).
 
-- etcd v3.6.17 cannot take the peer revocation list from its config file.
-  `--peer-crl-file` is a flag only (`securityConfig` in etcd's
-  `server/embed/config.go` has no CRL key), and with `--config-file` etcd
-  ignores every other flag. A single voter has no peers, so the authority
-  alone is unaffected, but F3 has to choose between the one config file and
-  the list before a second voter is added.
-- The etcd server certificate also names its node id as a DNS name, beside
-  the mesh IP the spec's table gives it (`ca.ts` `PROFILES`, `nodeIdName`).
-  The `etcd3` client sends the host it dials as the TLS server name, and Bun
-  refuses an IP address there, so the client dials the mesh IP with
-  `grpc.ssl_target_name_override` set to the node id
-  (`index-client.ts` `openIndexAdmin`). That override is one name per
-  client, so a client of three voters (F3) needs a client per voter or a
-  shared name on every voter's certificate.
+What building F1 found for the spec (etcd's CRL flag, the node id name on
+the etcd server certificate, Tailscale's tarball, etcd as root, the
+Tailscale version policy, the DNS check and more) is recorded in the spec's
+"Amendment, 2026-12-15".
 
 ADR 0024
 (`docs/decisions/0024-a-fleet-of-whole-boxes-joined-by-a-mesh-and-a-shared-index.md`)
-argues for the folder and is awaiting approval. The design is
+argues for the folder and was accepted for `staging` on 2026-12-15. The design is
 `specs/2026-11-23-mesh-and-membership-design.md`, and the evidence it rests on
 is `research/2026-11-23-mesh-and-membership-prior-art.md`.
 
@@ -58,7 +67,7 @@ is `research/2026-11-23-mesh-and-membership-prior-art.md`.
 | `research/2026-11-23-mesh-and-membership-prior-art.md` | Prior art and the evidence behind the choices, and the tools chosen on 2026-12-15 |
 | `research/2026-12-09-f0-local-results.md` | F0 checks run locally in Docker, per claim, with what the spec must change. Scripts in `scripts/fleet-f0/` |
 | `research/2026-12-14-f0-footprint-real-box.md` | F0 item 1 on a real 1 GB VPS: resident memory, CPU and disk writes of etcd, Tailscale and Headscale over an hour |
-| `research/2026-12-15-x509-in-bun.md` | The F1a certificate code (`@peculiar/x509`) in a compiled Bun binary, checked with openssl and real etcd. Script `scripts/fleet-f0/60-x509-in-bun.sh` |
+| `research/2026-12-15-x509-in-bun.md` | The F1a certificate code (`@peculiar/x509`) in a compiled Bun binary, checked with openssl and real etcd. Script `scripts/fleet-f0/60-x509-in-bun.sh`. F1c's libraries (jose, age-encryption, bun:sqlite, the listener's TLS) are checked the same way by `scripts/fleet-f0/65-f1c-in-bun.sh` |
 
 ## The one thing this capability is for
 
