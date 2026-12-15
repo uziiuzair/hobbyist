@@ -1,6 +1,6 @@
 # Mesh and membership: design
 
-Status: PROPOSED (ADR 0024, pending approval)
+Status: ACCEPTED (ADR 0024, accepted 2026-12-15 for `staging`)
 Date:   2026-11-23, revised 2026-12-09 after review on PR #230 and the local
         F0 run, and 2026-12-15 to name the open-source tools it uses
 

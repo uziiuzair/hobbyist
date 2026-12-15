@@ -1,6 +1,6 @@
 # `docs/fleet/` several boxes, one fleet
 
-**Status:** PROPOSED. Two slices are built.
+**Status:** ACCEPTED for `staging` on 2026-12-15 (PR #236 onward). Two slices are built.
 
 - **F1a** (2026-12-15): the fleet CA and the peer CA, issuing every leaf
   certificate in F1's table, signing from a request, and the peer revocation
@@ -88,8 +88,11 @@ Vault, restic) are in the research doc's "Tools, 2026-12-15" section.
 ## What does not belong here
 
 - **Replicating Postgres, standbys, read copies, failover.** That is the
-  multi-node Postgres design (ADR 0023 reworked). It reads the index's term,
-  but its design is filed with the engine, not here.
+  multi-node Postgres design, ADR 0023 (PROPOSED 2026-12-09), filed at
+  `docs/engine/specs/2026-12-09-multi-node-postgres-design.md`. It runs Patroni
+  with this folder's etcd as its store, under `/hobby/v1/patroni/`, and
+  lists the changes it needs from ADR 0024 in its section "Changes to ADR
+  0024".
 - **Getting public traffic to a live node:** DNS, floating IPs, Caddy
   upstreams on other nodes. That is the front door, filed under `proxy/`.
 - **Placement logic.** The operator places and Hobby obeys (ADR 0024 decision

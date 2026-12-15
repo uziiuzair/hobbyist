@@ -1,6 +1,6 @@
 # 0024. A fleet of whole boxes, joined by a mesh and a shared index
 
-Status: PROPOSED
+Status: ACCEPTED on 2026-12-15 by the owner (verbal go-ahead, relayed by Fahed), for the `staging` branch. Not on `main` yet
 Date:   2026-11-23, revised 2026-12-09 after review on PR #230 and the local
         F0 run, and 2026-12-15 to name the open-source tools it uses
 
