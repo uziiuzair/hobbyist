@@ -81,6 +81,25 @@ async function startInner(files: ProxyTlsFiles, onConnection: (socket: tls.TLSSo
   })
 }
 
+// Holds what a socket sends until it is piped somewhere. pause() alone is
+// not enough: under Bun (1.3.5 on macOS, 1.3.14 on Linux) a paused socket
+// still drops what arrives before pipe(), so a ClientHello sent while the
+// upstream connection was being made was lost and the handshake hung. A
+// 'data' listener keeps every chunk on both runtimes, and the returned
+// function writes them out and pipes the rest.
+export function holdUntilPiped(client: Duplex): (upstream: Duplex) => void {
+  const held: Buffer[] = []
+  const hold = (chunk: Buffer): void => {
+    held.push(chunk)
+  }
+  client.on('data', hold)
+  return (upstream) => {
+    client.off('data', hold)
+    for (const chunk of held.splice(0)) upstream.write(chunk)
+    client.pipe(upstream)
+  }
+}
+
 export interface TlsTerminator<C = unknown> {
   // Called after the proxy has written 'S'. Takes over the socket: pipes it
   // to the inner TLS server, whose decrypted connection arrives at the
@@ -144,10 +163,10 @@ export async function startTlsTerminator<C = unknown>(
 
   return {
     relay(client: Duplex, context: C): void {
-      // Paused before anything asynchronous: the client sends its
-      // ClientHello the moment it reads the 'S', and a flowing socket with
-      // no 'data' listener drops what arrives. pipe() resumes it.
-      client.pause()
+      // Held before anything asynchronous: the client sends its
+      // ClientHello the moment it reads the 'S' (holdUntilPiped says why
+      // pause() is not enough).
+      const pipeTo = holdUntilPiped(client)
       refresh().then(() => {
         const upstream = net.createConnection({ host: '127.0.0.1', port: current.port })
         let key: number | null = null
@@ -173,7 +192,7 @@ export async function startTlsTerminator<C = unknown>(
         upstream.once('connect', () => {
           key = upstream.localPort ?? null
           if (key !== null) contexts.set(key, context)
-          client.pipe(upstream)
+          pipeTo(upstream)
           upstream.pipe(client)
         })
         upstream.once('close', forget)
