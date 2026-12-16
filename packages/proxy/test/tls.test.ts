@@ -23,6 +23,8 @@ import {
   startPgProxy,
   type ProxyDeps,
 } from '../src/index.js'
+import { PairSide } from '../src/socket-pair.js'
+import { startTlsTerminator } from '../src/tls.js'
 
 // Compiled to dist/test, the fixtures stay in test/fixtures.
 const FIXTURES = fileURLToPath(new URL('../../test/fixtures/', import.meta.url))
@@ -294,4 +296,47 @@ test('isLoopbackAddress', () => {
   assert.equal(isLoopbackAddress('100.89.160.46'), false)
   assert.equal(isLoopbackAddress('::ffff:147.182.214.35'), false)
   assert.equal(isLoopbackAddress(undefined), false)
+})
+
+// Bun (1.3.5 on macOS, 1.3.14 on Linux) does not hold what arrives on a
+// paused socket that has never flowed: the bytes are emitted with no 'data'
+// listener and lost. Node holds them, so a plain socket under node --test
+// cannot show the bug. This side behaves the way Bun's socket does: while
+// paused, a chunk is emitted straight away rather than buffered.
+class DropsWhilePaused extends PairSide {
+  override push(chunk: unknown, encoding?: BufferEncoding): boolean {
+    if (chunk !== null && this.isPaused()) {
+      this.emit('data', chunk)
+      return true
+    }
+    return super.push(chunk, encoding)
+  }
+}
+
+test('relay keeps a ClientHello that arrives before the inner connection is up, even on a socket that drops data while paused', async () => {
+  const terminator = await startTlsTerminator(fixtureFiles('first'), (socket) => socket.end())
+  const client = new PairSide()
+  const server = new DropsWhilePaused()
+  client.other = server
+  server.other = client
+  try {
+    // Relayed before a byte has arrived, then the ClientHello is written at
+    // once: it lands while the relay is still connecting to the inner server.
+    terminator.relay(server, undefined)
+    const handshake = new Promise<void>((resolve, reject) => {
+      const socket = tls.connect({ socket: client as unknown as net.Socket, rejectUnauthorized: false }, () => {
+        socket.destroy()
+        resolve()
+      })
+      socket.once('error', reject)
+    })
+    let timer: NodeJS.Timeout | undefined
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('the TLS handshake never completed: the ClientHello was lost')), 2000)
+    })
+    await Promise.race([handshake, timeout]).finally(() => clearTimeout(timer))
+  } finally {
+    client.destroy()
+    await terminator.close()
+  }
 })
