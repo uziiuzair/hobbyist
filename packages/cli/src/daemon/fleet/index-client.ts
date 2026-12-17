@@ -8,12 +8,22 @@
 //
 // Built so far: what `hobby fleet init` needs on the authority, a health
 // check, the users and roles F1 step 5 creates, a node's user and role (F2
-// step 6), and a plain read and write of one key, for the fleet document
-// (F4, document.ts) and the join's check of project names. The rest of the
-// index (F4) is not built.
+// step 6), a plain read and write of one key, for the fleet document (F4,
+// document.ts) and the join's check of project names, and since F3 etcd's
+// own membership API for voters (voters.ts): the member list, a learner
+// added, promoted, a member removed. The rest of the index (F4) is not
+// built.
+//
+// Every client checks one TLS server name, ETCD_SERVER_NAME (`hobby-etcd`),
+// which every voter's etcd server certificate carries (ca.ts PROFILES), so
+// one client dials every voter in the fleet document and fails over between
+// them itself (the spec's amendment of 2026-12-15, item 1).
 
 import { Etcd3, type IPermission } from 'etcd3'
 import { HobbyError } from '@hobby.sh/core'
+import { ETCD_SERVER_NAME } from './ca.js'
+
+export { ETCD_SERVER_NAME }
 
 export const INDEX_PREFIX = '/hobby/v1/'
 export const ROOT_USER = 'root'
@@ -22,11 +32,8 @@ export const AUTHORITY_USER = 'authority'
 export interface IndexConnection {
   // `https://<mesh IP>:2379` of every member dialled.
   endpoints: readonly string[]
-  // The name every member's server certificate is checked against: the node
-  // id its etcd server certificate carries as a DNS name (ca.ts PROFILES).
-  // One name for all endpoints, which holds while the authority is the only
-  // voter. More voters (F3) need a name per endpoint, which the etcd3 client
-  // does not take: see docs/fleet/CLAUDE.md.
+  // The name every member's server certificate is checked against. Always
+  // ETCD_SERVER_NAME since F3; the field stays so a test can pass another.
   serverName: string
   // PEM: the fleet CA, and this client's certificate and key. The common
   // name of the certificate is the etcd user.
@@ -43,6 +50,21 @@ export interface IndexStatus {
   // records it as `etcdClusterId` (F4).
   clusterId: string
   authEnabled: boolean
+  // Raft's committed and applied index on the member that answered, and
+  // whether it is a learner: how far a learner has caught up (F3).
+  raftIndex: number
+  raftAppliedIndex: number
+  isLearner: boolean
+}
+
+// One etcd member, as `member list` gives it. A learner that has not
+// started yet has no name and no client URL.
+export interface IndexMember {
+  id: string
+  name: string
+  peerUrls: string[]
+  clientUrls: string[]
+  isLearner: boolean
 }
 
 // What fleet init asks of etcd. openIndexAdmin is the real one; tests pass a
@@ -66,6 +88,14 @@ export interface IndexAdmin {
   // One key's value as a string, or null when it is not there.
   getKey(key: string): Promise<string | null>
   putKey(key: string, value: string): Promise<void>
+  // etcd's membership API (F3). Each needs root but memberList, which any
+  // user may call. Errors carry etcd's own words (`etcdserver: unhealthy
+  // cluster`, `... in sync with leader`), which voters.ts retries on.
+  memberList(): Promise<IndexMember[]>
+  // `member add --learner` with one peer URL; the new member's id.
+  addLearner(peerUrl: string): Promise<string>
+  promoteMember(id: string): Promise<void>
+  removeMember(id: string): Promise<void>
   close(): void
 }
 
@@ -115,6 +145,9 @@ export const openIndexAdmin: OpenIndexAdmin = (conn) => {
           memberId: status.header.member_id,
           clusterId: status.header.cluster_id,
           authEnabled: auth.enabled,
+          raftIndex: Number(status.raftIndex),
+          raftAppliedIndex: Number(status.raftAppliedIndex),
+          isLearner: status.isLearner === true,
         }
       } catch (err) {
         throw unavailable('a status request', err)
@@ -217,6 +250,36 @@ export const openIndexAdmin: OpenIndexAdmin = (conn) => {
         await client.put(key).value(value)
       } catch (err) {
         throw unavailable(`a write of ${key}`, err)
+      }
+    },
+    async memberList() {
+      try {
+        const res = await client.cluster.memberList({ linearizable: true }, deadline())
+        return res.members.map((m) => ({ id: String(m.ID), name: m.name, peerUrls: [...m.peerURLs], clientUrls: [...m.clientURLs], isLearner: m.isLearner === true }))
+      } catch (err) {
+        throw unavailable('the member list', err)
+      }
+    },
+    async addLearner(peerUrl) {
+      try {
+        const res = await client.cluster.memberAdd({ peerURLs: [peerUrl], isLearner: true }, deadline())
+        return String(res.member.ID)
+      } catch (err) {
+        throw unavailable(`adding the learner ${peerUrl}`, err)
+      }
+    },
+    async promoteMember(id) {
+      try {
+        await client.cluster.memberPromote({ ID: id }, deadline())
+      } catch (err) {
+        throw unavailable(`promoting the member ${id}`, err)
+      }
+    },
+    async removeMember(id) {
+      try {
+        await client.cluster.memberRemove({ ID: id }, deadline())
+      } catch (err) {
+        throw unavailable(`removing the member ${id}`, err)
       }
     },
     close() {

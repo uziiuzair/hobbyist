@@ -37,10 +37,11 @@
 //
 // Not built (each is its own phase): the fleet stamp in the store, the
 // liveness key and registering this box's projects in the index (step 7,
-// F4); voter promotion (step 9, F3); recording an identity node (step 8,
+// F4); recording an identity node (step 8,
 // needs ADR 0026 Phase E); renewing this node's certificates (F1
-// "Renewal", POST /v1/fleet/certificates/renew); and this node's own fleet
-// listener (F5).
+// "Renewal", POST /v1/fleet/certificates/renew); and this node's fleet
+// listener beyond the routes F3 needs (F5). Voter promotion (step 9) is the
+// authority's: its minute pass (voters.ts) promotes nodes that qualify.
 
 import 'reflect-metadata'
 import * as x509 from '@peculiar/x509'
@@ -104,9 +105,8 @@ export interface FleetJoinResult {
 
 export const JOIN_NOT_BUILT: readonly string[] = [
   "the fleet stamp, this node's liveness key and its projects in the index (F4)",
-  'voter promotion (F3)',
   "renewing this node's certificates (F1, POST /v1/fleet/certificates/renew)",
-  "this node's own fleet listener (F5)",
+  "this node's own fleet listener beyond what F3 asks of it (F5)",
 ]
 
 export function readJoinRecord(layout: FleetLayout): JoinRecord | null {
@@ -380,6 +380,9 @@ async function runJoin(ctx: DaemonContext, system: FleetSystem, input: FleetJoin
   }
   const document = await readLocalFleetDocument(layout.document, { fleetCa: readFileSync(layout.nodeFleetCa, 'utf8'), fleetId })
   if (document === null) throw new HobbyError('internal', 'the claim step is recorded as done with no fleet document')
+  // The node's own fleet listener, which the authority calls to make it a
+  // voter (F3). Never throws: a failure is its state's reason.
+  await ctx.fleetListener?.refresh()
   return {
     fleet: { id: fleetId, name: document.document.name, host: current.fleet.host },
     node: { id: nodeId, label: current.label, meshIp },

@@ -11,7 +11,7 @@ import { join } from 'node:path'
 import type { DnsProbe } from '../src/daemon/fleet/dns-check.js'
 import type { FleetSystem } from '../src/daemon/fleet/system.js'
 import type { FleetService } from '../src/daemon/fleet/services.js'
-import type { IndexConnection, IndexStatus } from '../src/daemon/fleet/index-client.js'
+import type { IndexConnection, IndexMember, IndexStatus } from '../src/daemon/fleet/index-client.js'
 import type { HeadscaleNode } from '../src/daemon/fleet/headscale.js'
 
 export const MESH_IP = '100.64.0.1'
@@ -41,8 +41,44 @@ export interface FakeFleet {
     // Every etcdctl argv, and what `snapshot save` writes.
     etcdctl: string[][]
     snapshotBytes: string
+    // The installed etcd unit, as `systemctl cat` gives it.
+    etcdUnit: string | null
+    // etcd's members (F3). The authority's own is added when its etcd first
+    // starts. A learner is `started` once its node's fake restarts etcd
+    // (`clusterOf`), and caught up `catchUpPolls` status reads later.
+    cluster: FakeCluster
+    // What `tailscale status --json` reports as each peer's path, by mesh
+    // IP: direct unless listed here.
+    relayed: Set<string>
+    pings: string[]
   }
   dir: string
+}
+
+export interface FakeMember {
+  id: string
+  name: string
+  peerUrl: string
+  isLearner: boolean
+  started: boolean
+  // Status reads until it reports itself caught up.
+  behind: number
+}
+
+export interface FakeCluster {
+  members: FakeMember[]
+  raftIndex: number
+  catchUpPolls: number
+  // Membership calls that answer `etcdserver: unhealthy cluster` this many
+  // times first, by kind.
+  unhealthy: { add: number; promote: number; remove: number }
+  // A promotion refused for good, by peer URL.
+  refusePromote: Set<string>
+  nextId: number
+}
+
+export function fakeCluster(): FakeCluster {
+  return { members: [], raftIndex: 40, catchUpPolls: 1, unhealthy: { add: 0, promote: 0, remove: 0 }, refusePromote: new Set(), nextId: 100 }
 }
 
 // The common name of the client certificate a connection was opened with,
@@ -53,7 +89,9 @@ function commonName(certPem: string): string {
 
 // `meshOf` is the authority's fake for a data node's: its `tailscale up`
 // spends a key from that fake's Headscale and appears in its node list.
-export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number | null; meshIp?: string; meshOf?: FakeFleet } = {}): FakeFleet {
+// `clusterOf` is the authority's fake for a data voter's: starting etcd on
+// this box starts its learner there.
+export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number | null; meshIp?: string; meshOf?: FakeFleet; clusterOf?: FakeFleet } = {}): FakeFleet {
   const dir = mkdtempSync(join(tmpdir(), 'hobby-fleet-sys-'))
   const events: string[] = []
   const failAt = new Set<string>()
@@ -71,6 +109,29 @@ export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number |
     dns: { resolved: ['203.0.113.7'], local: ['127.0.0.1', '203.0.113.7'], reachable: [] },
     etcdctl: [],
     snapshotBytes: 'fake etcd snapshot',
+    etcdUnit: 'ExecStart=/usr/local/bin/etcd\nEnvironmentFile=/root/.hobby/fleet/etcd/etcd.env\n',
+    cluster: opts.clusterOf?.state.cluster ?? fakeCluster(),
+    relayed: new Set(),
+    pings: [],
+  }
+  const peerUrlOf = (ip: string): string => (ip.includes(':') ? `https://[${ip}]:2380` : `https://${ip}:2380`)
+  // etcd starting on this box: the authority's first member, or a learner
+  // the authority added for this box's address.
+  const etcdStarted = (): void => {
+    const cluster = state.cluster
+    const url = peerUrlOf(state.meshIp)
+    const own = cluster.members.find((m) => m.peerUrl === url)
+    if (own !== undefined) {
+      own.started = true
+      if (own.name === '') own.name = `node@${state.meshIp}`
+      own.behind = cluster.catchUpPolls
+    } else if (opts.clusterOf === undefined && cluster.members.length === 0) {
+      cluster.members.push({ id: String(cluster.nextId++), name: 'authority', peerUrl: url, isLearner: false, started: true, behind: 0 })
+    }
+  }
+  const etcdStopped = (): void => {
+    const own = state.cluster.members.find((m) => m.peerUrl === peerUrlOf(state.meshIp))
+    if (own !== undefined && opts.clusterOf !== undefined) own.started = false
   }
   const call = (name: string): void => {
     events.push(name)
@@ -80,6 +141,10 @@ export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number |
     JSON.stringify({
       BackendState: state.backend,
       Self: state.backend === 'Running' ? { DNSName: 'authority.', TailscaleIPs: [state.meshIp, 'fd7a:115c:a1e0::1'] } : { TailscaleIPs: [] },
+      // Every pinged address is a peer, direct unless listed as relayed.
+      Peer: Object.fromEntries(
+        state.pings.map((ip, i) => [`nodekey:${i}`, { TailscaleIPs: [ip], CurAddr: state.relayed.has(ip) ? '' : `172.18.0.${i + 10}:41641`, Relay: 'hobby' }])
+      ),
     })
   const system: FleetSystem = {
     platform: opts.platform ?? 'linux',
@@ -91,14 +156,20 @@ export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number |
       async start(service) {
         call(`services.start:${service}`)
         state.running.add(service)
+        if (service === 'etcd') etcdStarted()
       },
       async restart(service) {
         call(`services.restart:${service}`)
         state.running.add(service)
+        if (service === 'etcd') etcdStarted()
       },
       async stop(service) {
         call(`services.stop:${service}`)
         state.running.delete(service)
+        if (service === 'etcd') etcdStopped()
+      },
+      async definition(service) {
+        return service === 'etcd' ? state.etcdUnit : null
       },
     },
     headscale: {
@@ -154,6 +225,10 @@ export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number |
         call('tailscale.logout')
         state.backend = 'NeedsLogin'
       },
+      async ping(ip) {
+        events.push(`tailscale.ping:${ip}`)
+        if (!state.pings.includes(ip)) state.pings.push(ip)
+      },
     },
     openIndex(conn: IndexConnection) {
       call('index.open')
@@ -164,8 +239,66 @@ export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number |
       return {
         async status(): Promise<IndexStatus> {
           call('index.status')
+          const cluster = state.cluster
+          // A connection to one learner's address answers for that learner.
+          const only = conn.endpoints.length === 1 ? cluster.members.find((m) => conn.endpoints[0] === m.peerUrl.replace(':2380', ':2379')) : undefined
+          if (only !== undefined && only.isLearner) {
+            if (!only.started) throw new Error('connect ECONNREFUSED (fake learner not started)')
+            if (only.behind > 0) {
+              only.behind--
+              return { version: '3.6.17', leader: '42', memberId: only.id, clusterId: '7', authEnabled: state.etcd.authEnabled, raftIndex: 2, raftAppliedIndex: 2, isLearner: true }
+            }
+            return { version: '3.6.17', leader: '42', memberId: only.id, clusterId: '7', authEnabled: state.etcd.authEnabled, raftIndex: cluster.raftIndex, raftAppliedIndex: cluster.raftIndex, isLearner: true }
+          }
+          if (only !== undefined && !only.started) throw new Error('connect ECONNREFUSED (fake member not started)')
           ensureRunning()
-          return { version: '3.6.17', leader: '42', memberId: '42', clusterId: '7', authEnabled: state.etcd.authEnabled }
+          return { version: '3.6.17', leader: '42', memberId: only?.id ?? '42', clusterId: '7', authEnabled: state.etcd.authEnabled, raftIndex: cluster.raftIndex, raftAppliedIndex: cluster.raftIndex, isLearner: false }
+        },
+        async memberList(): Promise<IndexMember[]> {
+          call('index.memberList')
+          ensureRunning()
+          return state.cluster.members.map((m) => ({ id: m.id, name: m.started ? m.name : '', peerUrls: [m.peerUrl], clientUrls: m.started ? [m.peerUrl.replace(':2380', ':2379')] : [], isLearner: m.isLearner }))
+        },
+        async addLearner(peerUrl) {
+          call(`index.addLearner:${peerUrl}`)
+          ensureRunning()
+          const cluster = state.cluster
+          if (cluster.unhealthy.add > 0) {
+            cluster.unhealthy.add--
+            throw new Error('etcd refused adding the learner: etcdserver: unhealthy cluster')
+          }
+          if (cluster.members.filter((m) => m.isLearner).length >= 2) throw new Error('etcdserver: too many learner members in cluster')
+          const id = String(cluster.nextId++)
+          cluster.members.push({ id, name: '', peerUrl, isLearner: true, started: false, behind: cluster.catchUpPolls })
+          cluster.raftIndex++
+          return id
+        },
+        async promoteMember(id) {
+          call(`index.promoteMember:${id}`)
+          ensureRunning()
+          const cluster = state.cluster
+          const m = cluster.members.find((x) => x.id === id)
+          if (m === undefined) throw new Error('etcdserver: member not found')
+          if (cluster.unhealthy.promote > 0) {
+            cluster.unhealthy.promote--
+            throw new Error('etcdserver: unhealthy cluster')
+          }
+          if (cluster.refusePromote.has(m.peerUrl)) throw new Error('etcdserver: permission denied (fake refusal)')
+          if (!m.started || m.behind > 0) throw new Error('etcdserver: can only promote a learner member which is in sync with leader')
+          m.isLearner = false
+          cluster.raftIndex++
+        },
+        async removeMember(id) {
+          call(`index.removeMember:${id}`)
+          ensureRunning()
+          const cluster = state.cluster
+          if (cluster.unhealthy.remove > 0) {
+            cluster.unhealthy.remove--
+            throw new Error('etcdserver: unhealthy cluster')
+          }
+          if (!cluster.members.some((x) => x.id === id)) throw new Error('etcdserver: member not found')
+          cluster.members = cluster.members.filter((x) => x.id !== id)
+          cluster.raftIndex++
         },
         async ensureAuthorityUsers() {
           call('index.ensureAuthorityUsers')
@@ -247,7 +380,7 @@ export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number |
       },
     } satisfies DnsProbe,
     headscaleGroupId: () => (opts.groupId === undefined ? (process.getgid?.() ?? 0) : opts.groupId),
-    timing: { pollMs: 0, headscaleReadyMs: 0, meshReadyMs: 0, etcdReadyMs: 0 },
+    timing: { pollMs: 0, headscaleReadyMs: 0, meshReadyMs: 0, etcdReadyMs: 0, membershipRetryMs: 10_000, catchUpMs: 10_000 },
     sleep: async () => {},
     async fleetHttp() {
       call('fleetHttp')

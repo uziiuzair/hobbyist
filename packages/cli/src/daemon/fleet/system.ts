@@ -21,6 +21,10 @@ export interface TailscaleControl {
   status(): Promise<string>
   up(args: string[]): Promise<void>
   logout(): Promise<void>
+  // `tailscale ping -c 1` to a mesh IP, to warm a path before reading
+  // whether it is direct (F3 "Voter count"). Resolves whatever the answer:
+  // a relayed path still answers, and the status read after decides.
+  ping(meshIp: string): Promise<void>
 }
 
 export interface FleetTiming {
@@ -29,6 +33,12 @@ export interface FleetTiming {
   // F2 step 2 polls BackendState for up to 30 seconds.
   meshReadyMs: number
   etcdReadyMs: number
+  // F3: every membership call is retried every second for up to a minute
+  // while etcd answers `unhealthy cluster`.
+  membershipRetryMs: number
+  // How long a new learner may take to catch up before the promotion is
+  // given up and both learners removed.
+  catchUpMs: number
 }
 
 export interface FleetSystem {
@@ -65,6 +75,8 @@ export const DEFAULT_TIMING: FleetTiming = {
   headscaleReadyMs: 30_000,
   meshReadyMs: 30_000,
   etcdReadyMs: 60_000,
+  membershipRetryMs: 60_000,
+  catchUpMs: 120_000,
 }
 
 export function groupIdFrom(groupFile: string, name: string): number | null {
@@ -82,6 +94,13 @@ export const realTailscale: TailscaleControl = {
   },
   async logout() {
     await runTailscale(['logout'], { timeout: 30_000 })
+  },
+  async ping(meshIp) {
+    try {
+      await runTailscale(['ping', '-c', '1', '--timeout', '5s', meshIp], { timeout: 15_000 })
+    } catch {
+      // A path that does not answer is read as not direct by the status.
+    }
   },
 }
 

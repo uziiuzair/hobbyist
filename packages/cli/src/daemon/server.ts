@@ -39,7 +39,7 @@ import { drainableQueues, queueDeliverFn, queueStateOf, retentionTargets } from 
 import { deleteProject, handleRequest } from './routes.js'
 import { createStudioApp, FRONT_DOOR_HEADER } from './studio/routes.js'
 import { openIdentityIfPresent } from './identity.js'
-import { startFleetListenerManager } from './fleet/listener.js'
+import { startFleetListenerManager, startNodeListenerManager } from './fleet/listener.js'
 import { resolveProxyHosts } from './proxy-hosts.js'
 
 const execFileAsync = promisify(execFile)
@@ -524,15 +524,22 @@ export async function startDaemon(
   // which is what lets the authority run with no Docker installed.
   const authority = ctx.config.fleetRole === 'authority'
   const dataPlane = authority ? null : await startDataPlane(ctx, opts, frontDoorSecret)
-  const fleetListener = authority ? startFleetListenerManager(ctx) : null
-  if (fleetListener !== null) {
-    ctx.fleetListener = fleetListener
+  // A data node that joined a fleet serves its own fleet listener on its
+  // mesh IP, which is how the authority makes it a voter (F3, listener.ts
+  // startNodeListenerManager). A box in no fleet starts nothing.
+  const fleetListener = authority ? startFleetListenerManager(ctx) : startNodeListenerManager(ctx)
+  ctx.fleetListener = fleetListener
+  {
     const state = await fleetListener.refresh()
-    console.error(
-      state.running
-        ? `daemon: authority mode, the fleet listener answers at ${state.url}`
-        : `daemon: authority mode, the fleet listener is not running yet: ${state.reason ?? 'unknown'}`
-    )
+    if (authority) {
+      console.error(
+        state.running
+          ? `daemon: authority mode, the fleet listener answers at ${state.url}`
+          : `daemon: authority mode, the fleet listener is not running yet: ${state.reason ?? 'unknown'}`
+      )
+    } else if (state.running) {
+      console.error(`daemon: a fleet node, the fleet listener answers at ${state.url}`)
+    }
   }
 
 

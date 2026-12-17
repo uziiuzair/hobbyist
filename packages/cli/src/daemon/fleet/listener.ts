@@ -54,6 +54,10 @@ import { fleetLayout } from './etcd-config.js'
 import { SWEEP_EVERY_MS, claimJoin, confirmJoin, sweepMeshNodes } from './invites.js'
 import { renewAuthorityCertificates, RENEW_CHECK_EVERY_MS } from './renewal.js'
 import { defaultFleetSystem } from './system.js'
+import { migrateAuthorityEtcd } from './etcd-member.js'
+import { isJoined, readJoinRecord } from './join.js'
+import { acceptPushedDocument, nodeMeshPaths, prepareVoter, rollbackNodePeerCrl, setNodePeerCrl, startVoter, stopVoter } from './voter-node.js'
+import { promoteVoters } from './voters.js'
 
 export { DEFAULT_FLEET_PORT }
 
@@ -187,6 +191,21 @@ export function authorityRoutes(ctx: DaemonContext): FleetRouteDef[] {
       access: 'member',
       handler: (fleet) => confirmJoin(ctx, fleet.caller.node),
     },
+  ]
+}
+
+// A data node's routes (F3, voter-node.ts): what the authority asks of a
+// node that becomes, or stops being, a voter, and the document it pushes.
+export function nodeRoutes(ctx: DaemonContext): FleetRouteDef[] {
+  const system = (): ReturnType<typeof defaultFleetSystem> => ctx.fleetSystem ?? defaultFleetSystem()
+  return [
+    { method: 'POST', pattern: 'v1/fleet/document', access: 'open', handler: (_fleet, body) => acceptPushedDocument(ctx.paths, body) },
+    { method: 'POST', pattern: 'v1/fleet/mesh/paths', access: 'authority', handler: (_fleet, body) => nodeMeshPaths(ctx.paths, system(), body) },
+    { method: 'POST', pattern: 'v1/fleet/voter/prepare', access: 'authority', handler: () => prepareVoter(ctx.paths) },
+    { method: 'POST', pattern: 'v1/fleet/voter/start', access: 'authority', handler: (_fleet, body) => startVoter(ctx.paths, system(), body) },
+    { method: 'POST', pattern: 'v1/fleet/voter/stop', access: 'authority', handler: () => stopVoter(ctx.paths, system()) },
+    { method: 'POST', pattern: 'v1/fleet/voter/peer-crl', access: 'authority', handler: (_fleet, body) => setNodePeerCrl(ctx.paths, body) },
+    { method: 'POST', pattern: 'v1/fleet/voter/peer-crl/rollback', access: 'authority', handler: () => rollbackNodePeerCrl(ctx.paths) },
   ]
 }
 
@@ -433,7 +452,7 @@ function urlOf(host: string, port: number): string {
 // at start and every hour (renewal.ts), and the mesh swept of joins that
 // came to nothing every minute (invites.ts). A failure to start is kept as the
 // state's reason and tried again at the next refresh.
-export function startFleetListenerManager(ctx: DaemonContext, opts: { port?: number; renewEveryMs?: number; sweepEveryMs?: number } = {}): FleetListenerManager {
+export function startFleetListenerManager(ctx: DaemonContext, opts: { port?: number; renewEveryMs?: number; sweepEveryMs?: number; voterPass?: boolean } = {}): FleetListenerManager {
   const port = opts.port ?? ctx.config.fleetPort ?? DEFAULT_FLEET_PORT
   const layout = fleetLayout(ctx.paths.fleetDir)
   let listener: FleetListener | null = null
@@ -444,13 +463,24 @@ export function startFleetListenerManager(ctx: DaemonContext, opts: { port?: num
   let sweepTimer: NodeJS.Timeout | null = null
 
   // F2: every minute, take off the mesh what an abandoned, refused or
-  // stolen join left there (invites.ts sweepMeshNodes).
+  // stolen join left there (invites.ts sweepMeshNodes). F3: then a pass of
+  // voter promotion (voters.ts promoteVoters), which also finishes or
+  // undoes a change a stopped daemon left, and resends the peer list to a
+  // voter that was down.
   const sweep = async (): Promise<void> => {
     try {
       const deleted = await sweepMeshNodes(ctx)
       if (deleted.length > 0) console.error(`fleet: took ${deleted.length === 1 ? 'a node' : `${deleted.length} nodes`} that joined no fleet off the mesh (Headscale ${deleted.join(', ')})`)
     } catch (err) {
       console.error(`fleet: the mesh sweep failed, and runs again in a minute: ${err instanceof Error ? err.message : String(err)}`)
+    }
+    if (opts.voterPass === false) return
+    try {
+      const pass = await promoteVoters(ctx)
+      if (pass.resumed !== null) console.error(`fleet: ${pass.resumed}`)
+      if (pass.promoted.length > 0) console.error(`fleet: promoted ${pass.promoted.join(' and ')} to voters${pass.windowMs !== null ? `; the fleet had two voters for ${pass.windowMs} ms` : ''}`)
+    } catch (err) {
+      console.error(`fleet: the voter pass failed, and runs again in a minute: ${err instanceof Error ? err.message : String(err)}`)
     }
   }
 
@@ -483,6 +513,14 @@ export function startFleetListenerManager(ctx: DaemonContext, opts: { port?: num
     const files = certPaths(layout, 'listener')
     if (!existsSync(files.cert) || !existsSync(files.key) || !existsSync(layout.document)) {
       return { running: false, url: null, reason: 'the listener certificate or the fleet document is missing' }
+    }
+    // An authority made before F3: its etcd onto etcd.env and its server
+    // certificate onto the shared name, before anything dials etcd with it.
+    try {
+      const moved = await migrateAuthorityEtcd(ctx.paths, ctx.fleetSystem ?? defaultFleetSystem())
+      if (moved.changed.length > 0) console.error(`fleet: moved this authority's etcd to F3's settings: ${moved.changed.join(', ')}`)
+    } catch (err) {
+      console.error(`fleet: ${err instanceof Error ? err.message : String(err)}${err instanceof HobbyError && err.hint !== undefined ? ` (${err.hint})` : ''}`)
     }
     // Renewal first, so a listener started on an expiring certificate
     // starts on the renewed one.
@@ -534,6 +572,91 @@ export function startFleetListenerManager(ctx: DaemonContext, opts: { port?: num
       closed = true
       if (timer !== null) clearInterval(timer)
       if (sweepTimer !== null) clearInterval(sweepTimer)
+      if (starting !== null) await starting.catch(() => {})
+      if (listener !== null) await listener.close()
+      listener = null
+      state = { running: false, url: null, reason: 'the daemon stopped' }
+    },
+  }
+}
+
+// --- a data node ---------------------------------------------------------------
+
+// A data node's fleet listener (F5, as far as F3 needs it): started once
+// the box's join has finished, on its mesh IP, with the listener
+// certificate the authority signed at the join, answering the member
+// routes and nodeRoutes. Everything else in F5 (forwarded changes,
+// assertions, the node's own certificate renewal) is not built.
+export function startNodeListenerManager(ctx: DaemonContext, opts: { port?: number } = {}): FleetListenerManager {
+  const port = opts.port ?? ctx.config.fleetPort ?? DEFAULT_FLEET_PORT
+  const layout = fleetLayout(ctx.paths.fleetDir)
+  let listener: FleetListener | null = null
+  let state: FleetListenerState = { running: false, url: null, reason: 'this box has not joined a fleet' }
+  let starting: Promise<FleetListenerState> | null = null
+  let closed = false
+
+  const start = async (): Promise<FleetListenerState> => {
+    if (readAuthorityRecord(layout) !== null) {
+      return { running: false, url: null, reason: 'this daemon is not in authority mode (HOBBY_FLEET_ROLE=authority)' }
+    }
+    const record = readJoinRecord(layout)
+    if (!isJoined(record) || record?.nodeId === undefined || record.meshIp === undefined || record.fleetId === undefined) {
+      return { running: false, url: null, reason: 'this box has not joined a fleet' }
+    }
+    const { nodeId, meshIp, fleetId } = record
+    const files = certPaths(layout, 'listener')
+    if (!existsSync(files.cert) || !existsSync(files.key) || !existsSync(layout.document) || !existsSync(layout.nodeFleetCa)) {
+      return { running: false, url: null, reason: 'the listener certificate, the fleet CA or the fleet document is missing' }
+    }
+    let cached: { stamp: string; document: VerifiedFleetDocument } | null = null
+    const document = async (): Promise<VerifiedFleetDocument> => {
+      const stamp = String(statSync(layout.document).mtimeMs)
+      if (cached !== null && cached.stamp === stamp) return cached.document
+      const doc = await readLocalFleetDocument(layout.document, { fleetCa: readFileSync(layout.nodeFleetCa, 'utf8'), fleetId })
+      if (doc === null) throw new HobbyError('conflict', 'this node holds no fleet document')
+      cached = { stamp, document: doc }
+      return doc
+    }
+    try {
+      listener = await startFleetListener({
+        host: meshIp,
+        port,
+        certFile: files.cert,
+        keyFile: files.key,
+        caFile: layout.nodeFleetCa,
+        document,
+        selfId: nodeId,
+        routes: [...FLEET_ROUTES, ...nodeRoutes(ctx)],
+      })
+    } catch (err) {
+      return { running: false, url: null, reason: `it could not listen on ${urlOf(meshIp, port)}: ${err instanceof Error ? err.message : String(err)}` }
+    }
+    if (closed) {
+      await listener.close()
+      listener = null
+      return { running: false, url: null, reason: 'the daemon is stopping' }
+    }
+    return { running: true, url: urlOf(meshIp, listener.port), reason: null }
+  }
+
+  return {
+    state: () => state,
+    async refresh() {
+      if (listener !== null || closed) return state
+      if (starting === null) {
+        starting = start()
+          .then((next) => {
+            state = next
+            return next
+          })
+          .finally(() => {
+            starting = null
+          })
+      }
+      return starting
+    },
+    async close() {
+      closed = true
       if (starting !== null) await starting.catch(() => {})
       if (listener !== null) await listener.close()
       listener = null

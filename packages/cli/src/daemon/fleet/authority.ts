@@ -8,7 +8,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { HobbyError, type Paths } from '@hobby.sh/core'
 import { caFiles, loadAuthorityCa, writeFileAtomic } from './ca-store.js'
-import { AUTHORITY_NODE_ID, type LeafProfile } from './ca.js'
+import { AUTHORITY_NODE_ID, ETCD_SERVER_NAME, type LeafProfile } from './ca.js'
 import {
   FLEET_DOCUMENT_KEY,
   keepFleetDocument,
@@ -96,12 +96,31 @@ export function certPaths(layout: FleetLayout, file: string): { cert: string; ke
   return { cert: join(layout.certsDir, `${file}.crt`), key: join(layout.certsDir, `${file}.key`) }
 }
 
-// etcd on the authority's mesh IP, as `root` or as the authority user.
-export function authorityIndexConnection(paths: Paths, meshIp: string, file: 'root' | 'node-client'): IndexConnection {
+// The mesh IPs of every voter the authority's own document lists, the
+// authority first. Read from the file this daemon wrote after verifying it;
+// the authority alone when there is none yet.
+export function authorityVoterIps(paths: Paths, meshIp: string): string[] {
+  const ips = [meshIp]
+  try {
+    const stored = JSON.parse(readFileSync(fleetLayout(paths.fleetDir).document, 'utf8')) as { document?: { members?: Array<{ role?: string; meshAddress?: string }> } }
+    for (const m of stored.document?.members ?? []) {
+      if (m.role === 'voter' && typeof m.meshAddress === 'string' && !ips.includes(m.meshAddress)) ips.push(m.meshAddress)
+    }
+  } catch {
+    // No document yet: init has not reached it.
+  }
+  return ips
+}
+
+// etcd as `root` or as the authority user: every voter, the authority's own
+// member first, each checked against the shared name ETCD_SERVER_NAME (F3).
+// `only` dials one member and no other, for asking a learner how far it
+// has caught up.
+export function authorityIndexConnection(paths: Paths, meshIp: string, file: 'root' | 'node-client', only?: string): IndexConnection {
   const files = certPaths(fleetLayout(paths.fleetDir), file)
   return {
-    endpoints: [`https://${meshIp}:${ETCD_CLIENT_PORT}`],
-    serverName: AUTHORITY_NODE_ID,
+    endpoints: (only !== undefined ? [only] : authorityVoterIps(paths, meshIp)).map((ip) => (ip.includes(':') ? `https://[${ip}]:${ETCD_CLIENT_PORT}` : `https://${ip}:${ETCD_CLIENT_PORT}`)),
+    serverName: ETCD_SERVER_NAME,
     caPem: readFileSync(caFiles(paths.fleetCaDir, 'fleet').certificate, 'utf8'),
     certPem: readFileSync(files.cert, 'utf8'),
     keyPem: readFileSync(files.key, 'utf8'),
@@ -113,9 +132,10 @@ export async function withAuthorityIndex<T>(
   paths: Paths,
   meshIp: string,
   file: 'root' | 'node-client',
-  use: (admin: IndexAdmin) => Promise<T>
+  use: (admin: IndexAdmin) => Promise<T>,
+  only?: string
 ): Promise<T> {
-  const admin = system.openIndex(authorityIndexConnection(paths, meshIp, file))
+  const admin = system.openIndex(authorityIndexConnection(paths, meshIp, file, only))
   try {
     return await use(admin)
   } finally {
