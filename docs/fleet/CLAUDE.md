@@ -1,6 +1,6 @@
 # `docs/fleet/` several boxes, one fleet
 
-**Status:** ACCEPTED for `staging` on 2026-12-15 (PR #236 onward). F1 is built, in three slices, and F2's invites and joins.
+**Status:** ACCEPTED for `staging` on 2026-12-15 (PR #236 onward). F1 is built, in three slices, F2's invites and joins, and F3's voters and permissions.
 
 - **F1a** (2026-12-15): the fleet CA and the peer CA, issuing every leaf
   certificate in F1's table, signing from a request, and the peer revocation
@@ -69,11 +69,37 @@
   nothing (`sweepMeshNodes`). Checked in two Docker containers by
   `scripts/fleet-f0/75-join-in-docker.sh`.
 
+- **F3** (2026-12-17): voters beyond the authority. etcd now runs from
+  `fleet/etcd/etcd.env` (`etcd-config.ts` `renderEtcdEnv`) so that
+  `ETCD_PEER_CRL_FILE` applies, and every etcd server certificate carries
+  the shared name `hobby-etcd` that every `etcd3` client checks; an F1
+  authority is moved over at daemon start (`etcd-member.ts`
+  `migrateAuthorityEtcd`). The authority's minute sweep, or `hobby fleet
+  voters promote`, adds qualifying nodes two at a time (`voters.ts`
+  `promoteVoters`): through each node's own fleet listener (`listener.ts`
+  `startNodeListenerManager`, `nodeRoutes`; `voter-node.ts`) it gets signing
+  requests, issues an etcd server and a `hobby-voter` peer certificate, runs
+  `member add --learner`, starts the node's etcd, waits for both learners to
+  catch up and promotes them back to back, timing the two-voter window, then
+  publishes and pushes the fleet document with them as voters. A node
+  qualifies unless it joined `--no-vote`, was demoted, or lacks a direct
+  mesh path to a voter. `hobby fleet voters demote <node>` keeps the count
+  odd, runs `member remove` first, stops and wipes the node's etcd, revokes
+  its peer certificate and rolls the DER list out voter by voter, checking
+  each voter's peer port and rolling back one that refuses. Failed and
+  unfinished changes are undone or finished from `fleet/authority/voters.json`.
+  `hobby fleet status` (`status.ts` `fleetStatus`) lists members, etcd roles,
+  health and certificate expiry. Checked in three Docker containers by
+  `scripts/fleet-f0/80-voters-in-docker.sh`.
+
 Not built: restore and `fetch-export`, the hourly export and its push to
 data nodes, renewal for any node but the authority (`POST
-/v1/fleet/certificates/renew`), a data node's own fleet listener (F5),
-`hobby fleet status`, a box with an Organization joining as the identity
-node (needs ADR 0026 Phase E), voters beyond the authority (F3), the index
+/v1/fleet/certificates/renew`), a data node's fleet listener beyond F3's
+routes (F5), an MCP tool for fleet status, replacing a voter relayed for ten
+minutes, the hourly root snapshot, a node fetching the peer list before its
+etcd starts, F7's self-stop on losing the majority, leaving and removal
+(F6), a box with an Organization joining as the identity
+node (needs ADR 0026 Phase E), the index
 (F4: the fleet stamp, liveness keys and a joined box's projects) and
 everything after. Headscale's ACME is written into its config but has not
 been run against a public name (F0 item 7).
@@ -83,7 +109,9 @@ the etcd server certificate, Tailscale's tarball, etcd as root, the
 Tailscale version policy, the DNS check and more) is recorded in the spec's
 "Amendment, 2026-12-15", and what building F2 found (the CA in the token,
 Bun's TLS client, the invite bound to the box, the `joined` state and more)
-in its "Building F2" items.
+in its "Building F2" items, and what building F3 found (`etcd.env` adopted
+and checked, the catch-up rule, the node routes, the pushed document, the
+voter verbs and more) in its "Building F3" items.
 
 ADR 0024
 (`docs/decisions/0024-a-fleet-of-whole-boxes-joined-by-a-mesh-and-a-shared-index.md`)

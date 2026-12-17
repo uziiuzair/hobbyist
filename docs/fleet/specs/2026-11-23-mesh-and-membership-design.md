@@ -1582,6 +1582,110 @@ each item says what changes; the accepted decisions stay.
     and renewing a data node's certificates and its own fleet listener
     wait for F1's renewal endpoint and F5.
 
+### Building F3, 2026-12-17
+
+Building F3 (voters and permissions, PR #236) found the following. As above,
+each item says what changes; the accepted decisions stay.
+
+21. **Item 2 is adopted as proposed.** etcd runs from `etcd.env`
+    (`etcd-config.ts` `renderEtcdEnv`), read by `EnvironmentFile=` and, on
+    launchd, by `/bin/sh -c 'set -a; . "$0"; exec "$1"' <etcd.env> <etcd>`
+    (`service-files.ts`). Values are single-quoted, which systemd and `sh`
+    read alike, and a value with a quote, backslash or newline is refused.
+    etcd 3.6.17 does honour `ETCD_PEER_CRL_FILE`: its log prints the peer TLS
+    info with `crl-file = <path>`, and a revoked peer certificate is refused
+    on the peer port (`scripts/fleet-f0/80-voters-in-docker.sh`). An
+    authority from F1 is moved over by the daemon at start and before any
+    voter change (`etcd-member.ts` `migrateAuthorityEtcd`): it refuses while
+    `systemctl cat` (or the plist) still shows `--config-file`, since only
+    rerunning `install.sh` rewrites the unit, then reissues the etcd server
+    certificate with `hobby-etcd`, writes `etcd.env`, removes
+    `etcd.conf.yml` and restarts etcd. Each voter keeps its own copy of the
+    list at `fleet/etcd/peer.crl`, with the one before it beside it.
+
+22. **Amendment item 1's shared name is `hobby-etcd`** (`ca.ts`
+    `ETCD_SERVER_NAME`), on every etcd server certificate beside the node id.
+    Every `etcd3` client (`authority.ts` `authorityIndexConnection`,
+    `status.ts`) dials all voters in the fleet document with that one name.
+
+23. **"Caught up" is etcd's own rule, read from the learner.** Step 4 says
+    to wait for the learner to catch up and does not say how. The authority
+    polls the learner's own `status` until its applied index is at least 90
+    percent of the leader's raft index, the threshold etcd's
+    `isLearnerReady` uses to refuse a promotion, then promotes; a
+    promotion refused as "not in sync" is retried like any other
+    retryable error (`voters.ts` `CATCH_UP_RATIO`, `retryMembership`).
+    Membership calls are retried for up to 60 seconds on etcd's transient
+    errors (unhealthy cluster, leader changed, not in sync, connection), as
+    the F0 run needed after `member remove`. Catching up is given two
+    minutes (`FleetTiming.catchUpMs`).
+
+24. **The authority drives each node through the node's fleet listener.**
+    Starting a learner needs work on the node (its keys, certificates,
+    `etcd.env`, a restart), so a joined node now serves the fleet listener
+    on its mesh IP (`listener.ts` `startNodeListenerManager`), with the
+    routes F3 needs only, all limited to the authority's client
+    certificate: `voter/prepare` (new keys, two signing requests),
+    `voter/start` (checks both certificates chain to the pinned fleet CA and
+    the peer CA sent beside them, name this node and its mesh IP, and match
+    the keys it made), `voter/stop` (stops etcd and removes its data,
+    `etcd.env`, the list and the voter keys), `voter/peer-crl` and its
+    `rollback`, and `mesh/paths`. The rest of F5's listener (renewal, the
+    data plane) is not built. Each route is in `nodeRoutes`.
+
+25. **The fleet document is pushed, on an open route.** `POST
+    v1/fleet/document` on a node takes a document only if it verifies
+    against the pinned fleet CA and fleet id and has a newer epoch
+    (`voter-node.ts` `acceptPushedDocument`), so it needs no client
+    certificate. It is open because a node checks callers against its own
+    copy of the document, and a copy older than the authority's renewed
+    client certificate would refuse the very push that fixes it. Pushes are
+    best effort; a node that misses one reads the index.
+
+26. **Direct paths, measured by each node.** A node qualifies only if it
+    has a direct path to every current voter and the other new voter
+    (`voter-node.ts` `meshPaths`: `tailscale ping -c 1`, then
+    `tailscale status --json` `Peer[].CurAddr` non-empty). The node reports
+    its own view through `mesh/paths`; the authority's view alone cannot say
+    whether two data nodes reach each other directly.
+
+27. **Promotion is automatic, with verbs beside it.** The Surface table has
+    no verb for voters. The authority runs a promotion pass in its minute
+    sweep (`voters.ts` `promoteVoters`), and three socket-only verbs are
+    added: `hobby fleet voters promote` (the pass, now), `demote <node>`
+    and `allow <node>`, with routes `POST v1/fleet/voters/promote`,
+    `POST v1/fleet/voters/:node/demote` and `.../allow`. A demoted node is
+    held out of voting until allowed, or the next pass would promote it
+    straight back. Demotion keeps the count odd: a qualifying node is
+    promoted first (3 to 4, then 3), and with none a second voter is
+    demoted too (3 to 1). The authority is never demoted.
+
+28. **What a failed change leaves.** Before both learners are promoted, a
+    failure removes both and revokes the peer certificates just issued;
+    if the second promotion fails, the second then the first are removed,
+    the same. The change is recorded in `fleet/authority/voters.json`
+    (stage `learners` or `promoting`), and the next pass finishes or undoes
+    it from etcd's member list.
+
+29. **Rolling out the peer list.** After `member remove` and the node's
+    etcd stopped, the serial is revoked (`ca-store.ts`) and the list is
+    installed one voter at a time, the authority first. After each, the
+    authority opens that voter's peer port with its own peer certificate; a
+    voter that refuses it gets its previous list back and the rollout stops
+    with an error, since F0 saw a malformed list fail closed. A voter that
+    cannot be reached is recorded in `crlBehind` and sent the list on the
+    next pass.
+
+30. **`hobby fleet status` is socket-only, on the box itself**, from
+    `GET v1/fleet` (`status.ts` `fleetStatus`). The MCP tool the Surface
+    table lists is not built.
+
+31. **Not built in F3:** replacing a voter that is relayed for ten minutes,
+    the hourly root snapshot, a node fetching the list before its etcd
+    starts after being down, and the self-stop of F7 "Losing the majority".
+    Promotion runs on the minute sweep rather than at the moment a join is
+    confirmed.
+
 ## Open questions
 
 1. **Headscale's certificate.** Its built-in ACME, or operator-provided files?
