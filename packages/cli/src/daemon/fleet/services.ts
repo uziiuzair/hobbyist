@@ -8,7 +8,7 @@
 // checks the exact commands, with no root and no service manager.
 
 import { execFile } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { HobbyError } from '@hobby.sh/core'
 import { ETCD_LAUNCHD_LABEL, ETCD_SYSTEMD_UNIT } from './service-files.js'
 
@@ -46,6 +46,11 @@ export interface ServiceManager {
   // Enabled at boot and restarted, so it reads a config file just written.
   restart(service: FleetService): Promise<void>
   stop(service: FleetService): Promise<void>
+  // The unit or plist as installed, or null when there is none. The daemon
+  // reads it to know whether install.sh has written the F3 etcd service,
+  // which reads etcd.env, before it moves etcd off etcd.conf.yml
+  // (etcd-member.ts migrateAuthorityEtcd).
+  definition(service: FleetService): Promise<string | null>
 }
 
 export const SYSTEMD_UNITS: Readonly<Record<FleetService, string>> = {
@@ -93,6 +98,13 @@ export function systemdServiceManager(run: CommandRunner = execCommand): Service
     async stop(service) {
       await ctl(service, 'stop', ['stop', SYSTEMD_UNITS[service]])
     },
+    async definition(service) {
+      try {
+        return (await run('systemctl', ['cat', SYSTEMD_UNITS[service]])).stdout
+      } catch {
+        return null
+      }
+    },
   }
 }
 
@@ -100,10 +112,11 @@ export const LAUNCH_DAEMONS_DIR = '/Library/LaunchDaemons'
 
 export function launchdServiceManager(
   run: CommandRunner = execCommand,
-  opts: { daemonsDir?: string; exists?: (path: string) => boolean } = {}
+  opts: { daemonsDir?: string; exists?: (path: string) => boolean; read?: (path: string) => string } = {}
 ): ServiceManager {
   const daemonsDir = opts.daemonsDir ?? LAUNCH_DAEMONS_DIR
   const exists = opts.exists ?? existsSync
+  const read = opts.read ?? ((path: string) => readFileSync(path, 'utf8'))
   const labelOf = (service: FleetService): string => {
     const label = LAUNCHD_LABELS[service]
     if (label === undefined) {
@@ -149,6 +162,15 @@ export function launchdServiceManager(
     async stop(service) {
       const label = labelOf(service)
       await ctl(service, 'stop', ['bootout', `system/${label}`])
+    },
+    async definition(service) {
+      const label = LAUNCHD_LABELS[service]
+      if (label === undefined || !exists(plistOf(label))) return null
+      try {
+        return read(plistOf(label))
+      } catch {
+        return null
+      }
     },
   }
 }

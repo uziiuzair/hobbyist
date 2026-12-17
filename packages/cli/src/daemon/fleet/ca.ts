@@ -58,6 +58,12 @@ export const CRL_LIFETIME_DAYS = 365
 export const PEER_COMMON_NAME = 'hobby-voter'
 export const ROOT_COMMON_NAME = 'root'
 export const AUTHORITY_NODE_ID = 'authority'
+// The one TLS server name every etcd client checks, on every voter's etcd
+// server certificate beside its node id (the spec's amendment of
+// 2026-12-15, item 1). gRPC takes one name per client, and one client dials
+// every voter, so they share it. It resolves nowhere: the mesh IP dialled
+// is what decides where a connection goes.
+export const ETCD_SERVER_NAME = 'hobby-etcd'
 
 export type CaKind = 'fleet' | 'peer'
 
@@ -85,6 +91,9 @@ interface ProfileRule {
   // certificate has to carry that name (index-client.ts). The id resolves
   // nowhere; it is only the name the certificate is checked against.
   nodeIdName?: boolean
+  // Whether it also names ETCD_SERVER_NAME, the name every etcd client
+  // checks since F3 (index-client.ts): one client dials every voter.
+  sharedEtcdName?: boolean
   usages: readonly Usage[]
 }
 
@@ -96,7 +105,7 @@ interface ProfileRule {
 export const PROFILES: Readonly<Record<LeafProfile, ProfileRule>> = {
   'node-client': { ca: 'fleet', commonName: 'node', meshIp: false, usages: ['clientAuth'] },
   listener: { ca: 'fleet', commonName: 'node', meshIp: true, usages: ['serverAuth'] },
-  'etcd-server': { ca: 'fleet', commonName: 'node', meshIp: true, nodeIdName: true, usages: ['serverAuth', 'clientAuth'] },
+  'etcd-server': { ca: 'fleet', commonName: 'node', meshIp: true, nodeIdName: true, sharedEtcdName: true, usages: ['serverAuth', 'clientAuth'] },
   'etcd-peer': { ca: 'peer', commonName: PEER_COMMON_NAME, meshIp: true, usages: ['serverAuth', 'clientAuth'] },
   root: { ca: 'fleet', commonName: ROOT_COMMON_NAME, meshIp: false, usages: ['clientAuth'] },
 }
@@ -227,7 +236,11 @@ export async function issueCertificate(
   ]
   if (meshIp !== null) {
     extensions.push(
-      new x509.SubjectAlternativeNameExtension([{ type: 'ip', value: meshIp }, ...(rule.nodeIdName === true ? [{ type: 'dns' as const, value: commonName }] : [])])
+      new x509.SubjectAlternativeNameExtension([
+        { type: 'ip', value: meshIp },
+        ...(rule.nodeIdName === true ? [{ type: 'dns' as const, value: commonName }] : []),
+        ...(rule.sharedEtcdName === true ? [{ type: 'dns' as const, value: ETCD_SERVER_NAME }] : []),
+      ])
     )
   }
   return x509.X509CertificateGenerator.create({

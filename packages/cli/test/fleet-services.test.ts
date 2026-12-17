@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { renderEtcdConfig } from '../src/daemon/fleet/etcd-config.js'
+import { parseEtcdEnv, renderEtcdEnv } from '../src/daemon/fleet/etcd-config.js'
 import { headscaleCli, parseNodes, parsePreAuthKey, parseUsers, renderHeadscaleConfig } from '../src/daemon/fleet/headscale.js'
 import { prefixRangeEnd } from '../src/daemon/fleet/index-client.js'
 import { installFiles } from '../src/daemon/fleet/install-files.js'
@@ -91,8 +91,8 @@ test('shell assignments: every value quoted and plain, and empty for a tool with
 
 test('install-files: the commands install.sh runs', () => {
   assert.equal(installFiles(['pins', 'Linux', 'x86_64']), shellAssignments('linux-amd64'))
-  assert.match(installFiles(['etcd-unit', '/usr/local/bin/etcd', '/root/.hobby/fleet/etcd/etcd.conf.yml']), /^ExecStart=\/usr\/local\/bin\/etcd --config-file /m)
-  assert.match(installFiles(['etcd-plist', '/usr/local/bin/etcd', '/var/root/.hobby/fleet/etcd/etcd.conf.yml', '/var/log/hobby-etcd.log']), /<plist/)
+  assert.match(installFiles(['etcd-unit', '/usr/local/bin/etcd', '/root/.hobby/fleet/etcd/etcd.env']), /^EnvironmentFile=\/root\/\.hobby\/fleet\/etcd\/etcd\.env$/m)
+  assert.match(installFiles(['etcd-plist', '/usr/local/bin/etcd', '/var/root/.hobby/fleet/etcd/etcd.env', '/var/log/hobby-etcd.log']), /<plist/)
   assert.match(installFiles(['authority-unit', '/usr/local/bin/hobby']), /ExecStart=\/usr\/local\/bin\/hobby daemon/)
   assert.throws(() => installFiles(['pins', 'Linux']), /takes 2 arguments/)
   assert.throws(() => installFiles(['pins', 'Plan9', 'x86_64']), /no fleet build/)
@@ -110,20 +110,21 @@ test('install-files runs as a script and fails with exit 2 and a reason', () => 
 
 // --- service definitions -------------------------------------------------------
 
-const ETCD_OPTS = { etcdBin: '/usr/local/bin/etcd', configFile: '/root/.hobby/fleet/etcd/etcd.conf.yml' }
+const ETCD_OPTS = { etcdBin: '/usr/local/bin/etcd', envFile: '/root/.hobby/fleet/etcd/etcd.env' }
 
-test('hobby-etcd.service: the config file only, root, restarts forever, waits for tailscaled, starts only once configured', () => {
+test('hobby-etcd.service: etcd.env only, no config file, root, restarts forever, waits for tailscaled, starts only once configured', () => {
   const unit = etcdSystemdUnit(ETCD_OPTS)
   const lines = unit.split('\n')
   for (const line of [
     '[Unit]',
     'After=network-online.target tailscaled.service',
-    'ConditionPathExists=/root/.hobby/fleet/etcd/etcd.conf.yml',
+    'ConditionPathExists=/root/.hobby/fleet/etcd/etcd.env',
     'StartLimitIntervalSec=0',
     '[Service]',
     'Type=notify',
     'User=root',
-    'ExecStart=/usr/local/bin/etcd --config-file /root/.hobby/fleet/etcd/etcd.conf.yml',
+    'EnvironmentFile=/root/.hobby/fleet/etcd/etcd.env',
+    'ExecStart=/usr/local/bin/etcd',
     'Restart=always',
     'RestartSec=5s',
     '[Install]',
@@ -132,9 +133,10 @@ test('hobby-etcd.service: the config file only, root, restarts forever, waits fo
     assert.ok(lines.includes(line), `missing ${line}`)
   }
   assert.doesNotMatch(unit, /docker/i)
+  assert.doesNotMatch(unit, /--config-file/)
   assert.doesNotMatch(unit, /\u2014/)
-  assert.throws(() => etcdSystemdUnit({ ...ETCD_OPTS, configFile: '/a b/etcd.conf.yml' }), /plain characters/)
-  assert.throws(() => etcdSystemdUnit({ ...ETCD_OPTS, configFile: '/x\nExecStartPre=/bin/sh' }), /plain characters/)
+  assert.throws(() => etcdSystemdUnit({ ...ETCD_OPTS, envFile: '/a b/etcd.env' }), /plain characters/)
+  assert.throws(() => etcdSystemdUnit({ ...ETCD_OPTS, envFile: '/x\nExecStartPre=/bin/sh' }), /plain characters/)
 })
 
 test('the authority daemon unit does not require docker.service', () => {
@@ -148,11 +150,12 @@ test('the authority daemon unit does not require docker.service', () => {
 })
 
 test('sh.hobbyist.etcd.plist: label, arguments, disabled until enabled, kept alive', () => {
-  const plist = etcdLaunchdPlist({ ...ETCD_OPTS, configFile: '/var/root/.hobby/fleet/etcd/etcd.conf.yml', logFile: '/var/log/hobby-etcd.log' })
+  const plist = etcdLaunchdPlist({ ...ETCD_OPTS, envFile: '/var/root/.hobby/fleet/etcd/etcd.env', logFile: '/var/log/hobby-etcd.log' })
   assert.match(plist, /<key>Label<\/key>\s*<string>sh\.hobbyist\.etcd<\/string>/)
+  // sh exports etcd.env and execs etcd, as EnvironmentFile= does on Linux.
   assert.match(
     plist,
-    /<key>ProgramArguments<\/key>\s*<array>\s*<string>\/usr\/local\/bin\/etcd<\/string>\s*<string>--config-file<\/string>\s*<string>\/var\/root\/\.hobby\/fleet\/etcd\/etcd\.conf\.yml<\/string>\s*<\/array>/
+    /<key>ProgramArguments<\/key>\s*<array>\s*<string>\/bin\/sh<\/string>\s*<string>-c<\/string>\s*<string>set -a; \. "\$0"; exec "\$1"<\/string>\s*<string>\/var\/root\/\.hobby\/fleet\/etcd\/etcd\.env<\/string>\s*<string>\/usr\/local\/bin\/etcd<\/string>\s*<\/array>/
   )
   assert.match(plist, /<key>Disabled<\/key>\s*<true\/>/)
   assert.match(plist, /<key>KeepAlive<\/key>\s*<true\/>/)
@@ -165,7 +168,7 @@ test('the plist is a valid property list (plutil, on macOS)', { skip: process.pl
   writeFileSync(file, etcdLaunchdPlist({ ...ETCD_OPTS, logFile: '/var/log/hobby-etcd.log' }))
   assert.match(execFileSync('plutil', ['-lint', file], { encoding: 'utf8' }), /OK/)
   const json = JSON.parse(execFileSync('plutil', ['-convert', 'json', '-o', '-', file], { encoding: 'utf8' }))
-  assert.deepEqual(json.ProgramArguments, ['/usr/local/bin/etcd', '--config-file', ETCD_OPTS.configFile])
+  assert.deepEqual(json.ProgramArguments, ['/bin/sh', '-c', 'set -a; . "$0"; exec "$1"', ETCD_OPTS.envFile, '/usr/local/bin/etcd'])
   assert.equal(json.Disabled, true)
   assert.equal(json.ThrottleInterval, 5)
 })
@@ -302,8 +305,8 @@ test('the headscale group id from /etc/group', () => {
 
 // --- etcd ----------------------------------------------------------------------
 
-test('etcd config: several members, an IPv6 mesh address, a learner joining an existing cluster', () => {
-  const config = renderEtcdConfig({
+test('etcd.env: several members, an IPv6 mesh address, a learner joining an existing cluster, the peer list', () => {
+  const text = renderEtcdEnv({
     name: 'node-b',
     meshIp: 'fd7a:115c:a1e0::2',
     dataDir: '/d',
@@ -319,14 +322,27 @@ test('etcd config: several members, an IPv6 mesh address, a learner joining an e
     peerKey: '/c/p.key',
     fleetCa: '/ca/f.crt',
     peerCa: '/ca/p.crt',
+    peerCrl: '/e/peer.crl',
   })
-  assert.ok(config.includes('listen-client-urls: "https://[fd7a:115c:a1e0::2]:2379"'))
-  assert.ok(config.includes('initial-cluster: "authority=https://100.64.0.1:2380,node-b=https://[fd7a:115c:a1e0::2]:2380"'))
-  assert.ok(config.includes('initial-cluster-state: "existing"'))
-  // The peer revocation list cannot be set from a config file in etcd
-  // v3.6.17 (etcd-config.ts), so nothing pretends to set it.
-  assert.doesNotMatch(config, /crl/i)
+  const vars = parseEtcdEnv(text)
+  assert.equal(vars.ETCD_LISTEN_CLIENT_URLS, 'https://[fd7a:115c:a1e0::2]:2379')
+  assert.equal(vars.ETCD_INITIAL_CLUSTER, 'authority=https://100.64.0.1:2380,node-b=https://[fd7a:115c:a1e0::2]:2380')
+  assert.equal(vars.ETCD_INITIAL_CLUSTER_STATE, 'existing')
+  // The reason for the env file: etcd takes the list as a variable.
+  assert.equal(vars.ETCD_PEER_CRL_FILE, '/e/peer.crl')
+  // Every line is a comment or NAME='value', which systemd and sh read alike.
+  for (const line of text.split('\n').filter((l) => l !== '' && !l.startsWith('#'))) assert.match(line, /^ETCD_[A-Z_]+='[^']*'$/)
+  // The same values through sh, as the plist reads them.
+  const shell = execFileSync('/bin/sh', ['-c', 'set -a; . "$0"; printf %s "$ETCD_INITIAL_CLUSTER"', writeTemp(text)], { encoding: 'utf8' })
+  assert.equal(shell, vars.ETCD_INITIAL_CLUSTER)
+  assert.throws(() => renderEtcdEnv({ name: "it's", meshIp: '100.64.0.2', dataDir: '/d', clusterState: 'new', initialCluster: [], clusterToken: 't', serverCert: '', serverKey: '', peerCert: '', peerKey: '', fleetCa: '', peerCa: '', peerCrl: '' }), /quote/)
 })
+
+function writeTemp(text: string): string {
+  const file = join(mkdtempSync(join(tmpdir(), 'hobby-env-')), 'etcd.env')
+  writeFileSync(file, text)
+  return file
+}
 
 test('the end of a prefix range', () => {
   assert.equal(prefixRangeEnd('/hobby/v1/').toString(), '/hobby/v10')

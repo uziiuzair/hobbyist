@@ -83,7 +83,7 @@ const SUBJECTS: Record<LeafProfile, LeafSubject> = {
 const EXPECTED: Record<LeafProfile, { cn: string; san: string | undefined; ekus: string[] }> = {
   'node-client': { cn: NODE_A, san: undefined, ekus: ['1.3.6.1.5.5.7.3.2'] },
   listener: { cn: NODE_A, san: `IP Address:${MESH_A}`, ekus: ['1.3.6.1.5.5.7.3.1'] },
-  'etcd-server': { cn: NODE_A, san: `IP Address:${MESH_A}, DNS:${NODE_A}`, ekus: ['1.3.6.1.5.5.7.3.1', '1.3.6.1.5.5.7.3.2'] },
+  'etcd-server': { cn: NODE_A, san: `IP Address:${MESH_A}, DNS:${NODE_A}, DNS:hobby-etcd`, ekus: ['1.3.6.1.5.5.7.3.1', '1.3.6.1.5.5.7.3.2'] },
   'etcd-peer': { cn: PEER_COMMON_NAME, san: `IP Address:${MESH_A}`, ekus: ['1.3.6.1.5.5.7.3.1', '1.3.6.1.5.5.7.3.2'] },
   root: { cn: 'root', san: undefined, ekus: ['1.3.6.1.5.5.7.3.2'] },
 }

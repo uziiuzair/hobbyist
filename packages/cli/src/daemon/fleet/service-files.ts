@@ -10,10 +10,13 @@
 // package and tarball, com.tailscale.tailscaled from `tailscaled
 // install-system-daemon` on macOS), and the fleet uses those as they are.
 //
-// etcd reads everything from its config file (`--config-file`), which the
-// daemon writes (etcd.ts renderEtcdConfig). That is why neither definition
-// carries a flag of its own: launchd has no EnvironmentFile, and one file
-// for both keeps the two platforms the same.
+// etcd reads every setting from `etcd.env`, as its own ETCD_* variables,
+// which the daemon writes (etcd-config.ts renderEtcdEnv). The unit reads it
+// with EnvironmentFile=; launchd has no EnvironmentFile, so the plist runs
+// etcd through /bin/sh, which exports the file's variables and execs etcd.
+// One file for both keeps the two platforms the same. Not --config-file:
+// etcd takes the peer revocation list only as a flag or variable, and with
+// --config-file it ignores both (the spec's amendment of 2026-12-15, item 2).
 //
 // This file imports nothing from the rest of the tree, because install.sh
 // runs it with bun before the daemon is ever started (install-files.ts).
@@ -25,8 +28,8 @@ export const AUTHORITY_DAEMON_UNIT = 'hobby.service'
 export interface EtcdServiceOptions {
   // The etcd binary install.sh put on the box.
   etcdBin: string
-  // $HOBBY_HOME/fleet/etcd/etcd.conf.yml of the daemon that runs as root.
-  configFile: string
+  // $HOBBY_HOME/fleet/etcd/etcd.env of the daemon that runs as root.
+  envFile: string
 }
 
 // No line of a unit may carry a newline or start a new directive, and the
@@ -39,7 +42,7 @@ function plainPath(label: string, value: string): string {
 }
 
 // Installed on every fleet node, started only where etcd votes: the
-// ConditionPathExists keeps a node whose daemon never wrote the config (a
+// ConditionPathExists keeps a node whose daemon never wrote etcd.env (a
 // non-voter, F1) from starting it at boot, and the daemon starts it with
 // `systemctl enable` and `systemctl restart` once it has written one. It runs
 // as root because its config, keys and data live under the root daemon's
@@ -47,23 +50,25 @@ function plainPath(label: string, value: string): string {
 // the mesh address, and keeps retrying if that address is not up yet.
 export function etcdSystemdUnit(opts: EtcdServiceOptions): string {
   const bin = plainPath('etcdBin', opts.etcdBin)
-  const config = plainPath('configFile', opts.configFile)
+  const env = plainPath('envFile', opts.envFile)
   return `# Written by install.sh for a Hobbyist fleet node (ADR 0024).
-# The Hobbyist daemon writes the config file and starts, restarts and stops
-# this unit. It supervises nothing itself.
+# The Hobbyist daemon writes etcd.env and starts, restarts and stops this
+# unit. It supervises nothing itself.
 [Unit]
 Description=etcd for the Hobbyist fleet index
 Documentation=https://etcd.io/docs/v3.6/
 After=network-online.target tailscaled.service
 Wants=network-online.target
-ConditionPathExists=${config}
+ConditionPathExists=${env}
 # Keep retrying while the mesh address is not up yet: never give up on it.
 StartLimitIntervalSec=0
 
 [Service]
 Type=notify
 User=root
-ExecStart=${bin} --config-file ${config}
+# Every setting is an ETCD_* variable in this file (etcd-config.ts).
+EnvironmentFile=${env}
+ExecStart=${bin}
 Restart=always
 RestartSec=5s
 LimitNOFILE=65536
@@ -84,22 +89,26 @@ function xml(value: string): string {
 // it, every ThrottleInterval seconds at most, like Restart=always.
 export function etcdLaunchdPlist(opts: EtcdServiceOptions & { logFile: string }): string {
   const bin = plainPath('etcdBin', opts.etcdBin)
-  const config = plainPath('configFile', opts.configFile)
+  const env = plainPath('envFile', opts.envFile)
   const log = plainPath('logFile', opts.logFile)
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- Written by install.sh for a Hobbyist fleet node (ADR 0024). The Hobbyist
-     daemon writes the config file and enables, kickstarts and boots out this
-     job. It supervises nothing itself. -->
+     daemon writes etcd.env and enables, kickstarts and boots out this job.
+     It supervises nothing itself. launchd has no EnvironmentFile, so sh
+     exports the file's ETCD_* variables and execs etcd; the two paths are
+     sh's $0 and $1. -->
 <plist version="1.0">
 <dict>
   <key>Label</key>
   <string>${ETCD_LAUNCHD_LABEL}</string>
   <key>ProgramArguments</key>
   <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>set -a; . "$0"; exec "$1"</string>
+    <string>${xml(env)}</string>
     <string>${xml(bin)}</string>
-    <string>--config-file</string>
-    <string>${xml(config)}</string>
   </array>
   <key>UserName</key>
   <string>root</string>

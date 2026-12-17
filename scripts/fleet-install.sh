@@ -29,11 +29,20 @@ fleet_sha256() {
 
 # fleet_fetch <url> <file> <sha256>: downloads into $FLEET_DL and refuses a
 # file whose checksum is not the pinned one.
+#
+# FLEET_CACHE, when set, is a directory that may already hold the file (the
+# Docker checks mount one, so a flaky network does not fail a run). A file
+# taken from it is checked against the same pinned checksum as a download.
 fleet_fetch() {
   local url="$1" file="$2" want="$3" got
   [ -n "$url" ] || die "there is no pinned build of $file for this box." "See packages/cli/src/daemon/fleet/releases.ts."
-  note "downloading $file"
-  curl -fsSL --retry 3 -o "$FLEET_DL/$file" "$url" || die "downloading $url failed." "Check this box can reach it and run this again."
+  if [ -n "${FLEET_CACHE:-}" ] && [ -f "$FLEET_CACHE/$file" ]; then
+    note "taking $file from $FLEET_CACHE"
+    cp "$FLEET_CACHE/$file" "$FLEET_DL/$file"
+  else
+    note "downloading $file"
+    curl -fsSL --retry 3 -o "$FLEET_DL/$file" "$url" || die "downloading $url failed." "Check this box can reach it and run this again."
+  fi
   got="$(fleet_sha256 "$FLEET_DL/$file")"
   if [ "$got" != "$want" ]; then
     rm -f "$FLEET_DL/$file"
@@ -138,7 +147,7 @@ fleet_install_headscale() {
   ok "headscale $HEADSCALE_VERSION installed, with its headscale.service"
 }
 
-# Where the root daemon keeps its state, which is where etcd's config lives.
+# Where the root daemon keeps its state, which is where etcd's settings live.
 fleet_hobby_home() {
   if [ -n "${HOBBY_HOME:-}" ]; then printf '%s' "$HOBBY_HOME"
   elif [ "$(uname -s)" = Darwin ]; then printf '/var/root/.hobby'
@@ -147,7 +156,7 @@ fleet_hobby_home() {
 
 fleet_write_services() {
   local role="$1" config
-  config="$(fleet_hobby_home)/fleet/etcd/etcd.conf.yml"
+  config="$(fleet_hobby_home)/fleet/etcd/etcd.env"
   if [ "$(uname -s)" = Darwin ]; then
     fleet_files etcd-plist /usr/local/bin/etcd "$config" /var/log/hobby-etcd.log > /Library/LaunchDaemons/sh.hobbyist.etcd.plist
     chmod 0644 /Library/LaunchDaemons/sh.hobbyist.etcd.plist

@@ -9,7 +9,7 @@
 //   certificates  the authority's leaf certificates for that mesh IP (F1
 //                 "Certificates"): node client, listener, etcd server, etcd
 //                 peer and root
-//   etcd          step 5: etcd.conf.yml, then restart etcd as the only voter
+//   etcd          step 5: etcd.env, then restart etcd as the only voter
 //   etcd-users    step 5: the root and authority users, the authority role,
 //                 `auth enable`, then a read as each user
 //   fleet-document  step 5: the first fleet document, epoch 1, the authority
@@ -64,7 +64,8 @@ import { caFiles, createAuthorityCas, loadAuthorityCa, readPeerRevocationList, w
 import { AUTHORITY_NODE_ID, certificateToPem, generateLeafKeys, issueCertificate, privateKeyToPem, type CertificateAuthority } from './ca.js'
 import { checkDns, type DnsCheck } from './dns-check.js'
 import { FLEET_DOCUMENT_KEY, FLEET_PROTOCOL, certificateFingerprint, readLocalFleetDocument, type FleetDocument } from './document.js'
-import { ETCD_CLIENT_PORT, fleetLayout, renderEtcdConfig } from './etcd-config.js'
+import { ETCD_CLIENT_PORT, fleetLayout } from './etcd-config.js'
+import { writeAuthorityEtcdEnv } from './etcd-member.js'
 import { FLEET_HEADSCALE_USER, renderHeadscaleConfig, type HeadscaleTls } from './headscale.js'
 import { INDEX_PREFIX, type IndexAdmin, type IndexStatus } from './index-client.js'
 import { checkRecoveryRecipient } from './recovery.js'
@@ -415,23 +416,10 @@ async function runInit(
   await step('etcd', async () => {
     mkdirSync(layout.etcdData, { recursive: true, mode: 0o700 })
     chmodSync(layout.etcdData, 0o700)
-    const server = certPaths(layout, 'etcd-server')
-    const peer = certPaths(layout, 'etcd-peer')
-    const config = renderEtcdConfig({
-      name: AUTHORITY_NODE_ID,
-      meshIp,
-      dataDir: layout.etcdData,
-      clusterState: 'new',
-      initialCluster: [{ name: AUTHORITY_NODE_ID, meshIp }],
-      clusterToken: `hobby-${current.name}`,
-      serverCert: server.cert,
-      serverKey: server.key,
-      peerCert: peer.cert,
-      peerKey: peer.key,
-      fleetCa: caFiles(paths.fleetCaDir, 'fleet').certificate,
-      peerCa: caFiles(paths.fleetCaDir, 'peer').certificate,
-    })
-    writeFileAtomic(layout.etcdConfig, config, 0o600)
+    // etcd.env, read by the unit install.sh wrote (F3: etcd takes the peer
+    // revocation list only as a flag or variable, never from a config file).
+    writeAuthorityEtcdEnv(paths, { name: current.name, meshIp })
+    rmSync(layout.legacyEtcdConfig, { force: true })
     await system.services.restart('etcd')
     await waitForEtcd()
   })

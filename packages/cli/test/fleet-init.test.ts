@@ -18,8 +18,8 @@ import { run, type Io, type ReadLineOptions } from '../src/cli/main.js'
 import { saveRemote } from '../src/cli/remote.js'
 import type { DaemonContext } from '../src/daemon/context.js'
 import { ensureIdentity } from '../src/daemon/identity.js'
-import { caFiles, loadAuthorityCa, readPeerRevocationList } from '../src/daemon/fleet/ca-store.js'
-import { fleetLayout } from '../src/daemon/fleet/etcd-config.js'
+import { caFiles, loadAuthorityCa, peerRevocationListPath, readPeerRevocationList } from '../src/daemon/fleet/ca-store.js'
+import { fleetLayout, parseEtcdEnv } from '../src/daemon/fleet/etcd-config.js'
 import { INIT_STEPS, NOT_BUILT_STEPS, certPaths } from '../src/daemon/fleet/init.js'
 import { certificateFingerprint, verifyFleetDocument } from '../src/daemon/fleet/document.js'
 import { readRecoveryKeyFile } from '../src/daemon/fleet/recovery.js'
@@ -339,7 +339,7 @@ test('the authority certificates: five, for the mesh IP, keys 0600, each from th
     const expect: Record<string, { cn: string; san: string | undefined; issuer: RegExp }> = {
       'node-client': { cn: 'authority', san: undefined, issuer: /CN=hobby-fleet-ca/ },
       listener: { cn: 'authority', san: `IP Address:${MESH_IP}`, issuer: /CN=hobby-fleet-ca/ },
-      'etcd-server': { cn: 'authority', san: `IP Address:${MESH_IP}, DNS:authority`, issuer: /CN=hobby-fleet-ca/ },
+      'etcd-server': { cn: 'authority', san: `IP Address:${MESH_IP}, DNS:authority, DNS:hobby-etcd`, issuer: /CN=hobby-fleet-ca/ },
       'etcd-peer': { cn: 'hobby-voter', san: `IP Address:${MESH_IP}`, issuer: /CN=hobby-peer-ca/ },
       root: { cn: 'root', san: undefined, issuer: /CN=hobby-fleet-ca/ },
     }
@@ -355,32 +355,56 @@ test('the authority certificates: five, for the mesh IP, keys 0600, each from th
   })
 })
 
-test('etcd config: the mesh address only, mutual TLS on both ports, the spec timeouts, one member', async () => {
+test('etcd.env: the mesh address only, mutual TLS on both ports, the peer list, the spec timeouts, one member', async () => {
   await withFleet(async (env, ctx) => {
     await hobby(INIT, env)
     const layout = fleetLayout(ctx.paths.fleetDir)
-    const config = readFileSync(layout.etcdConfig, 'utf8')
-    assert.equal(statSync(layout.etcdConfig).mode & 0o777, 0o600)
+    const text = readFileSync(layout.etcdEnv, 'utf8')
+    const vars = parseEtcdEnv(text)
+    assert.equal(statSync(layout.etcdEnv).mode & 0o777, 0o600)
     assert.equal(statSync(layout.etcdData).mode & 0o777, 0o700)
-    for (const line of [
-      'name: "authority"',
-      `data-dir: ${JSON.stringify(layout.etcdData)}`,
-      'listen-client-urls: "https://100.64.0.1:2379"',
-      'listen-peer-urls: "https://100.64.0.1:2380"',
-      'initial-cluster: "authority=https://100.64.0.1:2380"',
-      'initial-cluster-state: "new"',
-      'initial-cluster-token: "hobby-acme"',
-      'heartbeat-interval: 500',
-      'election-timeout: 5000',
-      'max-learners: 2',
-      `  trusted-ca-file: ${JSON.stringify(caFiles(ctx.paths.fleetCaDir, 'fleet').certificate)}`,
-      `  trusted-ca-file: ${JSON.stringify(caFiles(ctx.paths.fleetCaDir, 'peer').certificate)}`,
-      '  allowed-cn: ["hobby-voter"]',
-    ]) {
-      assert.ok(config.split('\n').includes(line), `missing: ${line}\n${config}`)
-    }
-    assert.equal(config.split('\n').filter((l) => l === '  client-cert-auth: true').length, 2)
-    assert.doesNotMatch(config, /127\.0\.0\.1|0\.0\.0\.0/)
+    assert.ok(!existsSync(layout.legacyEtcdConfig))
+    assert.deepEqual(
+      {
+        ETCD_NAME: vars.ETCD_NAME,
+        ETCD_DATA_DIR: vars.ETCD_DATA_DIR,
+        ETCD_LISTEN_CLIENT_URLS: vars.ETCD_LISTEN_CLIENT_URLS,
+        ETCD_LISTEN_PEER_URLS: vars.ETCD_LISTEN_PEER_URLS,
+        ETCD_INITIAL_CLUSTER: vars.ETCD_INITIAL_CLUSTER,
+        ETCD_INITIAL_CLUSTER_STATE: vars.ETCD_INITIAL_CLUSTER_STATE,
+        ETCD_INITIAL_CLUSTER_TOKEN: vars.ETCD_INITIAL_CLUSTER_TOKEN,
+        ETCD_HEARTBEAT_INTERVAL: vars.ETCD_HEARTBEAT_INTERVAL,
+        ETCD_ELECTION_TIMEOUT: vars.ETCD_ELECTION_TIMEOUT,
+        ETCD_MAX_LEARNERS: vars.ETCD_MAX_LEARNERS,
+        ETCD_TRUSTED_CA_FILE: vars.ETCD_TRUSTED_CA_FILE,
+        ETCD_PEER_TRUSTED_CA_FILE: vars.ETCD_PEER_TRUSTED_CA_FILE,
+        ETCD_CLIENT_CERT_AUTH: vars.ETCD_CLIENT_CERT_AUTH,
+        ETCD_PEER_CLIENT_CERT_AUTH: vars.ETCD_PEER_CLIENT_CERT_AUTH,
+        ETCD_PEER_CERT_ALLOWED_CN: vars.ETCD_PEER_CERT_ALLOWED_CN,
+        ETCD_PEER_CRL_FILE: vars.ETCD_PEER_CRL_FILE,
+      },
+      {
+        ETCD_NAME: 'authority',
+        ETCD_DATA_DIR: layout.etcdData,
+        ETCD_LISTEN_CLIENT_URLS: 'https://100.64.0.1:2379',
+        ETCD_LISTEN_PEER_URLS: 'https://100.64.0.1:2380',
+        ETCD_INITIAL_CLUSTER: 'authority=https://100.64.0.1:2380',
+        ETCD_INITIAL_CLUSTER_STATE: 'new',
+        ETCD_INITIAL_CLUSTER_TOKEN: 'hobby-acme',
+        ETCD_HEARTBEAT_INTERVAL: '500',
+        ETCD_ELECTION_TIMEOUT: '5000',
+        ETCD_MAX_LEARNERS: '2',
+        ETCD_TRUSTED_CA_FILE: caFiles(ctx.paths.fleetCaDir, 'fleet').certificate,
+        ETCD_PEER_TRUSTED_CA_FILE: caFiles(ctx.paths.fleetCaDir, 'peer').certificate,
+        ETCD_CLIENT_CERT_AUTH: 'true',
+        ETCD_PEER_CLIENT_CERT_AUTH: 'true',
+        ETCD_PEER_CERT_ALLOWED_CN: 'hobby-voter',
+        ETCD_PEER_CRL_FILE: layout.etcdPeerCrl,
+      }
+    )
+    // The list etcd reads is the CA's, in DER.
+    assert.deepEqual(readFileSync(layout.etcdPeerCrl), readFileSync(peerRevocationListPath(ctx.paths.fleetCaDir)))
+    assert.doesNotMatch(text, /127\.0\.0\.1|0\.0\.0\.0/)
   })
 })
 
@@ -606,7 +630,7 @@ test('usage: name and host are required, and must be a valid name and a DNS name
   await withFleet(async (env, ctx) => {
     for (const argv of [
       ['fleet'],
-      ['fleet', 'status'],
+      ['fleet', 'recover'],
       ['fleet', 'init'],
       ['fleet', 'init', '--name', 'acme'],
       ['fleet', 'init', '--host', 'auth.acme.test'],

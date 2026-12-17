@@ -4,8 +4,8 @@
 // bun straight from the source tree:
 //
 //   bun packages/cli/src/daemon/fleet/install-files.ts pins <uname -s> <uname -m>
-//   bun ... etcd-unit <etcd binary> <config file>
-//   bun ... etcd-plist <etcd binary> <config file> <log file>
+//   bun ... etcd-unit <etcd binary> <etcd.env>
+//   bun ... etcd-plist <etcd binary> <etcd.env> <log file>
 //   bun ... authority-unit <hobby binary>
 //
 // Each prints to stdout and exits 0, or prints a reason to stderr and exits 2.
@@ -27,12 +27,12 @@ export function installFiles(argv: readonly string[]): string {
       return shellAssignments(platform)
     }
     case 'etcd-unit': {
-      const [etcdBin, configFile] = need(2) as [string, string]
-      return etcdSystemdUnit({ etcdBin, configFile })
+      const [etcdBin, envFile] = need(2) as [string, string]
+      return etcdSystemdUnit({ etcdBin, envFile })
     }
     case 'etcd-plist': {
-      const [etcdBin, configFile, logFile] = need(3) as [string, string, string]
-      return etcdLaunchdPlist({ etcdBin, configFile, logFile })
+      const [etcdBin, envFile, logFile] = need(3) as [string, string, string]
+      return etcdLaunchdPlist({ etcdBin, envFile, logFile })
     }
     case 'authority-unit': {
       const [hobbyBin] = need(1) as [string]

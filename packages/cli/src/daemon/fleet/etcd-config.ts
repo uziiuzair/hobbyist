@@ -1,24 +1,28 @@
-// etcd's config file, `$HOBBY_HOME/fleet/etcd/etcd.conf.yml`, which the
-// hobby-etcd unit and the sh.hobbyist.etcd plist both start etcd with
-// (`--config-file`, service-files.ts). The daemon writes it and asks the
-// service manager to restart etcd (docs/fleet/specs/2026-11-23-mesh-and-membership-design.md,
-// F1 "Installing" and F3).
+// etcd's settings, `$HOBBY_HOME/fleet/etcd/etcd.env`: every one as etcd's
+// own environment variable (`ETCD_<FLAG>`, which etcd reads for every flag
+// when it is given no --config-file). hobby-etcd.service reads the file
+// with EnvironmentFile=, and the sh.hobbyist.etcd plist through
+// `/bin/sh -c 'set -a; . <file>; exec etcd'` (service-files.ts). The daemon
+// writes it and asks the service manager to restart etcd
+// (docs/fleet/specs/2026-11-23-mesh-and-membership-design.md, F1
+// "Installing" and F3, as the amendment of 2026-12-15 item 2 changed them).
 //
-// Keys are etcd v3.6's own (`configYAML` in server/embed/config.go). What the
-// spec asks of every member:
+// Not a config file, because etcd v3.6.17 takes the peer revocation list
+// only as the --peer-crl-file flag (its config file has no key for it), and
+// once --config-file is given etcd ignores every other flag and every
+// ETCD_* variable. As a variable, ETCD_PEER_CRL_FILE is honoured, which
+// scripts/fleet-f0/80-voters-in-docker.sh checks against the real binary.
+// A box set up before F3 has `etcd.conf.yml`, which etcd-member.ts
+// `migrateAuthorityEtcd` replaces with this file.
+//
+// What the spec asks of every member:
 //   - client and peer ports on the mesh address only, mutual TLS on both;
 //   - clients trusted from the fleet CA, peers from the peer CA only, and
 //     only the common name hobby-voter on the peer port (F3);
+//   - the peer revocation list, DER, reread by etcd on each new peer
+//     connection (F3 "Who can vote");
 //   - heartbeat 500 ms and election timeout 5000 ms (F0 footprint and F3);
 //   - --max-learners 2 on every member (F3 "Going from one voter to three").
-//
-// Not here, and cannot be: the peer revocation list. etcd v3.6.17 takes it
-// only as the --peer-crl-file flag. Its config file has no key for it
-// (`securityConfig` copies cert, key, CA, client-cert-auth and allowed-cn,
-// not the CRL), and once --config-file is given etcd ignores every other
-// flag. A single voter has no peers to refuse, so the authority alone is not
-// affected; adding the second voter (F3) is, and the spec has to choose
-// before then. See docs/fleet/CLAUDE.md.
 
 import { join } from 'node:path'
 
@@ -51,50 +55,79 @@ export interface EtcdConfigOptions {
   peerKey: string
   fleetCa: string
   peerCa: string
-}
-
-function quoted(value: string): string {
-  return JSON.stringify(value)
+  // The peer revocation list this member's etcd reads, DER
+  // (FleetLayout.etcdPeerCrl).
+  peerCrl: string
 }
 
 function url(ip: string, port: number): string {
   return ip.includes(':') ? `https://[${ip}]:${port}` : `https://${ip}:${port}`
 }
 
-export function renderEtcdConfig(opts: EtcdConfigOptions): string {
-  const cluster = opts.initialCluster.map((m) => `${m.name}=${url(m.meshIp, ETCD_PEER_PORT)}`).join(',')
+export function peerUrl(ip: string): string {
+  return url(ip, ETCD_PEER_PORT)
+}
+
+export function clientUrl(ip: string): string {
+  return url(ip, ETCD_CLIENT_PORT)
+}
+
+// One value, single-quoted, which both systemd's EnvironmentFile= and sh
+// read as the literal text between the quotes. Nothing the daemon writes
+// holds a quote or a newline; one that did is refused rather than escaped.
+function value(name: string, text: string): string {
+  if (/['\n\r\\]/.test(text)) throw new Error(`the etcd setting ${name} holds a quote, a backslash or a newline: ${JSON.stringify(text)}`)
+  return `${name}='${text}'`
+}
+
+export function renderEtcdEnv(opts: EtcdConfigOptions): string {
+  const cluster = opts.initialCluster.map((m) => `${m.name}=${peerUrl(m.meshIp)}`).join(',')
+  const settings: Array<[string, string]> = [
+    ['ETCD_NAME', opts.name],
+    ['ETCD_DATA_DIR', opts.dataDir],
+    ['ETCD_LISTEN_CLIENT_URLS', clientUrl(opts.meshIp)],
+    ['ETCD_ADVERTISE_CLIENT_URLS', clientUrl(opts.meshIp)],
+    ['ETCD_LISTEN_PEER_URLS', peerUrl(opts.meshIp)],
+    ['ETCD_INITIAL_ADVERTISE_PEER_URLS', peerUrl(opts.meshIp)],
+    ['ETCD_INITIAL_CLUSTER', cluster],
+    ['ETCD_INITIAL_CLUSTER_STATE', opts.clusterState],
+    ['ETCD_INITIAL_CLUSTER_TOKEN', opts.clusterToken],
+    ['ETCD_HEARTBEAT_INTERVAL', String(HEARTBEAT_INTERVAL_MS)],
+    ['ETCD_ELECTION_TIMEOUT', String(ELECTION_TIMEOUT_MS)],
+    ['ETCD_MAX_LEARNERS', String(MAX_LEARNERS)],
+    ['ETCD_QUOTA_BACKEND_BYTES', String(QUOTA_BACKEND_BYTES)],
+    ['ETCD_LOGGER', 'zap'],
+    ['ETCD_LOG_LEVEL', 'info'],
+    ['ETCD_LOG_OUTPUTS', 'stderr'],
+    ['ETCD_CERT_FILE', opts.serverCert],
+    ['ETCD_KEY_FILE', opts.serverKey],
+    ['ETCD_TRUSTED_CA_FILE', opts.fleetCa],
+    ['ETCD_CLIENT_CERT_AUTH', 'true'],
+    ['ETCD_PEER_CERT_FILE', opts.peerCert],
+    ['ETCD_PEER_KEY_FILE', opts.peerKey],
+    ['ETCD_PEER_TRUSTED_CA_FILE', opts.peerCa],
+    ['ETCD_PEER_CLIENT_CERT_AUTH', 'true'],
+    ['ETCD_PEER_CERT_ALLOWED_CN', 'hobby-voter'],
+    ['ETCD_PEER_CRL_FILE', opts.peerCrl],
+  ]
   return [
     '# Written by the Hobbyist daemon. Rewritten by it, so changes made by hand',
-    '# here do not last. Read by etcd through --config-file.',
-    `name: ${quoted(opts.name)}`,
-    `data-dir: ${quoted(opts.dataDir)}`,
-    `listen-client-urls: ${quoted(url(opts.meshIp, ETCD_CLIENT_PORT))}`,
-    `advertise-client-urls: ${quoted(url(opts.meshIp, ETCD_CLIENT_PORT))}`,
-    `listen-peer-urls: ${quoted(url(opts.meshIp, ETCD_PEER_PORT))}`,
-    `initial-advertise-peer-urls: ${quoted(url(opts.meshIp, ETCD_PEER_PORT))}`,
-    `initial-cluster: ${quoted(cluster)}`,
-    `initial-cluster-state: ${quoted(opts.clusterState)}`,
-    `initial-cluster-token: ${quoted(opts.clusterToken)}`,
-    `heartbeat-interval: ${HEARTBEAT_INTERVAL_MS}`,
-    `election-timeout: ${ELECTION_TIMEOUT_MS}`,
-    `max-learners: ${MAX_LEARNERS}`,
-    `quota-backend-bytes: ${QUOTA_BACKEND_BYTES}`,
-    'logger: zap',
-    'log-level: info',
-    'log-outputs: [stderr]',
-    'client-transport-security:',
-    `  cert-file: ${quoted(opts.serverCert)}`,
-    `  key-file: ${quoted(opts.serverKey)}`,
-    `  trusted-ca-file: ${quoted(opts.fleetCa)}`,
-    '  client-cert-auth: true',
-    'peer-transport-security:',
-    `  cert-file: ${quoted(opts.peerCert)}`,
-    `  key-file: ${quoted(opts.peerKey)}`,
-    `  trusted-ca-file: ${quoted(opts.peerCa)}`,
-    '  client-cert-auth: true',
-    '  allowed-cn: ["hobby-voter"]',
+    '# here do not last. Read by hobby-etcd.service (EnvironmentFile=) or the',
+    '# sh.hobbyist.etcd plist, as etcd\'s own ETCD_* variables.',
+    ...settings.map(([name, text]) => value(name, text)),
     '',
   ].join('\n')
+}
+
+// The settings back from a file renderEtcdEnv wrote: for the tests, and for
+// a daemon that wants to know what its etcd was started with.
+export function parseEtcdEnv(text: string): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const line of text.split('\n')) {
+    const m = /^([A-Z0-9_]+)='([^']*)'$/.exec(line.trim())
+    if (m !== null) out[m[1] as string] = m[2] as string
+  }
+  return out
 }
 
 // Where this node's fleet files live under $HOBBY_HOME/fleet/.
@@ -111,8 +144,21 @@ export interface FleetLayout {
   document: string
   certsDir: string
   etcdDir: string
-  etcdConfig: string
+  // etcd's settings, as ETCD_* variables (renderEtcdEnv).
+  etcdEnv: string
+  // What F1 wrote before F3: etcd.conf.yml, read with --config-file.
+  // Replaced by etcdEnv (etcd-member.ts migrateAuthorityEtcd).
+  legacyEtcdConfig: string
   etcdData: string
+  // The peer revocation list this member's etcd reads, DER, and the one it
+  // replaced, kept until the next is checked (F3 "Who can vote").
+  etcdPeerCrl: string
+  etcdPeerCrlPrevious: string
+  // The peer CA's certificate, on a data voter: the authority sends it with
+  // the voter's certificates. The authority's etcd reads its own CA's.
+  etcdPeerCa: string
+  // The authority's voter changes (voters.ts), mode 0600.
+  voters: string
 }
 
 export function fleetLayout(fleetDir: string): FleetLayout {
@@ -125,7 +171,12 @@ export function fleetLayout(fleetDir: string): FleetLayout {
     document: join(fleetDir, 'document.json'),
     certsDir: join(fleetDir, 'certs'),
     etcdDir,
-    etcdConfig: join(etcdDir, 'etcd.conf.yml'),
+    etcdEnv: join(etcdDir, 'etcd.env'),
+    legacyEtcdConfig: join(etcdDir, 'etcd.conf.yml'),
     etcdData: join(etcdDir, 'data'),
+    etcdPeerCrl: join(etcdDir, 'peer.crl'),
+    etcdPeerCrlPrevious: join(etcdDir, 'peer.crl.previous'),
+    etcdPeerCa: join(etcdDir, 'peer-ca.crt'),
+    voters: join(fleetDir, 'authority', 'voters.json'),
   }
 }
