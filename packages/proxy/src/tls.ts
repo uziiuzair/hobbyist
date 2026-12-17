@@ -36,6 +36,17 @@ export interface ProxyTlsFiles {
   keyFile: string
 }
 
+// Asking every client for a certificate, for the fleet listener
+// (packages/cli/src/daemon/fleet/listener.ts). The handshake never fails for
+// want of one: `rejectUnauthorized` is off, and the caller reads
+// `authorized`, `authorizationError` and `getPeerCertificate()` on the
+// socket and decides after the handshake, as the fleet spec asks. The
+// Postgres proxy never sets this.
+export interface ClientCertificateOptions {
+  // PEM of the CA client certificates are checked against.
+  caFile: string
+}
+
 interface Inner {
   server: tls.Server
   port: number
@@ -44,8 +55,9 @@ interface Inner {
   stamp: string
 }
 
-function stampOf(files: ProxyTlsFiles): string {
-  return `${statSync(files.certFile).mtimeMs}:${statSync(files.keyFile).mtimeMs}`
+function stampOf(files: ProxyTlsFiles, clients?: ClientCertificateOptions): string {
+  const stamp = `${statSync(files.certFile).mtimeMs}:${statSync(files.keyFile).mtimeMs}`
+  return clients === undefined ? stamp : `${stamp}:${statSync(clients.caFile).mtimeMs}`
 }
 
 // Async so every failure is a rejection. The stat, the reads and
@@ -53,16 +65,21 @@ function stampOf(files: ProxyTlsFiles): string {
 // certificate throws from createServer), and a synchronous throw here would
 // escape refresh's .catch and reach the client as an internal error instead
 // of leaving the old certificate in service.
-async function startInner(files: ProxyTlsFiles, onConnection: (socket: tls.TLSSocket) => void): Promise<Inner> {
+async function startInner(files: ProxyTlsFiles, onConnection: (socket: tls.TLSSocket) => void, clients?: ClientCertificateOptions): Promise<Inner> {
   // Stamp before reading, so a renewal landing between the two reads makes
   // the stamp look stale and the next check rebuilds, rather than the
   // reverse, which would serve an old certificate under a new stamp forever.
-  const stamp = stampOf(files)
+  const stamp = stampOf(files, clients)
   // Read synchronously and let a bad file throw here: a certificate that
   // cannot be loaded at startup is a configuration error the operator has
   // to see, not a proxy that quietly serves plaintext instead.
   const server = tls.createServer(
-    { cert: readFileSync(files.certFile), key: readFileSync(files.keyFile), minVersion: 'TLSv1.2' },
+    {
+      cert: readFileSync(files.certFile),
+      key: readFileSync(files.keyFile),
+      minVersion: 'TLSv1.2',
+      ...(clients === undefined ? {} : { ca: readFileSync(clients.caFile), requestCert: true, rejectUnauthorized: false }),
+    },
     onConnection
   )
   return await new Promise((resolve, reject) => {
@@ -79,6 +96,25 @@ async function startInner(files: ProxyTlsFiles, onConnection: (socket: tls.TLSSo
       resolve({ server, port: typeof address === 'object' && address !== null ? address.port : 0, stamp })
     })
   })
+}
+
+// Holds what a socket sends until it is piped somewhere. pause() alone is
+// not enough: under Bun (1.3.5 on macOS, 1.3.14 on Linux) a paused socket
+// still drops what arrives before pipe(), so a ClientHello sent while the
+// upstream connection was being made was lost and the handshake hung. A
+// 'data' listener keeps every chunk on both runtimes, and the returned
+// function writes them out and pipes the rest.
+export function holdUntilPiped(client: Duplex): (upstream: Duplex) => void {
+  const held: Buffer[] = []
+  const hold = (chunk: Buffer): void => {
+    held.push(chunk)
+  }
+  client.on('data', hold)
+  return (upstream) => {
+    client.off('data', hold)
+    for (const chunk of held.splice(0)) upstream.write(chunk)
+    client.pipe(upstream)
+  }
 }
 
 export interface TlsTerminator<C = unknown> {
@@ -99,7 +135,8 @@ export interface TlsTerminator<C = unknown> {
 // treats as an unknown client.
 export async function startTlsTerminator<C = unknown>(
   files: ProxyTlsFiles,
-  onConnection: (socket: tls.TLSSocket, context: C | undefined) => void
+  onConnection: (socket: tls.TLSSocket, context: C | undefined) => void,
+  clients?: ClientCertificateOptions
 ): Promise<TlsTerminator<C>> {
   const contexts = new Map<number, C>()
   const deliver = (socket: tls.TLSSocket): void => {
@@ -108,7 +145,7 @@ export async function startTlsTerminator<C = unknown>(
     if (port !== undefined) contexts.delete(port)
     onConnection(socket, context)
   }
-  let current = await startInner(files, deliver)
+  let current = await startInner(files, deliver, clients)
   let rebuilding: Promise<void> | null = null
   let closed = false
 
@@ -120,12 +157,12 @@ export async function startTlsTerminator<C = unknown>(
     if (rebuilding !== null) return rebuilding
     let stamp: string
     try {
-      stamp = stampOf(files)
+      stamp = stampOf(files, clients)
     } catch {
       return Promise.resolve()
     }
     if (stamp === current.stamp) return Promise.resolve()
-    rebuilding = startInner(files, deliver)
+    rebuilding = startInner(files, deliver, clients)
       .then((next) => {
         if (closed) {
           next.server.close()
@@ -144,10 +181,10 @@ export async function startTlsTerminator<C = unknown>(
 
   return {
     relay(client: Duplex, context: C): void {
-      // Paused before anything asynchronous: the client sends its
-      // ClientHello the moment it reads the 'S', and a flowing socket with
-      // no 'data' listener drops what arrives. pipe() resumes it.
-      client.pause()
+      // Held before anything asynchronous: the client sends its
+      // ClientHello the moment it reads the 'S' (holdUntilPiped says why
+      // pause() is not enough).
+      const pipeTo = holdUntilPiped(client)
       refresh().then(() => {
         const upstream = net.createConnection({ host: '127.0.0.1', port: current.port })
         let key: number | null = null
@@ -173,7 +210,7 @@ export async function startTlsTerminator<C = unknown>(
         upstream.once('connect', () => {
           key = upstream.localPort ?? null
           if (key !== null) contexts.set(key, context)
-          client.pipe(upstream)
+          pipeTo(upstream)
           upstream.pipe(client)
         })
         upstream.once('close', forget)

@@ -21,6 +21,24 @@ BUN_MIN="1.1.0"
 # left alone (only BUN_MIN applies to it). HOBBY_BUN_VERSION overrides.
 BUN_PIN="${HOBBY_BUN_VERSION:-1.3.14}"
 
+# Fleets (ADR 0024). With no flag this installs a single box, as it always
+# has. --fleet-authority installs a fleet's authority: Headscale, etcd and
+# tailscale as system services, and no docker. --fleet installs a data node:
+# everything a single box gets, plus etcd and tailscale. The role is kept in
+# /etc/hobby/fleet-role, so `hobby update`, which re-runs this with no flag,
+# keeps installing what the box is. The fleet half is scripts/fleet-install.sh.
+FLEET_ROLE=""
+for arg in "$@"; do
+  case "$arg" in
+    --fleet-authority) FLEET_ROLE=authority ;;
+    --fleet) FLEET_ROLE=node ;;
+    *) printf 'error: unknown option %s (known: --fleet-authority, --fleet)\n' "$arg" >&2; exit 2 ;;
+  esac
+done
+if [ -z "$FLEET_ROLE" ] && [ -r /etc/hobby/fleet-role ]; then
+  FLEET_ROLE="$(cat /etc/hobby/fleet-role)"
+fi
+
 # Colour only when a human is looking at a terminal. Piped into a file or a
 # log, escape codes are noise.
 if [ -t 1 ]; then
@@ -78,9 +96,18 @@ have curl || die "curl is not installed." \
   Fedora or RHEL:    sudo dnf install -y curl
   macOS:             already present"
 
+# A fleet node runs as root, and its fleet half installs system services.
+if [ -n "$FLEET_ROLE" ] && [ "$(id -u)" != 0 ]; then
+  die "installing a fleet node needs root." "Run it again as root, or with sudo."
+fi
+
 # Docker is not optional and not deferrable: every resource hobby manages is a
 # container, so an install that "succeeds" without it produces a daemon that
-# cannot do the one thing it exists for.
+# cannot do the one thing it exists for. The one exception is a fleet's
+# authority, which runs no containers (ADR 0024 decision 2).
+if [ "$FLEET_ROLE" = authority ]; then
+  note "a fleet authority runs no containers, so docker is not needed"
+else
 have docker || die "docker is not installed." \
   "hobby runs every database as a container, so docker is required.
 
@@ -95,6 +122,7 @@ if ! docker info >/dev/null 2>&1; then
   sudo usermod -aG docker \"\$USER\"   # then log out and back in"
 fi
 ok "docker is running"
+fi
 
 # The TypeScript build is the memory-hungry step, and on a small box the kernel
 # kills it rather than letting it fail with an error of its own.
@@ -251,11 +279,26 @@ case ":$PATH:" in
 esac
 
 # ---------------------------------------------------------------------------
+# Fleet
+# ---------------------------------------------------------------------------
+
+if [ -n "$FLEET_ROLE" ]; then
+  # shellcheck source=scripts/fleet-install.sh
+  . "$REPO_DIR/scripts/fleet-install.sh"
+  FLEET_HOBBY_BIN="$BIN_DIR/hobby"
+  fleet_install "$FLEET_ROLE"
+fi
+
+# ---------------------------------------------------------------------------
 # Preflight
 # ---------------------------------------------------------------------------
 
-step "Preparing the host"
-"$BIN_DIR/hobby" init || die "hobby init failed." "The output above says what it could not do."
+# The preflight checks what a box of projects needs, docker first, and an
+# authority has none of that.
+if [ "$FLEET_ROLE" != authority ]; then
+  step "Preparing the host"
+  "$BIN_DIR/hobby" init || die "hobby init failed." "The output above says what it could not do."
+fi
 
 # ---------------------------------------------------------------------------
 # Done
@@ -268,6 +311,20 @@ if [ -n "${HOBBY_INSTALL_QUIET:-}" ]; then
 fi
 
 printf '\n%shobby is installed.%s\n\n' "$BOLD" "$RESET"
+
+if [ "$FLEET_ROLE" = authority ]; then
+  cat <<EOF
+  This box is ready to be a fleet's authority. Point a DNS name at its
+  public address, open TCP 443 and UDP 3478 and 41641, then make the fleet:
+
+    hobby fleet init --name <fleet> --host <dns name>
+
+  The daemon runs as the hobby service (systemctl status hobby). Making a
+  fleet is only partly built: it stops before the fleet document and the
+  recovery key, and says so.
+EOF
+  exit 0
+fi
 
 if [ -n "$PATH_WARNING" ]; then
   printf '  %s%s%s\n' "$RED" "$PATH_WARNING" "$RESET"

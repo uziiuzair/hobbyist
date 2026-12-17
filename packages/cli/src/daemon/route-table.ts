@@ -80,11 +80,19 @@ export interface RouteDef {
   handler: (ctx: DaemonContext, req: IncomingMessage, params: Record<string, string>, url: URL) => Promise<RouteResult> | RouteResult
 }
 
-export interface RouteMatch {
-  route: RouteDef
+export interface RouteMatch<R extends RoutePattern = RouteDef> {
+  route: R
   // Still encoded, exactly as they appeared in the path. The dispatcher
   // decodes them once, in one place, before calling the handler.
   params: Record<string, string>
+}
+
+// What matching needs of a route. The control plane's RouteDef has it, and
+// so does the fleet listener's own table (fleet/listener.ts), which shares
+// this matcher but not RouteAccess: its callers are nodes, not people.
+export interface RoutePattern {
+  method: string
+  pattern: string
 }
 
 function patternSegments(pattern: string): string[] {
@@ -95,7 +103,7 @@ function patternSegments(pattern: string): string[] {
 // must be the normalized ones (URL pathname, split on '/', empties dropped):
 // the gate and the dispatcher both call this with segments made that one way,
 // which is what keeps them from disagreeing about which route a request is.
-export function matchRoute(routes: readonly RouteDef[], method: string, segments: readonly string[]): RouteMatch | null {
+export function matchRoute<R extends RoutePattern = RouteDef>(routes: readonly R[], method: string, segments: readonly string[]): RouteMatch<R> | null {
   for (const route of routes) {
     if (route.method !== method) {
       continue
@@ -136,12 +144,12 @@ export function samplePath(pattern: string): string[] {
 // Pairs of routes that one request could match. matchRoute takes the first,
 // so an overlap would make the order of the table decide who may call a
 // route. The table is required to have none.
-export function findOverlaps(routes: readonly RouteDef[]): string[] {
+export function findOverlaps(routes: readonly RoutePattern[]): string[] {
   const overlaps: string[] = []
   for (let a = 0; a < routes.length; a++) {
     for (let b = a + 1; b < routes.length; b++) {
-      const first = routes[a] as RouteDef
-      const second = routes[b] as RouteDef
+      const first = routes[a] as RoutePattern
+      const second = routes[b] as RoutePattern
       if (first.method !== second.method) {
         continue
       }

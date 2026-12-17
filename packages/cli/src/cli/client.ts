@@ -784,3 +784,72 @@ export function setAdminRoleOverSocket(
 ): Promise<{ account: { id: string; name: string; email: string; isAdmin: boolean } }> {
   return call(createClient(socketPath), 'POST', '/v1/identity/admins/role', input)
 }
+
+// POST /v1/fleet/init. Socket-only for the reason createOrgOverSocket is: the
+// daemon does not serve it over the network to anyone (F1 of
+// docs/fleet/specs/2026-11-23-mesh-and-membership-design.md).
+export interface FleetInitResponse {
+  fleet: { name: string; host: string; createdAt: string }
+  resumed: boolean
+  ca: {
+    dir: string
+    fleet: { subject: string; sha256: string; notAfter: string }
+    peer: { subject: string; sha256: string; notAfter: string }
+    peerRevocationList: { number: number; revoked: number }
+  }
+  headscale: { serverUrl: string; tls: 'acme' | 'files'; user: string }
+  mesh: { ip: string; hostname: string; headscaleNodeId: string | null }
+  etcd: { endpoint: string; version: string; memberId: string; authEnabled: boolean; made: string[] }
+  dns: {
+    host: string
+    resolved: string[]
+    verdict: 'here' | 'not-confirmed' | 'unresolved'
+    confirmedBy: { address: string; how: 'bound' | 'reached-back' } | null
+    warning: string | null
+  }
+  fleetDocument: { key: string; fleetId: string; epoch: number; authorityGeneration: number; members: string[] }
+  recoveryKey: { recipient: string; made: boolean }
+  listener: { running: boolean; url: string | null; reason: string | null }
+  notBuilt: string[]
+}
+
+export function fleetInitOverSocket(
+  socketPath: string,
+  input: { name: string; host: string; tlsCert?: string; tlsKey?: string; recoveryRecipient: string }
+): Promise<FleetInitResponse> {
+  return call(createClient(socketPath), 'POST', '/v1/fleet/init', input)
+}
+
+// POST /v1/fleet/invites, socket-only (F2 "Inviting"). The answer carries
+// the join token, a secret.
+export type FleetInviteResponse = import('../daemon/fleet/invites.js').InviteResult
+
+export function fleetInviteOverSocket(socketPath: string, input: { expires?: string; noVote?: boolean; identity?: boolean }): Promise<FleetInviteResponse> {
+  return call(createClient(socketPath), 'POST', '/v1/fleet/invites', input)
+}
+
+// POST /v1/fleet/join, socket-only (F2 "Joining").
+export type FleetJoinResponse = import('../daemon/fleet/join.js').FleetJoinResult
+
+export function fleetJoinOverSocket(
+  socketPath: string,
+  input: { token: string; label?: string; replaceTailnet?: boolean } | { resume: true; replaceTailnet?: boolean }
+): Promise<FleetJoinResponse> {
+  return call(createClient(socketPath), 'POST', '/v1/fleet/join', input)
+}
+
+// POST /v1/fleet/authority/export, socket-only (F7 "Losing the authority").
+export interface FleetExportResponse {
+  out: string
+  bytes: number
+  sha256: string
+  recipient: string
+  fleet: { name: string; fleetId: string }
+  epoch: number
+  createdAt: string
+  files: string[]
+}
+
+export function fleetExportOverSocket(socketPath: string, input: { out: string }): Promise<FleetExportResponse> {
+  return call(createClient(socketPath), 'POST', '/v1/fleet/authority/export', input)
+}

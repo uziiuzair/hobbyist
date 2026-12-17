@@ -1051,6 +1051,96 @@ exits `7`. On a box with no Organization it says that first, and points at
 `hobby create org`, still with exit `7`. Any other name is a usage error,
 exit `2`.
 
+## Fleets
+
+Several boxes joined into one fleet (ADR 0024) are being built. Making the
+fleet's authority, inviting a box and joining it are built. A joined box
+does not vote in the fleet's index yet, its projects are not in the index
+yet, and its certificates are not renewed yet: those come in later phases.
+
+### `hobby fleet init --name <fleet> --host <dns name>`
+
+Run on the box that will be the fleet's authority, a Linux box installed
+with `./install.sh --fleet-authority` (as root), which puts Headscale, etcd
+and tailscale on it as system services and runs the daemon in authority
+mode. It refuses a box that is not Linux, is missing those services (exit
+`2`), or already has a project, an Organization or a fleet (exit `4`).
+
+It checks that `<dns name>` resolves, and warns, without stopping, when it
+cannot confirm the name points at this box (behind a provider's NAT it
+often cannot tell). It makes the fleet's two certificate authorities under
+`$HOBBY_HOME/fleet/authority/ca/`, writes Headscale's config and restarts
+it, brings the box onto the fleet's mesh, starts etcd as the fleet's only
+voter with authentication on, and publishes the first fleet document,
+signed by the fleet's certificate authority, with this box as its only
+member. It prints the fingerprints, the mesh address, etcd's address and
+the fleet listener's address (`https://<mesh address>:7438`).
+
+Last it prints the fleet's **recovery key**, once. It is kept nowhere: not on
+this box, not on any other. Write it down somewhere safe. Without it the
+fleet's exports cannot be opened, and a lost authority cannot be rebuilt.
+With `--recovery-key-out <file>` the key is written to that new file (mode
+`0600`, in the format the `age` command reads) instead of the terminal.
+
+Headscale gets its certificate from its built-in ACME, which needs
+`<dns name>` to point at this box and port 443 open to the internet. With
+`--tls-cert <file> --tls-key <file>` it uses that certificate and key
+instead, which must name `<dns name>`.
+
+If a step fails, it says which and exits non-zero. Running it again with the
+same `--name` and `--host` carries on from that step, and a recovery key
+already made is not made again. Another name or host, or a fleet whose steps
+are all done, is refused (exit `4`). Works on the box itself only, like
+`hobby create org`. Accepts `--json`, which needs `--recovery-key-out`, since
+the key never goes into JSON.
+
+### `hobby fleet invite [--expires 1h] [--no-vote] [--identity]`
+
+Run on the fleet's authority. Makes an invite for one box and prints its
+**join token** once. The token works once, and only until it expires: an
+hour by default, or what `--expires` says (minutes, hours or days, such as
+`30m` or `2d`, from 5 minutes to 7 days). The authority keeps only a hash of
+its secret, so a lost token is replaced by a new invite, never shown again.
+With `--out <file>` the token is written to that new file (mode `0600`)
+instead of the terminal. Move it to the new box as a file, never through a
+chat. `--no-vote` records that the box should never vote in the fleet's
+index (voting is not built yet). `--identity` lets a box that has an
+Organization join as the fleet's identity node; without it such a box is
+refused, and joining with an Organization needs a later identity phase, so
+it is refused for now either way. Works on the authority itself only.
+Accepts `--json`, which needs `--out`, since the token never goes into JSON.
+
+### `hobby fleet join --token-file <file> [--name <label>]`
+
+Run on a box installed with `./install.sh --fleet`, which puts tailscale and
+etcd on it. It brings the box onto the fleet's private network with the
+token, checks that the authority it reaches is the one the token names (its
+certificate must come from the fleet's certificate authority in the token),
+and gets the box's own certificates and the fleet's signed member list.
+`--name` is the label people see for the box; it defaults to the box's host
+name and must be unique in the fleet. It refuses a box that is already in a
+fleet, is a fleet's authority, or has an Organization (exit `4`). If the
+box's tailscale is logged in to another network, it refuses (exit `4`)
+rather than move it off; `--replace-tailnet` logs it out first.
+
+If the authority refuses the join (the label or a project name is taken,
+the invite expired or was used, among others), it lists every reason, takes
+the box off the network and undoes what the join wrote, and the invite is
+spent: ask for a new one. If a step fails for any other reason, it says which
+and exits non-zero, and `hobby fleet join --resume` carries on from that
+step with the same invite. After joining, `hobby create org` is refused on
+the box. Works on the box itself only. Accepts `--json`.
+
+### `hobby fleet authority export --out <file>`
+
+Writes everything the authority holds to `<file>`, which must be a new file
+given as an absolute path: both certificate authorities and their keys, the
+authority's certificates, the fleet document, a copy of Headscale's database
+and its keys, the box's Tailscale state and a snapshot of etcd, in one tar
+encrypted to the fleet's recovery key (mode `0600`). Open it with
+`age -d -i <recovery key file> <file> | tar -x`. Restoring an authority from
+it is not built. Works on the authority itself only. Accepts `--json`.
+
 ## Exit codes
 
 Seven codes a script can branch on. The mapping from the daemon's error codes to

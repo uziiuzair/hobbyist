@@ -95,6 +95,32 @@ export function runTailscaleStatus(exec: TailscaleExec = realExec): Promise<stri
   return new Promise(tryNext)
 }
 
+// Runs any `tailscale` subcommand through the same candidates as
+// runTailscaleStatus, for the one place the daemon drives tailscaled rather
+// than noticing it: a fleet node's `tailscale up` (docs/fleet/specs/2026-11-23-mesh-and-membership-design.md,
+// F1 step 4 and F2 step 2). Unlike the status probe it moves to the next
+// candidate only when a binary is missing: a `tailscale up` that ran and
+// failed is an answer, and trying it again elsewhere would hide it.
+export function runTailscale(args: string[], opts: { exec?: TailscaleExec; timeout?: number } = {}): Promise<string> {
+  const exec = opts.exec ?? realExec
+  const timeout = opts.timeout ?? 2000
+  let attempt = 0
+  const tryNext = (resolve: (v: string) => void, reject: (e: Error) => void): void => {
+    const candidate = TAILSCALE_CANDIDATES[attempt]
+    if (candidate === undefined) {
+      reject(new Error('no tailscale binary found'))
+      return
+    }
+    attempt++
+    exec(candidate, args, { timeout }, (err, stdout) => {
+      if (err === null) resolve(stdout)
+      else if ((err as NodeJS.ErrnoException).code === 'ENOENT') tryNext(resolve, reject)
+      else reject(err)
+    })
+  }
+  return new Promise(tryNext)
+}
+
 // Cached because the caller is a daemon route: a Studio page or an MCP
 // agent asking for a handful of connection strings should cost one exec,
 // not one per string. Null is cached too, deliberately: a box with no

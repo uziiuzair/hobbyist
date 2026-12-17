@@ -9,7 +9,8 @@
 
 import { spawn, spawnSync } from 'node:child_process'
 import { hostname } from 'node:os'
-import { existsSync } from 'node:fs'
+import { closeSync, existsSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { generateRecoveryKey, recoveryKeyFile } from '../daemon/fleet/recovery.js'
 import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { basename, dirname, join as joinPath, resolve as resolvePath } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -49,6 +50,10 @@ import {
   type RawResponse,
   createAdminOverSocket,
   createOrgOverSocket,
+  fleetExportOverSocket,
+  fleetInitOverSocket,
+  fleetInviteOverSocket,
+  fleetJoinOverSocket,
   orgStateOverSocket,
   setAdminPasswordOverSocket,
   setAdminRoleOverSocket,
@@ -392,7 +397,10 @@ export async function cmdDaemon(io: Io, paths: Paths, config: HobbyConfig): Prom
 
   const ctx = createDaemonContext({ paths, config })
   try {
-    await reconcile(ctx)
+    // Authority mode (HOBBY_FLEET_ROLE=authority) holds no projects and runs
+    // no Docker, so there is nothing to reconcile, and asking Docker would
+    // fail on a box that has none.
+    if (config.fleetRole !== 'authority') await reconcile(ctx)
     // The proxy runs as its own process and outlives a restart
     // (docs/proxy/specs/2026-11-18-proxy-outlives-the-daemon.md), unless
     // HOBBY_PROXY_MODE=in-process asks for the old single-process shape.
@@ -3352,6 +3360,249 @@ export async function cmdCreateOrg(io: Io, paths: Paths, positionals: string[], 
     io.out(`${admin.name} is its first admin, and can sign in to Studio with that email and password.`)
   }
   io.out('Sign in to Studio as an admin to add people.')
+  return 0
+}
+
+// `hobby fleet init --name <fleet> --host <dns name> [--tls-cert <file>
+// --tls-key <file>] [--recovery-key-out <file>]`: make this box the authority
+// of a new fleet (ADR 0024; F1 of
+// docs/fleet/specs/2026-11-23-mesh-and-membership-design.md). Run on the box
+// itself, over the unix socket. The daemon makes the CAs, starts Headscale,
+// brings the box onto the mesh, starts etcd as the only voter and writes the
+// first fleet document. Run again with the same name and host after a
+// failure, it carries on from the step that failed.
+//
+// The recovery key (F1 step 6) is made here, in the CLI, and only its public
+// half goes to the daemon. The private half is written to
+// --recovery-key-out, created 0600 before anything else happens so a bad
+// path fails first, or printed once. --json never carries it: a JSON body is
+// what scripts log, so --json needs --recovery-key-out.
+export async function cmdFleetInit(io: Io, paths: Paths, positionals: string[], flags: Flags): Promise<number> {
+  const usage = 'usage: hobby fleet init --name <fleet> --host <dns name> [--tls-cert <file> --tls-key <file>] [--recovery-key-out <file>]'
+  const name = flags.name
+  const host = flags.host
+  const tlsCert = flags['tls-cert']
+  const tlsKey = flags['tls-key']
+  const keyOut = flags['recovery-key-out']
+  if (
+    positionals.length > 0 ||
+    typeof name !== 'string' ||
+    typeof host !== 'string' ||
+    (tlsCert !== undefined && typeof tlsCert !== 'string') ||
+    (tlsKey !== undefined && typeof tlsKey !== 'string') ||
+    (keyOut !== undefined && typeof keyOut !== 'string')
+  ) {
+    throw new UsageError(usage)
+  }
+  const json = flags.json === true
+  if (json && typeof keyOut !== 'string') {
+    throw new HobbyError('usage', 'with --json, give --recovery-key-out <file>', 'I never put the recovery key into JSON output, which scripts tend to log')
+  }
+  let keyFile: string | null = null
+  if (typeof keyOut === 'string') {
+    keyFile = resolvePath(io.cwd, keyOut)
+    try {
+      closeSync(openSync(keyFile, 'wx', 0o600))
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      throw new HobbyError(
+        'usage',
+        code === 'EEXIST' ? `${keyFile} already exists, and I will not write a recovery key over it` : `I cannot write the recovery key to ${keyFile}: ${String(code ?? err)}`,
+        'give --recovery-key-out a new file'
+      )
+    }
+  }
+  const key = await generateRecoveryKey()
+  let result: Awaited<ReturnType<typeof fleetInitOverSocket>>
+  try {
+    // The daemon reads the TLS files, from its own working directory.
+    result = await fleetInitOverSocket(paths.socketPath, {
+      name,
+      host,
+      ...(typeof tlsCert === 'string' ? { tlsCert: resolvePath(io.cwd, tlsCert) } : {}),
+      ...(typeof tlsKey === 'string' ? { tlsKey: resolvePath(io.cwd, tlsKey) } : {}),
+      recoveryRecipient: key.recipient,
+    })
+  } catch (err) {
+    if (keyFile !== null) rmSync(keyFile, { force: true })
+    throw err
+  }
+  if (keyFile !== null) {
+    if (result.recoveryKey.made) writeFileSync(keyFile, recoveryKeyFile(key, result.fleet.name), { mode: 0o600 })
+    else rmSync(keyFile, { force: true })
+  }
+  if (result.dns.warning !== null) io.err(`warning: ${result.dns.warning}`)
+  if (json) {
+    io.out(JSON.stringify({ ...result, recoveryKey: { ...result.recoveryKey, file: result.recoveryKey.made ? keyFile : null } }))
+    return 0
+  }
+  io.out(
+    result.resumed
+      ? `I carried on making the fleet ${result.fleet.name} from where it stopped.`
+      : `I made the two certificate authorities for the fleet ${result.fleet.name}, in ${result.ca.dir}.`
+  )
+  io.out(`  fleet CA  sha256 ${result.ca.fleet.sha256}  valid until ${result.ca.fleet.notAfter.slice(0, 10)}`)
+  io.out(`  peer CA   sha256 ${result.ca.peer.sha256}  valid until ${result.ca.peer.notAfter.slice(0, 10)}`)
+  io.out('Their keys never leave this box. Keep it safe: every node of the fleet will trust them.')
+  if (result.dns.verdict === 'here') {
+    io.out(`${result.fleet.host} points at this box (${result.dns.confirmedBy?.address}).`)
+  }
+  io.out(
+    `Headscale answers at ${result.headscale.serverUrl}, with ${result.headscale.tls === 'acme' ? 'a certificate from its built-in ACME' : 'the certificate you gave me'}.`
+  )
+  io.out(`This box is on the mesh as ${result.mesh.hostname}, at ${result.mesh.ip}.`)
+  io.out(`etcd ${result.etcd.version} is running as the only voter at ${result.etcd.endpoint}, with authentication on.`)
+  io.out(`The fleet document is at epoch ${result.fleetDocument.epoch}, signed by the fleet CA, with this box its only member.`)
+  io.out(
+    result.listener.running
+      ? `The fleet listener answers at ${result.listener.url}, to fleet certificates only.`
+      : `The fleet listener is not running: ${result.listener.reason ?? 'unknown'}.`
+  )
+  io.out('')
+  if (!result.recoveryKey.made) {
+    io.out(`The recovery key was made on an earlier run and shown then. I keep only its public half, ${result.recoveryKey.recipient}.`)
+  } else if (keyFile !== null) {
+    io.out(`I wrote the fleet's recovery key to ${keyFile}, readable by you only.`)
+    io.out('Move it off this box now and keep it with your other recovery codes, off every box in the fleet.')
+    io.out('It is the only thing that opens the authority\'s exports, so without it a lost authority cannot be replaced.')
+  } else {
+    io.out('This is the fleet\'s recovery key. I show it once and keep it nowhere:')
+    io.out('')
+    io.out(`  ${key.identity}`)
+    io.out('')
+    io.out('Write it down now and keep it with your other recovery codes, off every box in the fleet.')
+    io.out('It is the only thing that opens the authority\'s exports, so without it a lost authority cannot be replaced.')
+  }
+  return 0
+}
+
+// `hobby fleet authority export --out <file>`: the authority's state as one
+// tar encrypted to the recovery key (F7 "Losing the authority",
+// fleet/export.ts). The daemon writes the file, 0600, and refuses one that
+// exists. Only the recovery key opens it, and no box holds that.
+export async function cmdFleetAuthorityExport(io: Io, paths: Paths, positionals: string[], flags: Flags): Promise<number> {
+  const out = flags.out
+  if (positionals.length > 0 || typeof out !== 'string') {
+    throw new UsageError('usage: hobby fleet authority export --out <file>')
+  }
+  const result = await fleetExportOverSocket(paths.socketPath, { out: resolvePath(io.cwd, out) })
+  if (flags.json === true) {
+    io.out(JSON.stringify(result))
+    return 0
+  }
+  io.out(`I wrote the authority of ${result.fleet.name} to ${result.out}, ${result.bytes} bytes, encrypted to the recovery key ${result.recipient}.`)
+  io.out(`It holds the CAs, this box's certificates, the fleet document at epoch ${result.epoch}, Headscale's database and keys, tailscaled's state and an etcd snapshot.`)
+  io.out('Only the recovery key opens it. Keep a copy off this box.')
+  return 0
+}
+
+// `hobby fleet invite [--expires 1h] [--no-vote] [--identity] [--out <file>]`,
+// on the authority (F2 "Inviting", fleet/invites.ts). The token is shown
+// once, or written to a new 0600 file with --out and not shown at all. It
+// is never logged, so --json, which scripts log, needs --out and never
+// carries it.
+export async function cmdFleetInvite(io: Io, paths: Paths, positionals: string[], flags: Flags): Promise<number> {
+  const usage = 'usage: hobby fleet invite [--expires 1h] [--no-vote] [--identity] [--out <file>]'
+  const expires = flags.expires
+  const out = flags.out
+  if (positionals.length > 0 || (expires !== undefined && typeof expires !== 'string') || (out !== undefined && typeof out !== 'string')) {
+    throw new UsageError(usage)
+  }
+  const json = flags.json === true
+  if (json && typeof out !== 'string') {
+    throw new HobbyError('usage', 'with --json, give --out <file>', 'I never put a join token into JSON output, which scripts tend to log')
+  }
+  let outFile: string | null = null
+  if (typeof out === 'string') {
+    outFile = resolvePath(io.cwd, out)
+    try {
+      closeSync(openSync(outFile, 'wx', 0o600))
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      throw new HobbyError(
+        'usage',
+        code === 'EEXIST' ? `${outFile} already exists, and I will not write a join token over it` : `I cannot write the join token to ${outFile}: ${String(code ?? err)}`,
+        'give --out a new file'
+      )
+    }
+  }
+  let result: Awaited<ReturnType<typeof fleetInviteOverSocket>>
+  try {
+    result = await fleetInviteOverSocket(paths.socketPath, {
+      ...(typeof expires === 'string' ? { expires } : {}),
+      ...(flags['no-vote'] === true ? { noVote: true } : {}),
+      ...(flags.identity === true ? { identity: true } : {}),
+    })
+  } catch (err) {
+    if (outFile !== null) rmSync(outFile, { force: true })
+    throw err
+  }
+  if (outFile !== null) writeFileSync(outFile, `${result.token}\n`, { mode: 0o600 })
+  if (json) {
+    io.out(JSON.stringify({ invite: result.invite, fleet: result.fleet, tokenFile: outFile }))
+    return 0
+  }
+  const until = result.invite.expiresAt.replace('T', ' ').slice(0, 16)
+  if (outFile !== null) {
+    io.out(`I wrote an invite to the fleet ${result.fleet.name} to ${outFile}, readable by you only. It works once, until ${until} UTC.`)
+  } else {
+    io.out(`This is an invite to the fleet ${result.fleet.name}. It works once, until ${until} UTC, and I show it only now:`)
+    io.out('')
+    io.out(`  ${result.token}`)
+    io.out('')
+  }
+  io.out('Move it to the new box as a file, never through a chat, and run there:')
+  io.out('  hobby fleet join --token-file <file> [--name <label>]')
+  if (result.invite.identity) io.out('It lets a box that has an Organization join as the fleet\'s identity node.')
+  return 0
+}
+
+// `hobby fleet join --token-file <file> [--name <label>] [--replace-tailnet]`,
+// or `hobby fleet join --resume`, on a data node installed with
+// `install.sh --fleet` (F2 "Joining", fleet/join.ts). The CLI reads the
+// token file; the daemon does the rest.
+export async function cmdFleetJoin(io: Io, paths: Paths, positionals: string[], flags: Flags): Promise<number> {
+  const usage = 'usage: hobby fleet join --token-file <file> [--name <label>] [--replace-tailnet]\n       hobby fleet join --resume'
+  const tokenFile = flags['token-file']
+  const label = flags.name
+  const resume = flags.resume === true
+  if (
+    positionals.length > 0 ||
+    (tokenFile !== undefined && typeof tokenFile !== 'string') ||
+    (label !== undefined && typeof label !== 'string') ||
+    resume === (typeof tokenFile === 'string') ||
+    (resume && label !== undefined)
+  ) {
+    throw new UsageError(usage)
+  }
+  const replaceTailnet = flags['replace-tailnet'] === true
+  let input: Parameters<typeof fleetJoinOverSocket>[1]
+  if (typeof tokenFile === 'string') {
+    let token: string
+    try {
+      token = readFileSync(resolvePath(io.cwd, tokenFile), 'utf8').trim()
+    } catch (err) {
+      throw new HobbyError('usage', `I cannot read the join token from ${tokenFile}: ${(err as NodeJS.ErrnoException).code ?? String(err)}`)
+    }
+    input = { token, ...(typeof label === 'string' ? { label } : {}), ...(replaceTailnet ? { replaceTailnet } : {}) }
+  } else {
+    input = { resume: true, ...(replaceTailnet ? { replaceTailnet } : {}) }
+  }
+  const result = await fleetJoinOverSocket(paths.socketPath, input)
+  if (flags.json === true) {
+    io.out(JSON.stringify(result))
+    return 0
+  }
+  io.out(
+    result.resumed
+      ? `I carried on and finished joining this box to the fleet ${result.fleet.name}.`
+      : `This box is now a member of the fleet ${result.fleet.name}, as ${result.node.label}.`
+  )
+  io.out(`  node id    ${result.node.id}`)
+  io.out(`  mesh       ${result.node.meshIp}`)
+  io.out(`  authority  ${result.authority.listener}`)
+  io.out(`The fleet document is at epoch ${result.fleetDocument.epoch}, with ${result.fleetDocument.members.length} members. This box holds its own certificates from the fleet's CA.`)
+  io.out('It does not vote in the index yet, and its projects are not in the index yet: both come in later phases.')
   return 0
 }
 

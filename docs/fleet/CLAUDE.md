@@ -1,0 +1,143 @@
+# `docs/fleet/` several boxes, one fleet
+
+**Status:** ACCEPTED for `staging` on 2026-12-15 (PR #236 onward). F1 is built, in three slices, and F2's invites and joins.
+
+- **F1a** (2026-12-15): the fleet CA and the peer CA, issuing every leaf
+  certificate in F1's table, signing from a request, and the peer revocation
+  list in DER (`packages/cli/src/daemon/fleet/ca.ts`, `ca-store.ts`).
+- **F1b** (2026-12-15): the authority's helpers as system services, and
+  `hobby fleet init` carrying on past the CAs. `install.sh --fleet-authority`
+  and `--fleet` install pinned, checksum-verified Headscale, etcd and
+  tailscale (`packages/cli/src/daemon/fleet/releases.ts`,
+  `scripts/fleet-install.sh` `fleet_install`) and write `hobby-etcd.service`
+  or `sh.hobbyist.etcd.plist` and, on the authority, a `hobby.service` with no
+  docker (`service-files.ts`). `initFleet` (`init.ts`) then writes
+  Headscale's config and restarts it, joins the mesh with a pre-auth key,
+  issues the authority's certificates for its mesh IP, writes
+  `etcd.conf.yml` (`etcd-config.ts` `renderEtcdConfig`), starts etcd as the
+  only voter, and makes the `root` and `authority` users through the `etcd3`
+  client (`index-client.ts` `openIndexAdmin`). Every service is reached
+  through `FleetSystem` (`system.ts`) and restarted through a
+  `ServiceManager` (`services.ts`), never supervised by the daemon. A failed
+  step is recorded in `fleet/authority/fleet.json`, and running init again
+  with the same name and host carries on from it. Checked end to end in
+  Docker by `scripts/fleet-f0/70-authority-in-docker.sh`.
+
+- **F1c** (2026-12-15): the rest of F1. `hobby fleet init` checks the
+  name with a warning only (`dns-check.ts` `checkDns`), publishes the first
+  fleet document at `/hobby/v1/fleet`, epoch 1 with the authority its only
+  member, a JWT signed EdDSA by the fleet CA with jose and verified by
+  `document.ts` `verifyFleetDocument`, and kept at `fleet/document.json`.
+  The CLI makes the recovery key with age-encryption, prints it once (or
+  writes it to `--recovery-key-out`) and sends the daemon only the public
+  half (`recovery.ts`). `hobby fleet authority export --out <file>`
+  (`export.ts` `exportAuthority`) writes an age-encrypted tar of the CA keys,
+  certificates, the fleet document, Headscale's database (`VACUUM INTO`) and
+  keys, Tailscale's state and an `etcdctl snapshot save`. With
+  `HOBBY_FLEET_ROLE=authority` the daemon starts without its data plane
+  (`server.ts` `startDataPlane` skipped), refuses projects, and serves the
+  fleet listener on the mesh IP, port 7438 (`listener.ts`), over the proxy's
+  TLS terminator with client certificates checked against the fleet
+  document after the handshake. The authority renews its own certificates
+  60 days before expiry, hourly, the listener's with no restart
+  (`renewal.ts`). Tailscale above the newest tested version now warns
+  instead of refusing. Checked in Docker by `70-authority-in-docker.sh`, and
+  the libraries in a compiled Bun 1.3.14 binary by `65-f1c-in-bun.sh`.
+
+- **F2** (2026-12-15): invites and joins. `hobby fleet invite` on the
+  authority (`invites.ts` `createInvite`) makes a single-use Headscale
+  pre-auth key that expires with the invite, keeps the invite secret's
+  SHA-256 in `fleet/authority/invites.json` (open, claimed, joined or
+  refused) and prints the join token once (`token.ts`), or writes it to a
+  0600 file with `--out`. `hobby fleet join --token-file <file>` on a box
+  installed with `install.sh --fleet` (`join.ts` `joinFleet`) refuses a box
+  in a fleet, the authority, one with an Organization or on another tailnet
+  (`--replace-tailnet` logs it out), makes P-256 keys and signing requests,
+  runs `tailscale up` with the key, and calls the join endpoint on the
+  authority's fleet listener, the one route with no client certificate
+  (`listener.ts` `authorityRoutes`), after checking the listener chains to
+  the CA in the token, names its mesh IP and is `authority`
+  (`fleet-client.ts`). The authority (`invites.ts` `claimJoin`) binds the
+  invite to the box that spent its key (the caller's mesh address in
+  Headscale), lists every reason it refuses, signs the certificates with
+  `signRequest` for a new `node-<uuid>` and the mesh IP, makes the node's
+  etcd user and role, and publishes the next fleet document with the node
+  as a non-voter. The node checks all of it against the pinned CA, keeps
+  it, and confirms with its new client certificate. Each step is recorded in
+  `fleet/join.json`, and `--resume` carries on; a refused join is undone on
+  the box. Every minute the authority takes off the mesh nodes that joined
+  nothing (`sweepMeshNodes`). Checked in two Docker containers by
+  `scripts/fleet-f0/75-join-in-docker.sh`.
+
+Not built: restore and `fetch-export`, the hourly export and its push to
+data nodes, renewal for any node but the authority (`POST
+/v1/fleet/certificates/renew`), a data node's own fleet listener (F5),
+`hobby fleet status`, a box with an Organization joining as the identity
+node (needs ADR 0026 Phase E), voters beyond the authority (F3), the index
+(F4: the fleet stamp, liveness keys and a joined box's projects) and
+everything after. Headscale's ACME is written into its config but has not
+been run against a public name (F0 item 7).
+
+What building F1 found for the spec (etcd's CRL flag, the node id name on
+the etcd server certificate, Tailscale's tarball, etcd as root, the
+Tailscale version policy, the DNS check and more) is recorded in the spec's
+"Amendment, 2026-12-15", and what building F2 found (the CA in the token,
+Bun's TLS client, the invite bound to the box, the `joined` state and more)
+in its "Building F2" items.
+
+ADR 0024
+(`docs/decisions/0024-a-fleet-of-whole-boxes-joined-by-a-mesh-and-a-shared-index.md`)
+argues for the folder and was accepted for `staging` on 2026-12-15. The design is
+`specs/2026-11-23-mesh-and-membership-design.md`, and the evidence it rests on
+is `research/2026-11-23-mesh-and-membership-prior-art.md`.
+
+| File | What |
+|---|---|
+| `specs/2026-11-23-mesh-and-membership-design.md` | The design, including the F0 gate |
+| `research/2026-11-23-mesh-and-membership-prior-art.md` | Prior art and the evidence behind the choices, and the tools chosen on 2026-12-15 |
+| `research/2026-12-09-f0-local-results.md` | F0 checks run locally in Docker, per claim, with what the spec must change. Scripts in `scripts/fleet-f0/` |
+| `research/2026-12-14-f0-footprint-real-box.md` | F0 item 1 on a real 1 GB VPS: resident memory, CPU and disk writes of etcd, Tailscale and Headscale over an hour |
+| `research/2026-12-15-x509-in-bun.md` | The F1a certificate code (`@peculiar/x509`) in a compiled Bun binary, checked with openssl and real etcd. Script `scripts/fleet-f0/60-x509-in-bun.sh`. F1c's libraries (jose, age-encryption, bun:sqlite, the listener's TLS) are checked the same way by `scripts/fleet-f0/65-f1c-in-bun.sh` |
+
+## The one thing this capability is for
+
+**Letting whole Hobbyist boxes find each other and agree on who owns what.**
+A small authority box that runs the mesh coordinator (Headscale) and signs
+node certificates, a private network between the boxes (the Tailscale
+client), and a small shared index (etcd) holding which node owns each
+project, the node list and fleet-wide names. Every node stays a complete Hobbyist, and the index
+holds pointers, never data.
+
+**Use the tool, not a rebuild** (ADR 0024 decision 12). Headscale, etcd and
+`tailscaled` run as system services (systemd, launchd), not as children of
+the daemon. Certificates and revocation lists come from `@peculiar/x509`,
+signed documents and assertions are JWTs from `jose`, and exports are tars
+encrypted with `age-encryption`. The reasons and the rejected tools (step-ca,
+Vault, restic) are in the research doc's "Tools, 2026-12-15" section.
+
+## What belongs here
+
+- The authority: creating a fleet, invites, signing, export and restore.
+- The mesh: joins, `tailscaled` bring-up, Headscale.
+- Membership: etcd, voters, permissions, leases, recovery.
+- The index: its keys, the term, reconcile.
+- The fleet listener, assertions from the identity node, and forwarding a
+  change to the owning node.
+
+## What does not belong here
+
+- **Replicating Postgres, standbys, read copies, failover.** That is the
+  multi-node Postgres design, ADR 0023 (PROPOSED 2026-12-09), filed at
+  `docs/engine/specs/2026-12-09-multi-node-postgres-design.md`. It runs Patroni
+  with this folder's etcd as its store, under `/hobby/v1/patroni/`, and
+  lists the changes it needs from ADR 0024 in its section "Changes to ADR
+  0024".
+- **Getting public traffic to a live node:** DNS, floating IPs, Caddy
+  upstreams on other nodes. That is the front door, filed under `proxy/`.
+- **Placement logic.** The operator places and Hobby obeys (ADR 0024 decision
+  6). A scheduler proposal needs its own ADR first.
+- **Accounts, roles and sign-in.** ADR 0026 decides them, in `docs/identity/`.
+  This folder only says how one node asks the identity node about a person
+  and what the owner node does with the assertion it gets back. Deciding and
+  signing the assertion is the identity work (Phase G of ADR 0026's plan),
+  and identity data never goes into the index.

@@ -55,6 +55,10 @@ import {
   cmdWake,
   errorEnvelope,
   NotBuiltError,
+  cmdFleetInit,
+  cmdFleetInvite,
+  cmdFleetJoin,
+  cmdFleetAuthorityExport,
   UsageError,
   type Ctx,
   type Flags,
@@ -233,6 +237,13 @@ const USAGE: ReadonlyArray<readonly [verb: string, usage: string, what: string]>
   ['create', 'hobby create <kind> <name> --project <p>', 'a resource with no code yet'],
   ['create', 'hobby create project <name>', 'the same as hobby new <name>, flags included'],
   ['create', 'hobby create org [name]', 'an organization for this box, with you as its first admin'],
+  ['fleet', 'hobby fleet init --name <fleet> --host <dns name> [--tls-cert <f> --tls-key <f>]', "make this box a fleet's authority, and show its recovery key once"],
+  ['fleet', 'hobby fleet init ... --recovery-key-out <file>', 'the same, writing the recovery key to a new 0600 file instead'],
+  ['fleet', 'hobby fleet authority export --out <file>', "the authority's state, encrypted to the recovery key"],
+  ['fleet', 'hobby fleet invite [--expires 1h] [--no-vote] [--identity]', 'on the authority: an invite for one box, shown once'],
+  ['fleet', 'hobby fleet invite ... --out <file>', 'the same, writing the join token to a new 0600 file instead'],
+  ['fleet', 'hobby fleet join --token-file <file> [--name <label>] [--replace-tailnet]', "join this box to the fleet the token is from"],
+  ['fleet', 'hobby fleet join --resume', 'carry on with a join that stopped'],
   ['env', 'hobby env set <target> K=V...', 'set variables on an app or worker, applied on its next wake'],
   ['env', 'hobby env set <target> --env-file <f>', 'the same, from a dotenv file'],
   ['env', 'hobby env ls <target>', 'its variable names (never the values)'],
@@ -594,6 +605,39 @@ export async function run(argv: string[], io: Io, deps: Partial<RunDeps> = {}): 
         )
       }
       return await cmdCreateOrg(io, paths, positionals, flags)
+    }
+    // `hobby fleet init`, `invite`, `join` and `authority export`, before
+    // the Api is built, for the reason `create org` is: they mint, copy or
+    // take in the fleet's keys on this box and go to the unix socket whatever
+    // else is configured. The other fleet verbs in the spec are not stubbed
+    // until they are designed into the CLI.
+    if (cmd === 'fleet') {
+      const fleetUsage =
+        'usage: hobby fleet init --name <fleet> --host <dns name> [--tls-cert <file> --tls-key <file>] [--recovery-key-out <file>]\n' +
+        '       hobby fleet invite [--expires 1h] [--no-vote] [--identity] [--out <file>]\n' +
+        '       hobby fleet join --token-file <file> [--name <label>] [--replace-tailnet]\n' +
+        '       hobby fleet join --resume\n' +
+        '       hobby fleet authority export --out <file>'
+      const { positionals, flags } = parseArgs(rest, {
+        bool: ['json', 'no-vote', 'identity', 'resume', 'replace-tailnet'],
+        value: ['name', 'host', 'tls-cert', 'tls-key', 'recovery-key-out', 'out', 'expires', 'token-file'],
+      })
+      const verb = positionals[0] === 'authority' && positionals[1] === 'export' ? 'authority export' : positionals[0]
+      if (verb !== 'init' && verb !== 'invite' && verb !== 'join' && verb !== 'authority export') {
+        throw new UsageError(fleetUsage)
+      }
+      const elsewhere = activeRemote(paths, io.env)
+      if (elsewhere !== null) {
+        throw new HobbyError(
+          'usage',
+          `hobby fleet ${verb} is run on that box itself, and this machine is logged in to ${elsewhere.url}`,
+          `run \`hobby fleet ${verb}\` in a shell on that box`
+        )
+      }
+      if (verb === 'authority export') return await cmdFleetAuthorityExport(io, paths, positionals.slice(2), flags)
+      if (verb === 'invite') return await cmdFleetInvite(io, paths, positionals.slice(1), flags)
+      if (verb === 'join') return await cmdFleetJoin(io, paths, positionals.slice(1), flags)
+      return await cmdFleetInit(io, paths, positionals.slice(1), flags)
     }
     if (cmd === 'login') {
       const { positionals, flags } = parseArgs(rest, { bool: ['json'], value: ['name'] })

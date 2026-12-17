@@ -339,3 +339,30 @@ short:
 
 Covered by `packages/cli/test/restart-wait.test.ts`. Not run against real
 Docker.
+
+## Amendment, 2026-12-09: multi-node Postgres is PROPOSED here (ADR 0023)
+
+"Multi-node anything. One host." in the out-of-scope list above is reopened
+for one thing only, by ADR 0023
+(`docs/decisions/0023-multi-node-postgres-with-patroni-on-the-fleet-index.md`,
+rewritten on 2026-12-14 around Patroni, ACCEPTED for `staging` on 2026-12-15, not built): a project's
+Postgres with an operator-placed standby and read replicas on other nodes of
+an ADR 0024 fleet, with Patroni deciding which copy is primary.
+`docs/fleet/CLAUDE.md` sends that design here, since it is about where a
+Postgres runs and how its data directory is kept, not about membership.
+
+| File | What |
+|---|---|
+| `specs/2026-12-09-multi-node-postgres-design.md` | The design, with the H0 gate. Nothing in it is built |
+| `research/2026-12-09-failover-tools-for-the-fleet.md` | Why Patroni, its facts checked against its docs and source, and the local checks of 2026-12-14 (script in `scripts/ha-h0/`) |
+| `research/2026-11-18-ha-prior-art.md` | How Neon, Supabase, Xata and the standard tools stay up. Filed from the #225 draft branch, unchanged |
+
+**One exception to the non-negotiable, for replicated copies only.** Postgres
+stays unmodified: its binaries are the image's own. But a replicated copy runs
+an image built from the resource's own image with Patroni added (from PGDG on
+Debian images, from pinned PyPI packages on Alpine ones), because Patroni must
+be the parent of the Postgres it manages, and it owns that copy's start, stop
+and configuration. Every data directory stays a plain PGDATA: Patroni's
+configuration lives outside it, and the stock image starts a data directory
+Patroni ran (checked locally on 2026-12-14). Everything else in this file
+still holds for every project that is not replicated.

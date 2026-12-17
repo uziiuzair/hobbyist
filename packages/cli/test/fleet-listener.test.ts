@@ -1,0 +1,287 @@
+// The fleet listener (ADR 0024; F5 "The fleet listener"), authority mode
+// (F1, HOBBY_FLEET_ROLE=authority) and the authority's own certificate
+// renewal (F1 "Renewal"). The listener is real, on 127.0.0.1 standing in
+// for the mesh address, with certificates from the fleet's own CA code;
+// everything outside the daemon is a fake (fleet-fakes.ts).
+
+import 'reflect-metadata'
+import assert from 'node:assert/strict'
+import { request as httpRequest } from 'node:http'
+import { request } from 'node:https'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { resolveConfig } from '@hobby.sh/core'
+import { run, type Io } from '../src/cli/main.js'
+import type { DaemonContext } from '../src/daemon/context.js'
+import { startDaemon } from '../src/daemon/server.js'
+import { certPaths } from '../src/daemon/fleet/authority.js'
+import { caFiles } from '../src/daemon/fleet/ca-store.js'
+import { certificateToPem, createCa, generateLeafKeys, issueCertificate, parseCertificate, privateKeyToPem } from '../src/daemon/fleet/ca.js'
+import { certificateFingerprint, readLocalFleetDocument, type FleetDocument } from '../src/daemon/fleet/document.js'
+import { fleetLayout } from '../src/daemon/fleet/etcd-config.js'
+import { identifyCaller, startFleetListenerManager, type FleetListenerManager } from '../src/daemon/fleet/listener.js'
+import { isDueForRenewal, renewAuthorityCertificates } from '../src/daemon/fleet/renewal.js'
+import { fakeFleet, type FakeFleet } from './fleet-fakes.js'
+import { buildContext, withSocketDaemon } from './identity-helpers.js'
+
+async function hobby(argv: string[], env: NodeJS.ProcessEnv): Promise<{ code: number; out: string[]; err: string[] }> {
+  const out: string[] = []
+  const err: string[] = []
+  const io: Io = { out: (s) => out.push(s), err: (s) => err.push(s), env, cwd: mkdtempSync(join(tmpdir(), 'hobby-fl-')), isTTY: false, readLine: async () => '' }
+  return { code: await run(argv, io), out, err }
+}
+
+interface Pem {
+  cert: string
+  key: string
+}
+
+// An authority made by `hobby fleet init` against fakes, on 127.0.0.1, with
+// its listener manager started on a free port before init, as startDaemon
+// starts it in authority mode.
+async function withAuthority(fn: (ctx: DaemonContext, manager: FleetListenerManager, fake: FakeFleet, url: string) => Promise<void>): Promise<void> {
+  const fake = fakeFleet()
+  fake.state.meshIp = '127.0.0.1'
+  fake.state.dns.local = ['127.0.0.1']
+  fake.state.dns.resolved = ['127.0.0.1']
+  await withSocketDaemon(async (env, ctx) => {
+    ctx.fleetSystem = fake.system
+    const manager = startFleetListenerManager(ctx, { port: 0 })
+    ctx.fleetListener = manager
+    try {
+      const keyFile = join(mkdtempSync(join(tmpdir(), 'hobby-fl-key-')), 'k')
+      const init = await hobby(['fleet', 'init', '--name', 'acme', '--host', 'auth.acme.test', '--recovery-key-out', keyFile, '--json'], env)
+      assert.equal(init.code, 0, init.err.join('\n'))
+      const listener = JSON.parse(init.out.join('')).listener
+      assert.equal(listener.running, true, JSON.stringify(listener))
+      await fn(ctx, manager, fake, listener.url)
+    } finally {
+      await manager.close()
+    }
+  })
+}
+
+function files(ctx: DaemonContext, name: string): Pem {
+  const p = certPaths(fleetLayout(ctx.paths.fleetDir), name)
+  return { cert: readFileSync(p.cert, 'utf8'), key: readFileSync(p.key, 'utf8') }
+}
+
+function fleetCaPem(ctx: DaemonContext): string {
+  return readFileSync(caFiles(ctx.paths.fleetCaDir, 'fleet').certificate, 'utf8')
+}
+
+async function call(ctx: DaemonContext, url: string, client: Pem | null, path = '/v1/fleet/health'): Promise<{ status: number; body: any; serverSerial: string }> {
+  const target = new URL(path, url)
+  return new Promise((resolve, reject) => {
+    const req = request(
+      {
+        host: target.hostname,
+        port: target.port,
+        path: target.pathname,
+        method: 'GET',
+        ca: fleetCaPem(ctx),
+        agent: false,
+        ...(client === null ? {} : { cert: client.cert, key: client.key }),
+      },
+      (res) => {
+        let text = ''
+        res.on('data', (chunk) => (text += chunk))
+        res.on('end', () => {
+          const serial = (res.socket as import('node:tls').TLSSocket).getPeerCertificate?.()?.serialNumber ?? ''
+          resolve({ status: res.statusCode ?? 0, body: JSON.parse(text), serverSerial: String(serial).toLowerCase() })
+        })
+      }
+    )
+    req.on('error', reject)
+    req.end()
+  })
+}
+
+test('the listener answers the authority\'s client certificate, and refuses every other certificate after the handshake', async () => {
+  await withAuthority(async (ctx, _manager, _fake, url) => {
+    assert.match(url, /^https:\/\/127\.0\.0\.1:\d+$/)
+    const ok = await call(ctx, url, files(ctx, 'node-client'))
+    assert.equal(ok.status, 200, JSON.stringify(ok.body))
+    assert.equal(ok.body.ok, true)
+    assert.equal(ok.body.node, 'authority')
+    assert.equal(ok.body.caller, 'authority')
+    assert.equal(ok.body.epoch, 1)
+
+    const members = await call(ctx, url, files(ctx, 'node-client'), '/v1/fleet/members')
+    assert.equal(members.status, 200)
+    assert.deepEqual(members.body.members, [{ id: 'authority', label: 'authority', meshAddress: '127.0.0.1', role: 'authority' }])
+    assert.equal(members.body.document.split('.').length, 3)
+
+    const none = await call(ctx, url, null)
+    assert.equal(none.status, 401)
+    assert.equal(none.body.error.code, 'unauthenticated')
+
+    // root: from the fleet CA, client usage, but no member's certificate.
+    const root = await call(ctx, url, files(ctx, 'root'))
+    assert.equal(root.status, 403)
+    assert.match(root.body.error.message, /not listed for any member/)
+
+    // The listener certificate is serverAuth only: refused by its usage.
+    const listener = await call(ctx, url, files(ctx, 'listener'))
+    assert.equal(listener.status, 403)
+    assert.match(listener.body.error.message, /not a client certificate from this fleet's CA/)
+
+    // The etcd server certificate carries clientAuth and the authority's
+    // name, but its fingerprint is not in the document.
+    const server = await call(ctx, url, files(ctx, 'etcd-server'))
+    assert.equal(server.status, 403)
+
+    // A node-client certificate for `authority` from another CA.
+    const other = await createCa('fleet', 'acme')
+    const keys = await generateLeafKeys()
+    const forged = await issueCertificate(other, { profile: 'node-client', nodeId: 'authority' }, keys.publicKey)
+    const stranger = await call(ctx, url, { cert: certificateToPem(forged), key: await privateKeyToPem(keys.privateKey) })
+    assert.equal(stranger.status, 403)
+
+    // Unknown routes are 404, but only once the caller is known.
+    assert.equal((await call(ctx, url, files(ctx, 'node-client'), '/v1/fleet/nope')).status, 404)
+    assert.equal((await call(ctx, url, null, '/v1/fleet/nope')).status, 401)
+  })
+})
+
+test('identifyCaller: revoked, unlisted, wrong name and unverified certificates', async () => {
+  const ca = await createCa('fleet', 'acme')
+  const keys = await generateLeafKeys()
+  const cert = await issueCertificate(ca, { profile: 'node-client', nodeId: 'authority' }, keys.publicKey)
+  const der = new Uint8Array(cert.rawData)
+  const fp = certificateFingerprint(der)
+  const doc: FleetDocument = {
+    epoch: 1,
+    authorityGeneration: 1,
+    fleetId: 'f',
+    name: 'acme',
+    authorityHost: 'auth.acme.test',
+    protocol: 1,
+    etcdClusterId: '7',
+    members: [{ id: 'authority', label: 'authority', meshAddress: '100.64.0.1', role: 'authority', certFingerprints: [fp], joinedAt: 'x' }],
+    revoked: [],
+    identity: null,
+  }
+  const peer = { der, authorized: true, error: null }
+  assert.deepEqual(identifyCaller(peer, doc), { ok: true, caller: { node: 'authority', role: 'authority', fingerprint: fp } })
+  assert.equal(identifyCaller({ ...peer, authorized: false, error: 'CERT_HAS_EXPIRED' }, doc).ok, false)
+  assert.match(JSON.stringify(identifyCaller({ ...peer, authorized: false, error: 'CERT_HAS_EXPIRED' }, doc)), /CERT_HAS_EXPIRED/)
+  assert.match(JSON.stringify(identifyCaller(peer, { ...doc, revoked: [{ fingerprint: fp, notAfter: 'x' }] })), /revoked/)
+  const node = 'node-6f1c3c1e-2b8f-4a55-9d1e-0c8a4f1e2b3d'
+  const renamed = { ...doc, members: [{ ...doc.members[0]!, role: 'authority' as const, id: node }] }
+  assert.match(JSON.stringify(identifyCaller(peer, renamed)), /names authority, and the fleet document lists it for node-/)
+  assert.deepEqual(identifyCaller({ der: null, authorized: false, error: null }, doc), {
+    ok: false,
+    status: 401,
+    message: 'the fleet listener takes requests with a fleet client certificate only',
+  })
+})
+
+test('a renewed listener certificate serves new connections with no restart', async () => {
+  await withAuthority(async (ctx, _manager, _fake, url) => {
+    const before = await call(ctx, url, files(ctx, 'node-client'))
+    const layout = fleetLayout(ctx.paths.fleetDir)
+    const oldSerial = parseCertificate(files(ctx, 'listener').cert).serialNumber.toLowerCase()
+    assert.equal(before.serverSerial.replace(/^0+/, ''), oldSerial.replace(/^0+/, ''))
+    // A year on, the check renews everything, the listener included.
+    const result = await renewAuthorityCertificates(ctx, ctx.fleetSystem!, new Date(Date.now() + 320 * 86_400_000))
+    assert.deepEqual(result.renewed.sort(), ['etcd-peer', 'etcd-server', 'listener', 'node-client', 'root'])
+    const newSerial = parseCertificate(readFileSync(certPaths(layout, 'listener').cert, 'utf8')).serialNumber.toLowerCase()
+    assert.notEqual(newSerial, oldSerial)
+    // The new client certificate is the member's now, and the old one is not.
+    const after = await call(ctx, url, files(ctx, 'node-client'))
+    assert.equal(after.status, 200, JSON.stringify(after.body))
+    assert.equal(after.serverSerial.replace(/^0+/, ''), newSerial.replace(/^0+/, ''))
+  })
+})
+
+test('renewal: 60 days before expiry, the client certificate through two fleet documents, and waiting for the index', async () => {
+  const now = new Date('2026-12-15T00:00:00Z')
+  assert.equal(isDueForRenewal(new Date('2027-02-13T00:00:00Z'), now), true)
+  assert.equal(isDueForRenewal(new Date('2027-02-13T00:00:01Z'), now), false)
+  await withAuthority(async (ctx, _manager, fake) => {
+    const layout = fleetLayout(ctx.paths.fleetDir)
+    const opts = { fleetCa: fleetCaPem(ctx), fleetId: JSON.parse(readFileSync(layout.authorityRecord, 'utf8')).fleetId as string }
+    // Nothing is due today.
+    assert.deepEqual(await renewAuthorityCertificates(ctx, ctx.fleetSystem!), { renewed: [], deferred: [], reason: null })
+    const oldClient = certificateFingerprint(files(ctx, 'node-client').cert)
+    const later = new Date(Date.now() + 320 * 86_400_000)
+
+    // The index refuses: every certificate but the client one is renewed,
+    // and the document is untouched.
+    fake.failAt.add('index.putKey:/hobby/v1/fleet')
+    const first = await renewAuthorityCertificates(ctx, ctx.fleetSystem!, later)
+    assert.deepEqual(first.deferred, ['node-client'])
+    assert.deepEqual(first.renewed.sort(), ['etcd-peer', 'etcd-server', 'listener', 'root'])
+    assert.equal(certificateFingerprint(files(ctx, 'node-client').cert), oldClient)
+    // The document was kept locally before etcd refused it, which is fine:
+    // it lists the old certificate beside a new one that was never written.
+
+    fake.failAt.clear()
+    const second = await renewAuthorityCertificates(ctx, ctx.fleetSystem!, later)
+    // Everything is due again here (the clock issues, `later` decides), and
+    // the client certificate goes through this time.
+    assert.ok(second.renewed.includes('node-client'), JSON.stringify(second))
+    assert.deepEqual(second.deferred, [])
+    const newClient = certificateFingerprint(files(ctx, 'node-client').cert)
+    assert.notEqual(newClient, oldClient)
+    const doc = await readLocalFleetDocument(layout.document, opts)
+    assert.deepEqual(doc?.document.members[0]?.certFingerprints, [newClient])
+    assert.equal(fake.state.etcd.kv.get('/hobby/v1/fleet'), doc?.jwt)
+  })
+})
+
+test('authority mode: no data plane, no Docker, no TCP API, and new projects are refused', async () => {
+  const ctx = buildContext(mkdtempSync(join(tmpdir(), 'hb-')))
+  ctx.config = { ...ctx.config, fleetRole: 'authority', fleetPort: 0 }
+  const touched: string[] = []
+  ctx.runtime = new Proxy(ctx.runtime, {
+    get(target, prop, receiver) {
+      const value = Reflect.get(target, prop, receiver)
+      if (typeof value !== 'function') return value
+      return (...args: unknown[]) => {
+        touched.push(String(prop))
+        return (value as (...a: unknown[]) => unknown).apply(target, args)
+      }
+    },
+  })
+  const daemon = await startDaemon(ctx, { socketPath: ctx.paths.socketPath, apiPort: 0 })
+  try {
+    assert.ok(ctx.fleetListener !== undefined)
+    assert.equal(ctx.fleetListener?.state().running, false)
+    assert.match(ctx.fleetListener?.state().reason ?? '', /not a finished fleet authority yet/)
+    const health = await socketCall(ctx.paths.socketPath, 'GET', '/v1/health')
+    assert.equal(health.status, 200)
+    const created = await socketCall(ctx.paths.socketPath, 'POST', '/v1/projects', { name: 'shop' })
+    assert.equal(created.status, 409)
+    assert.match(created.body.error.message, /an authority holds no projects/)
+    assert.equal((await socketCall(ctx.paths.socketPath, 'GET', '/v1/projects')).status, 200)
+    assert.deepEqual(touched, [])
+  } finally {
+    await daemon.close()
+  }
+})
+
+test('HOBBY_FLEET_ROLE: authority or unset, and nothing else', () => {
+  assert.equal(resolveConfig({ env: { HOBBY_FLEET_ROLE: 'authority' }, cwd: tmpdir() }).fleetRole, 'authority')
+  assert.equal(resolveConfig({ env: { HOBBY_FLEET_ROLE: '' }, cwd: tmpdir() }).fleetRole, undefined)
+  assert.equal(resolveConfig({ env: {}, cwd: tmpdir() }).fleetRole, undefined)
+  assert.throws(() => resolveConfig({ env: { HOBBY_FLEET_ROLE: 'authorty' }, cwd: tmpdir() }), /HOBBY_FLEET_ROLE must be "authority"/)
+  assert.equal(resolveConfig({ env: { HOBBY_FLEET_PORT: '7500' }, cwd: tmpdir() }).fleetPort, 7500)
+})
+
+function socketCall(socketPath: string, method: string, path: string, body?: unknown): Promise<{ status: number; body: any }> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({ socketPath, method, path, headers: { 'content-type': 'application/json' } }, (res) => {
+      let text = ''
+      res.on('data', (c) => (text += c))
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, body: JSON.parse(text) }))
+    })
+    req.on('error', reject)
+    req.end(body === undefined ? undefined : JSON.stringify(body))
+  })
+}
+
