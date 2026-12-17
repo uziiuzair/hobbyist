@@ -58,6 +58,8 @@ import {
   cmdFleetInit,
   cmdFleetInvite,
   cmdFleetJoin,
+  cmdFleetStatus,
+  cmdFleetVoters,
   cmdFleetAuthorityExport,
   UsageError,
   type Ctx,
@@ -244,6 +246,10 @@ const USAGE: ReadonlyArray<readonly [verb: string, usage: string, what: string]>
   ['fleet', 'hobby fleet invite ... --out <file>', 'the same, writing the join token to a new 0600 file instead'],
   ['fleet', 'hobby fleet join --token-file <file> [--name <label>] [--replace-tailnet]', "join this box to the fleet the token is from"],
   ['fleet', 'hobby fleet join --resume', 'carry on with a join that stopped'],
+  ['fleet', 'hobby fleet status', 'the members, who votes in the index, and why a node does not'],
+  ['fleet', 'hobby fleet voters promote', 'on the authority: promote two qualifying nodes to voters now'],
+  ['fleet', 'hobby fleet voters demote <node>', 'on the authority: stop a node voting, keeping an odd count'],
+  ['fleet', 'hobby fleet voters allow <node>', 'on the authority: let a demoted node vote again'],
   ['env', 'hobby env set <target> K=V...', 'set variables on an app or worker, applied on its next wake'],
   ['env', 'hobby env set <target> --env-file <f>', 'the same, from a dotenv file'],
   ['env', 'hobby env ls <target>', 'its variable names (never the values)'],
@@ -606,7 +612,8 @@ export async function run(argv: string[], io: Io, deps: Partial<RunDeps> = {}): 
       }
       return await cmdCreateOrg(io, paths, positionals, flags)
     }
-    // `hobby fleet init`, `invite`, `join` and `authority export`, before
+    // `hobby fleet init`, `invite`, `join`, `authority export`, `status`
+    // and `voters`, before
     // the Api is built, for the reason `create org` is: they mint, copy or
     // take in the fleet's keys on this box and go to the unix socket whatever
     // else is configured. The other fleet verbs in the spec are not stubbed
@@ -617,13 +624,15 @@ export async function run(argv: string[], io: Io, deps: Partial<RunDeps> = {}): 
         '       hobby fleet invite [--expires 1h] [--no-vote] [--identity] [--out <file>]\n' +
         '       hobby fleet join --token-file <file> [--name <label>] [--replace-tailnet]\n' +
         '       hobby fleet join --resume\n' +
-        '       hobby fleet authority export --out <file>'
+        '       hobby fleet authority export --out <file>\n' +
+        '       hobby fleet status [--json]\n' +
+        '       hobby fleet voters promote | demote <node> | allow <node>'
       const { positionals, flags } = parseArgs(rest, {
         bool: ['json', 'no-vote', 'identity', 'resume', 'replace-tailnet'],
         value: ['name', 'host', 'tls-cert', 'tls-key', 'recovery-key-out', 'out', 'expires', 'token-file'],
       })
       const verb = positionals[0] === 'authority' && positionals[1] === 'export' ? 'authority export' : positionals[0]
-      if (verb !== 'init' && verb !== 'invite' && verb !== 'join' && verb !== 'authority export') {
+      if (verb !== 'init' && verb !== 'invite' && verb !== 'join' && verb !== 'authority export' && verb !== 'status' && verb !== 'voters') {
         throw new UsageError(fleetUsage)
       }
       const elsewhere = activeRemote(paths, io.env)
@@ -637,6 +646,8 @@ export async function run(argv: string[], io: Io, deps: Partial<RunDeps> = {}): 
       if (verb === 'authority export') return await cmdFleetAuthorityExport(io, paths, positionals.slice(2), flags)
       if (verb === 'invite') return await cmdFleetInvite(io, paths, positionals.slice(1), flags)
       if (verb === 'join') return await cmdFleetJoin(io, paths, positionals.slice(1), flags)
+      if (verb === 'status') return await cmdFleetStatus(io, paths, positionals.slice(1), flags)
+      if (verb === 'voters') return await cmdFleetVoters(io, paths, positionals.slice(1), flags)
       return await cmdFleetInit(io, paths, positionals.slice(1), flags)
     }
     if (cmd === 'login') {

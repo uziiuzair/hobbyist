@@ -47,6 +47,8 @@ import { exportAuthority } from './fleet/export.js'
 import { initFleet } from './fleet/init.js'
 import { createInvite } from './fleet/invites.js'
 import { isFleetMember, joinFleet } from './fleet/join.js'
+import { fleetStatus } from './fleet/status.js'
+import { allowVoter, demoteVoter, promoteVoters } from './fleet/voters.js'
 import { accessOfCaller } from './studio/authorize.js'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { existsSync } from 'node:fs'
@@ -3543,6 +3545,39 @@ export const ROUTES: readonly RouteDef[] = [
         }),
       }
     },
+  },
+  {
+    // GET /v1/fleet: `hobby fleet status` (Surface; F3 gives it the voters).
+    // Socket-only until ADR 0026 Phase E: it lists every member's mesh
+    // address. The MCP tool the Surface table names is not built.
+    method: 'GET',
+    pattern: 'v1/fleet',
+    access: { class: 'socket-only' },
+    handler: async (ctx) => ({ status: 200, body: await fleetStatus(ctx) }),
+  },
+  {
+    // POST /v1/fleet/voters/promote: a pass of voter promotion now, rather
+    // than at the authority's next minute (F3 "Voter count",
+    // fleet/voters.ts). Socket-only on the authority: it changes who votes.
+    method: 'POST',
+    pattern: 'v1/fleet/voters/promote',
+    access: { class: 'socket-only' },
+    handler: async (ctx) => ({ status: 200, body: await promoteVoters(ctx) }),
+  },
+  {
+    // POST /v1/fleet/voters/:node/demote: F3 "Demoting a voter", and the
+    // node held out of voting until allowed again.
+    method: 'POST',
+    pattern: 'v1/fleet/voters/:node/demote',
+    access: { class: 'socket-only' },
+    handler: async (ctx, _req, { node }) => ({ status: 200, body: await demoteVoter(ctx, node as string) }),
+  },
+  {
+    // POST /v1/fleet/voters/:node/allow: the next pass may promote it.
+    method: 'POST',
+    pattern: 'v1/fleet/voters/:node/allow',
+    access: { class: 'socket-only' },
+    handler: async (ctx, _req, { node }) => ({ status: 200, body: await allowVoter(ctx, node as string) }),
   },
   {
     method: 'GET',

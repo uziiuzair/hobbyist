@@ -1054,9 +1054,10 @@ exit `2`.
 ## Fleets
 
 Several boxes joined into one fleet (ADR 0024) are being built. Making the
-fleet's authority, inviting a box and joining it are built. A joined box
-does not vote in the fleet's index yet, its projects are not in the index
-yet, and its certificates are not renewed yet: those come in later phases.
+fleet's authority, inviting a box, joining it, and making joined boxes voters
+in the fleet's index are built. A joined box's projects are not in the index
+yet, its certificates are not renewed yet, and a box cannot leave or be
+removed yet: those come in later phases.
 
 ### `hobby fleet init --name <fleet> --host <dns name>`
 
@@ -1130,6 +1131,42 @@ spent: ask for a new one. If a step fails for any other reason, it says which
 and exits non-zero, and `hobby fleet join --resume` carries on from that
 step with the same invite. After joining, `hobby create org` is refused on
 the box. Works on the box itself only. Accepts `--json`.
+
+### `hobby fleet status`
+
+Shows the fleet this box is in: each member, its role in the fleet document,
+whether its etcd is a voter, a learner or not running, whether it is healthy,
+and why a node that could vote does not (it joined with `--no-vote`, it has no
+direct path to a voter, it was demoted, or it waits for a second node). On the
+authority it also shows a voter change left half done, the voters that have
+not got the latest peer revocation list, the last two-voter windows, and when
+each of the box's fleet certificates expires. Works on the box itself only.
+Accepts `--json`.
+
+### `hobby fleet voters promote`
+
+Run on the fleet's authority. The authority does this by itself once a
+minute; this runs it now. Voters are added two at a time, so the count stays
+odd (one, three, five at most): both nodes start etcd as learners, and once
+both have caught up they are promoted one after the other. If either does not
+catch up or a promotion fails, both are taken out again. Prints the nodes
+promoted and how long the fleet had two voters, or why no node qualifies.
+Works on the box itself only. Accepts `--json`.
+
+### `hobby fleet voters demote <node>`
+
+Run on the fleet's authority. Stops `<node>` (a label or node id) voting.
+To keep the count odd it first promotes a node that qualifies in its place,
+or, with none, demotes a second voter too. etcd's `member remove` comes first,
+then the node's etcd is stopped and its data removed, then its peer
+certificate is revoked and the list sent to every voter. The node stays out of
+voting until `hobby fleet voters allow <node>`. The authority is always a
+voter. Works on the box itself only. Accepts `--json`.
+
+### `hobby fleet voters allow <node>`
+
+Run on the fleet's authority. Lets a demoted node vote again; the next
+promotion pass may pick it. Works on the box itself only. Accepts `--json`.
 
 ### `hobby fleet authority export --out <file>`
 

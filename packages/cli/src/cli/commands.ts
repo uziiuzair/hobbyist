@@ -54,6 +54,10 @@ import {
   fleetInitOverSocket,
   fleetInviteOverSocket,
   fleetJoinOverSocket,
+  fleetStatusOverSocket,
+  fleetVoterAllowOverSocket,
+  fleetVoterDemoteOverSocket,
+  fleetVotersPromoteOverSocket,
   orgStateOverSocket,
   setAdminPasswordOverSocket,
   setAdminRoleOverSocket,
@@ -3602,8 +3606,93 @@ export async function cmdFleetJoin(io: Io, paths: Paths, positionals: string[], 
   io.out(`  mesh       ${result.node.meshIp}`)
   io.out(`  authority  ${result.authority.listener}`)
   io.out(`The fleet document is at epoch ${result.fleetDocument.epoch}, with ${result.fleetDocument.members.length} members. This box holds its own certificates from the fleet's CA.`)
-  io.out('It does not vote in the index yet, and its projects are not in the index yet: both come in later phases.')
+  io.out('The authority makes it a voter in the index if it qualifies; `hobby fleet status` says. Its projects are not in the index yet: that comes in a later phase.')
   return 0
+}
+
+// `hobby fleet status [--json]`, on the authority or a node (Surface,
+// fleet/status.ts): the members, who votes, etcd's health as this box sees
+// it, and why a node does not vote.
+export async function cmdFleetStatus(io: Io, paths: Paths, positionals: string[], flags: Flags): Promise<number> {
+  if (positionals.length > 0) throw new UsageError('usage: hobby fleet status [--json]')
+  const status = await fleetStatusOverSocket(paths.socketPath)
+  if (flags.json === true) {
+    io.out(JSON.stringify(status))
+    return 0
+  }
+  if (!status.member) {
+    io.out('This box is not in a fleet.')
+    return 0
+  }
+  io.out(`The fleet ${status.fleet?.name ?? ''} (${status.fleet?.host ?? ''}), document epoch ${status.epoch ?? 'unknown'}. This box is ${status.node?.label ?? ''}, ${status.role === 'authority' ? 'the authority' : status.role === 'voter' ? 'a voter' : 'not a voter'}.`)
+  io.out(
+    status.etcd.reachable
+      ? `etcd has ${status.etcd.voters} voting member${status.etcd.voters === 1 ? '' : 's'}${status.etcd.learners > 0 ? ` and ${status.etcd.learners} learner${status.etcd.learners === 1 ? '' : 's'}` : ''}.`
+      : `I could not reach etcd: ${status.etcd.error ?? 'no voter is listed'}.`
+  )
+  for (const m of status.members) {
+    const health = m.health === null ? '' : m.health.ok ? `  healthy, ${m.health.ms} ms` : `  not answering: ${m.health.error ?? ''}`
+    io.out(`  ${m.label.padEnd(16)} ${m.role.padEnd(9)} ${m.meshAddress.padEnd(16)} etcd ${m.etcd}${health}`)
+    if (m.why !== null) io.out(`    not a voter: ${m.why}`)
+  }
+  if (status.voters !== null) {
+    if (status.voters.change !== null) io.out(`A voter change is unfinished (${status.voters.change}); the next pass finishes or undoes it.`)
+    if (status.voters.crlBehind.length > 0) io.out(`These voters wait for the newest peer revocation list: ${status.voters.crlBehind.join(', ')}.`)
+    const last = status.voters.windows[status.voters.windows.length - 1]
+    if (last !== undefined) io.out(`The last promotion of two had the fleet at two voters for ${last.ms} ms.`)
+  }
+  for (const c of status.certificates) {
+    if (c.level === 'error') io.err(`The ${c.file} certificate expires on ${c.notAfter.slice(0, 10)}, in under 14 days, and has not been renewed.`)
+    else if (c.level === 'warning') io.out(`The ${c.file} certificate expires on ${c.notAfter.slice(0, 10)}; it renews once the authority answers.`)
+  }
+  return 0
+}
+
+// `hobby fleet voters promote | demote <node> | allow <node>`, on the
+// authority (F3, fleet/voters.ts). Promotion also runs by itself every
+// minute; this runs a pass now.
+export async function cmdFleetVoters(io: Io, paths: Paths, positionals: string[], flags: Flags): Promise<number> {
+  const usage = 'usage: hobby fleet voters promote\n       hobby fleet voters demote <node>\n       hobby fleet voters allow <node>'
+  const [verb, node, ...extra] = positionals
+  if (extra.length > 0 || (verb === 'promote' && node !== undefined) || ((verb === 'demote' || verb === 'allow') && node === undefined)) throw new UsageError(usage)
+  if (verb === 'promote') {
+    const result = await fleetVotersPromoteOverSocket(paths.socketPath)
+    if (flags.json === true) {
+      io.out(JSON.stringify(result))
+      return 0
+    }
+    if (result.resumed !== null) io.out(`I ${result.resumed.charAt(0).toLowerCase()}${result.resumed.slice(1)}.`)
+    if (result.promoted.length > 0) {
+      io.out(`I promoted ${result.promoted.join(' and ')} to voters${result.windowMs !== null ? `. The fleet had two voters for ${result.windowMs} ms` : ''}.`)
+    } else {
+      io.out('No node was promoted.')
+    }
+    io.out(`The voters are ${result.voters.join(', ')}.`)
+    for (const [id, why] of Object.entries(result.reasons)) io.out(`  ${id}: ${why}`)
+    return 0
+  }
+  if (verb === 'demote') {
+    const result = await fleetVoterDemoteOverSocket(paths.socketPath, node as string)
+    if (flags.json === true) {
+      io.out(JSON.stringify(result))
+      return 0
+    }
+    io.out(result.demoted.length > 0 ? `${result.demoted.join(' and ')} no longer ${result.demoted.length === 1 ? 'votes' : 'vote'}: taken out of etcd, then their peer certificates revoked.` : 'No voter was demoted.')
+    if (result.replacedBy !== null) io.out(`${result.replacedBy} was promoted first, so the fleet kept its number of voters.`)
+    for (const note of result.notes) io.out(`  ${note}`)
+    io.out(`The voters are ${result.voters.join(', ')}. ${node as string} stays out of voting until \`hobby fleet voters allow ${node as string}\`.`)
+    return 0
+  }
+  if (verb === 'allow') {
+    const result = await fleetVoterAllowOverSocket(paths.socketPath, node as string)
+    if (flags.json === true) {
+      io.out(JSON.stringify(result))
+      return 0
+    }
+    io.out(`${result.node} may vote again; the next pass promotes it if it qualifies.`)
+    return 0
+  }
+  throw new UsageError(usage)
 }
 
 // What `hobby add` will one day offer. Capabilities, not software: a person

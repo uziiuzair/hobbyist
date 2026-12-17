@@ -853,3 +853,26 @@ export interface FleetExportResponse {
 export function fleetExportOverSocket(socketPath: string, input: { out: string }): Promise<FleetExportResponse> {
   return call(createClient(socketPath), 'POST', '/v1/fleet/authority/export', input)
 }
+
+// GET /v1/fleet, socket-only (`hobby fleet status`, fleet/status.ts).
+export type FleetStatusResponse = import('../daemon/fleet/status.js').FleetStatus
+
+export function fleetStatusOverSocket(socketPath: string): Promise<FleetStatusResponse> {
+  return call(createClient(socketPath), 'GET', '/v1/fleet')
+}
+
+// The authority's voter verbs, socket-only (F3, fleet/voters.ts).
+export type FleetVoterPassResponse = import('../daemon/fleet/voters.js').VoterPassResult
+export type FleetDemoteResponse = import('../daemon/fleet/voters.js').DemoteResult
+
+export function fleetVotersPromoteOverSocket(socketPath: string): Promise<FleetVoterPassResponse> {
+  return call(createClient(socketPath), 'POST', '/v1/fleet/voters/promote', {})
+}
+
+export function fleetVoterDemoteOverSocket(socketPath: string, node: string): Promise<FleetDemoteResponse> {
+  return call(createClient(socketPath), 'POST', `/v1/fleet/voters/${encodeURIComponent(node)}/demote`, {})
+}
+
+export function fleetVoterAllowOverSocket(socketPath: string, node: string): Promise<{ node: string; held: string[] }> {
+  return call(createClient(socketPath), 'POST', `/v1/fleet/voters/${encodeURIComponent(node)}/allow`, {})
+}
