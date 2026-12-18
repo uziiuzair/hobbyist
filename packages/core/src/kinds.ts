@@ -86,6 +86,17 @@ export interface ResourceKindHandler<TResource extends Resource = Resource> {
   // be forced to write a function that always says so.
   guard?(ctx: KindContext, resource: TResource): Promise<ActivityGuardResult>
 
+  // Optional. For a kind whose sleep is not a full stop: release whatever a
+  // `sleeping` resource still holds. The `app` kind sleeps frozen, which
+  // keeps its memory in swap and its sockets open, a connection pool to its
+  // database among them, and the hibernator never sleeps a database with a
+  // connection open. Called by the hibernator once a resource has been
+  // asleep for HobbyConfig.freezeStopAfterSeconds. Must leave the resource
+  // `sleeping` and wakeable, and must be a no-op for one already fully
+  // stopped. Resolves true when it stopped something. Absent means the
+  // kind's sleep already holds nothing.
+  deepSleep?(ctx: KindContext, resource: TResource): Promise<boolean>
+
   // Optional. Answers "should reconcile read a container state for this
   // resource at all?" An absent predicate means yes, which is the normal
   // case. It lives on the handler because whether a resource HAS a

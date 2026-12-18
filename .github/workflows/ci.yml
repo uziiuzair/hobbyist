@@ -16,6 +16,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Nothing here writes to the repository, so the token cannot either.
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true

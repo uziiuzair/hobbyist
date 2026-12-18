@@ -59,7 +59,7 @@ import type { Duplex } from 'node:stream'
 import type { ClientAddress } from './access.js'
 import { bridgeWithPipelinedPassword } from './pipelined-auth.js'
 import { socketPair } from './socket-pair.js'
-import { handleSql, handleSqlPreflight } from './sql-over-http.js'
+import { corsHeaders, handleSql, handleSqlPreflight } from './sql-over-http.js'
 import { checkUpgrade, handshakeResponse, parseHttpHead, WebSocketStream, type HttpHead } from './websocket.js'
 
 // Matches proxy.ts's STARTUP_TIMEOUT_MS: a client that opens a connection
@@ -89,6 +89,10 @@ export interface ServerlessFrontDeps {
   // Gives one side of an in-memory connection to the proxy's connection
   // handler, as if it had just been accepted from `client`.
   connectToProxy(stream: Duplex, client: ClientAddress): void
+  // Browser origins allowed to use this endpoint. Default: what
+  // HOBBY_PROXY_CORS_ORIGINS lists, which is nothing unless the operator set
+  // it. See browserOrigin below.
+  allowedOrigins?: readonly string[]
   // Overrides for tests.
   maxRequestBytes?: number
   maxResponseBytes?: number
@@ -105,11 +109,40 @@ function refusal(origin: ConnectionOrigin): string {
     : 'this endpoint requires TLS for requests from other machines, and this proxy has no certificate: configure proxyTls (ADR 0019), or reach it over loopback'
 }
 
+// A request with an Origin header came from a page in a browser; a
+// server-side driver (Node, an edge runtime) sends none. A browser on the
+// operator's machine can reach this endpoint on loopback, so any site they
+// visit could ask it which projects exist and wake them, and read the answer,
+// for as long as the answer carried `Access-Control-Allow-Origin: *`. So a
+// browser origin is refused unless the operator named it, and a refused
+// preflight means the real request is never sent and nothing wakes.
+//
+// A comma-separated list of exact origins (scheme, host, port), read once:
+// the proxy process inherits the daemon's environment when it is started.
+export const CORS_ORIGINS_ENV = 'HOBBY_PROXY_CORS_ORIGINS'
+
+export function parseAllowedOrigins(raw: string | undefined): string[] {
+  return (raw ?? '')
+    .split(',')
+    .map((entry) => entry.trim().replace(/\/+$/, '').toLowerCase())
+    .filter((entry) => entry.length > 0)
+}
+
+type BrowserOrigin = { kind: 'none' } | { kind: 'allowed'; origin: string } | { kind: 'refused'; origin: string }
+
+function browserOrigin(header: string | undefined, allowed: readonly string[]): BrowserOrigin {
+  if (header === undefined) return { kind: 'none' }
+  return allowed.includes(header.toLowerCase()) ? { kind: 'allowed', origin: header } : { kind: 'refused', origin: header }
+}
+
+function originRefusal(origin: string): string {
+  return `this endpoint does not accept requests from a browser page at ${origin}: add that origin to ${CORS_ORIGINS_ENV} on the box and restart the daemon to allow it`
+}
+
 function plainResponse(status: number, reason: string, body: string): string {
   return (
     `HTTP/1.1 ${status} ${reason}\r\n` +
     'Content-Type: text/plain; charset=utf-8\r\n' +
-    'Access-Control-Allow-Origin: *\r\n' +
     `Content-Length: ${Buffer.byteLength(body)}\r\n` +
     'Connection: close\r\n\r\n' +
     body
@@ -185,6 +218,7 @@ export function createServerlessFront(deps: ServerlessFrontDeps): ServerlessFron
   const sessions = new Set<WebSocketStream>()
   let inner: Promise<{ server: http.Server; port: number }> | null = null
   let closed = false
+  const allowedOrigins = deps.allowedOrigins ?? parseAllowedOrigins(process.env[CORS_ORIGINS_ENV])
 
   const openConnection = (client: ClientAddress): Duplex => {
     const [ours, theirs] = socketPair()
@@ -201,20 +235,30 @@ export function createServerlessFront(deps: ServerlessFrontDeps): ServerlessFron
           res.writeHead(500).end()
           return
         }
+        const from = browserOrigin(req.headers.origin, allowedOrigins)
+        if (path === '/sql' && from.kind === 'refused' && (req.method === 'OPTIONS' || req.method === 'POST')) {
+          // No CORS header: the page cannot read this, and after a refused
+          // preflight the browser never sends the request itself.
+          res.writeHead(403, { 'Content-Type': 'application/json' }).end(JSON.stringify({ message: originRefusal(from.origin) }))
+          req.resume()
+          return
+        }
+        const allowOrigin = from.kind === 'allowed' ? from.origin : undefined
         if (path === '/sql' && req.method === 'OPTIONS') {
-          handleSqlPreflight(res)
+          handleSqlPreflight(res, allowOrigin)
           return
         }
         if (path === '/sql' && req.method === 'POST') {
           if (!entry.allowed) {
             const body = JSON.stringify({ message: refusal(entry.origin) })
-            res.writeHead(403, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' }).end(body)
+            res.writeHead(403, { 'Content-Type': 'application/json', ...corsHeaders(allowOrigin) }).end(body)
             req.resume()
             return
           }
           const client = entry.origin.client
           void handleSql(req, res, {
             openConnection: () => openConnection(client),
+            ...(allowOrigin === undefined ? {} : { allowOrigin }),
             ...(deps.maxRequestBytes === undefined ? {} : { maxRequestBytes: deps.maxRequestBytes }),
             ...(deps.maxResponseBytes === undefined ? {} : { maxResponseBytes: deps.maxResponseBytes }),
           })
@@ -310,6 +354,13 @@ export function createServerlessFront(deps: ServerlessFrontDeps): ServerlessFron
     }
     if (!allowed) {
       endAndClose(socket, plainResponse(403, 'Forbidden', `${refusal(origin)}\n`))
+      return
+    }
+    // A WebSocket is not subject to CORS at all, so the browser sends the
+    // upgrade whatever this says; checking Origin here is the only gate.
+    const from = browserOrigin(head.headers.get('origin'), allowedOrigins)
+    if (from.kind === 'refused') {
+      endAndClose(socket, plainResponse(403, 'Forbidden', `${originRefusal(from.origin)}\n`))
       return
     }
     // Any path is accepted, as Neon accepts any: the driver's default is
