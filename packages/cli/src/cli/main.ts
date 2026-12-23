@@ -59,7 +59,10 @@ import {
   cmdFleetInvite,
   cmdFleetJoin,
   cmdFleetStatus,
+  cmdFleetNamesRepair,
+  cmdFleetReconcile,
   cmdFleetVoters,
+  cmdProjects,
   cmdFleetAuthorityExport,
   UsageError,
   type Ctx,
@@ -215,8 +218,10 @@ const USAGE: ReadonlyArray<readonly [verb: string, usage: string, what: string]>
   ['new', 'hobby new <name>', 'project + postgres + connection string'],
   ['new', 'hobby new <name> --empty', 'a project with nothing in it'],
   ['new', 'hobby new <name> --pin', 'born pinned: never auto-sleeps'],
+  ['new', 'hobby new <name> --on <node>', 'in a fleet: on this node, or be told to run it on that one'],
   ['new', 'hobby new <name> --extension <ext>', 'with an extension declared and created (repeatable)'],
   ['new', 'hobby new <name> --setting <name=value>', 'with a server setting declared (repeatable)'],
+  ['projects', 'hobby projects', 'project names, across the whole fleet when this box is in one'],
   ['ls', 'hobby ls', 'everything, with sleep state'],
   ['branch', 'hobby branch <project> <name>', 'a new project from a copy of its data, unpinned'],
   ['branch', 'hobby branch ... --allow-pause', 'accept pausing a pinned, awake source'],
@@ -246,7 +251,9 @@ const USAGE: ReadonlyArray<readonly [verb: string, usage: string, what: string]>
   ['fleet', 'hobby fleet invite ... --out <file>', 'the same, writing the join token to a new 0600 file instead'],
   ['fleet', 'hobby fleet join --token-file <file> [--name <label>] [--replace-tailnet]', "join this box to the fleet the token is from"],
   ['fleet', 'hobby fleet join --resume', 'carry on with a join that stopped'],
-  ['fleet', 'hobby fleet status', 'the members, who votes in the index, and why a node does not'],
+  ['fleet', 'hobby fleet status', 'the members, who votes in the index, and which node has each project'],
+  ['fleet', 'hobby fleet reconcile [--apply]', "compare this node's projects with the index now"],
+  ['fleet', 'hobby fleet names repair [--yes]', 'on the authority: point every name at the node that has its project'],
   ['fleet', 'hobby fleet voters promote', 'on the authority: promote two qualifying nodes to voters now'],
   ['fleet', 'hobby fleet voters demote <node>', 'on the authority: stop a node voting, keeping an odd count'],
   ['fleet', 'hobby fleet voters allow <node>', 'on the authority: let a demoted node vote again'],
@@ -612,8 +619,8 @@ export async function run(argv: string[], io: Io, deps: Partial<RunDeps> = {}): 
       }
       return await cmdCreateOrg(io, paths, positionals, flags)
     }
-    // `hobby fleet init`, `invite`, `join`, `authority export`, `status`
-    // and `voters`, before
+    // `hobby fleet init`, `invite`, `join`, `authority export`, `status`,
+    // `voters`, `reconcile` and `names repair`, before
     // the Api is built, for the reason `create org` is: they mint, copy or
     // take in the fleet's keys on this box and go to the unix socket whatever
     // else is configured. The other fleet verbs in the spec are not stubbed
@@ -626,13 +633,15 @@ export async function run(argv: string[], io: Io, deps: Partial<RunDeps> = {}): 
         '       hobby fleet join --resume\n' +
         '       hobby fleet authority export --out <file>\n' +
         '       hobby fleet status [--json]\n' +
+        '       hobby fleet reconcile [--apply]\n' +
+        '       hobby fleet names repair [--yes]\n' +
         '       hobby fleet voters promote | demote <node> | allow <node>'
       const { positionals, flags } = parseArgs(rest, {
-        bool: ['json', 'no-vote', 'identity', 'resume', 'replace-tailnet'],
+        bool: ['json', 'no-vote', 'identity', 'resume', 'replace-tailnet', 'apply', 'yes'],
         value: ['name', 'host', 'tls-cert', 'tls-key', 'recovery-key-out', 'out', 'expires', 'token-file'],
       })
-      const verb = positionals[0] === 'authority' && positionals[1] === 'export' ? 'authority export' : positionals[0]
-      if (verb !== 'init' && verb !== 'invite' && verb !== 'join' && verb !== 'authority export' && verb !== 'status' && verb !== 'voters') {
+      const verb = positionals[0] === 'authority' && positionals[1] === 'export' ? 'authority export' : positionals[0] === 'names' && positionals[1] === 'repair' ? 'names repair' : positionals[0]
+      if (verb !== 'init' && verb !== 'invite' && verb !== 'join' && verb !== 'authority export' && verb !== 'status' && verb !== 'voters' && verb !== 'reconcile' && verb !== 'names repair') {
         throw new UsageError(fleetUsage)
       }
       const elsewhere = activeRemote(paths, io.env)
@@ -647,6 +656,8 @@ export async function run(argv: string[], io: Io, deps: Partial<RunDeps> = {}): 
       if (verb === 'invite') return await cmdFleetInvite(io, paths, positionals.slice(1), flags)
       if (verb === 'join') return await cmdFleetJoin(io, paths, positionals.slice(1), flags)
       if (verb === 'status') return await cmdFleetStatus(io, paths, positionals.slice(1), flags)
+      if (verb === 'reconcile') return await cmdFleetReconcile(io, paths, positionals.slice(1), flags)
+      if (verb === 'names repair') return await cmdFleetNamesRepair(io, paths, positionals.slice(2), flags)
       if (verb === 'voters') return await cmdFleetVoters(io, paths, positionals.slice(1), flags)
       return await cmdFleetInit(io, paths, positionals.slice(1), flags)
     }
@@ -729,7 +740,7 @@ export async function run(argv: string[], io: Io, deps: Partial<RunDeps> = {}): 
         return await cmdVersion(ctx, flags)
       }
       case 'new': {
-        const { positionals, flags } = parseArgs(rest, { bool: ['json', 'empty', 'pin'], multi: ['extension', 'setting'] })
+        const { positionals, flags } = parseArgs(rest, { bool: ['json', 'empty', 'pin'], value: ['on'], multi: ['extension', 'setting'] })
         return await cmdNew(ctx, positionals, flags)
       }
       case 'branch': {
@@ -751,6 +762,10 @@ export async function run(argv: string[], io: Io, deps: Partial<RunDeps> = {}): 
         const { positionals, flags } = parseArgs(rest, { bool: ['json'] })
         return await cmdDiff(ctx, positionals, flags)
       }
+      case 'projects': {
+        const { positionals, flags } = parseArgs(rest, { bool: ['json'] })
+        return await cmdProjects(ctx, positionals, flags)
+      }
       case 'ls': {
         const { flags } = parseArgs(rest, { bool: ['json'] })
         return await cmdLs(ctx, flags)
@@ -767,6 +782,7 @@ export async function run(argv: string[], io: Io, deps: Partial<RunDeps> = {}): 
           // hobby new, spelled the new way: same parser spec, same function.
           const { positionals, flags } = parseArgs(rest.slice(1), {
             bool: ['json', 'empty', 'pin'],
+            value: ['on'],
             multi: ['extension', 'setting'],
           })
           return await cmdNew(ctx, positionals, flags)

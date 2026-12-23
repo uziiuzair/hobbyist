@@ -55,6 +55,10 @@ import {
   fleetInviteOverSocket,
   fleetJoinOverSocket,
   fleetStatusOverSocket,
+  type FleetListing,
+  type FleetStatusResponse,
+  fleetNamesRepairOverSocket,
+  fleetReconcileOverSocket,
   fleetVoterAllowOverSocket,
   fleetVoterDemoteOverSocket,
   fleetVotersPromoteOverSocket,
@@ -1280,14 +1284,14 @@ export async function cmdCron(c: Ctx, positionals: string[], flags: Flags): Prom
 export async function cmdNew(c: Ctx, positionals: string[], flags: Flags): Promise<number> {
   const name = positionals[0]
   if (name === undefined) {
-    throw new UsageError('usage: hobby new <name> [--empty] [--pin] [--extension <ext>...] [--setting <name=value>...]')
+    throw new UsageError('usage: hobby new <name> [--empty] [--pin] [--on <node>] [--extension <ext>...] [--setting <name=value>...]')
   }
 
   // `--pin`: born pinned awake, for the project that must never cold-start
   // (a production database on a box whose other projects all sleep).
   // Omitting the field, not sending a number, keeps the daemon's config
   // default in charge of the unpinned case.
-  const { project } = await c.api.createProject(name, flags.pin === true ? null : undefined)
+  const { project } = await c.api.createProject(name, flags.pin === true ? null : undefined, flagString(flags, 'on'))
 
   // `--empty`: a project and nothing else. A project is a namespace holding
   // typed resources (root CLAUDE.md's Scope section), not a database with a
@@ -1985,10 +1989,30 @@ function currentRemote(c: Ctx): { url: string } | null {
   }
 }
 
+async function projectElsewhere(c: Ctx, target: string): Promise<FleetListing['projects'][number] | null> {
+  const name = parseTarget(target).project
+  const { fleet } = await c.api.listProjects({ fleet: true })
+  return fleet?.projects.find((p) => p.name === name && p.node.id !== fleet.node.id) ?? null
+}
+
 export async function cmdConnect(c: Ctx, positionals: string[], flags: Flags): Promise<number> {
   const target = targetOrLinked(c, positionals, 'usage: hobby connect <target>')
-  const { resource } = await resolveTarget(c.api, target, c.config.project)
-  const { connectionString, tailnetConnectionString, publicConnectionString } = await c.api.getConnection(resource.id)
+  let resource: WireResource
+  try {
+    ;({ resource } = await resolveTarget(c.api, target, c.config.project))
+  } catch (err) {
+    // On a fleet node, a project on another node: where it is, and no
+    // password (ADR 0024 F5 "Reading a connection string").
+    const there = err instanceof HobbyError && err.code === 'conflict' ? await projectElsewhere(c, target) : null
+    if (there === null) throw err
+    if (flags.json) c.io.out(JSON.stringify({ connectionString: null, node: there.node }))
+    else {
+      c.io.out(`${there.name} is on ${there.node.label}, at ${there.node.address}.`)
+      c.io.err(`Run \`hobby connect ${target}\` on ${there.node.label} for its connection string: a password never leaves the node its database is on.`)
+    }
+    return 1
+  }
+  const { connectionString, tailnetConnectionString, publicConnectionString, node } = await c.api.getConnection(resource.id)
 
   // A remote daemon with the default proxyHost hands back 127.0.0.1, which
   // from this machine points at this machine (issue #113). Say so rather
@@ -2007,6 +2031,7 @@ export async function cmdConnect(c: Ctx, positionals: string[], flags: Flags): P
         connectionString,
         tailnetConnectionString: tailnetConnectionString ?? null,
         publicConnectionString: publicConnectionString ?? null,
+        ...(node === undefined ? {} : { node }),
       })
     )
     return 0
@@ -3606,7 +3631,12 @@ export async function cmdFleetJoin(io: Io, paths: Paths, positionals: string[], 
   io.out(`  mesh       ${result.node.meshIp}`)
   io.out(`  authority  ${result.authority.listener}`)
   io.out(`The fleet document is at epoch ${result.fleetDocument.epoch}, with ${result.fleetDocument.members.length} members. This box holds its own certificates from the fleet's CA.`)
-  io.out('The authority makes it a voter in the index if it qualifies; `hobby fleet status` says. Its projects are not in the index yet: that comes in a later phase.')
+  io.out('The authority makes it a voter in the index if it qualifies; `hobby fleet status` says.')
+  if (result.index !== null) {
+    if (result.index.registered.length > 0) io.out(`Its projects are in the fleet's index: ${result.index.registered.join(', ')}.`)
+    for (const n of result.index.nameless) io.err(`${n.name} keeps running here, but ${n.node} already has that name in the fleet.`)
+    if (result.index.error !== null) io.err(`I could not put its projects in the index yet (${result.index.error}). I try again every minute.`)
+  }
   return 0
 }
 
@@ -3641,11 +3671,132 @@ export async function cmdFleetStatus(io: Io, paths: Paths, positionals: string[]
     const last = status.voters.windows[status.voters.windows.length - 1]
     if (last !== undefined) io.out(`The last promotion of two had the fleet at two voters for ${last.ms} ms.`)
   }
+  if (status.index !== null) printIndexStatus(io, status)
   for (const c of status.certificates) {
     if (c.level === 'error') io.err(`The ${c.file} certificate expires on ${c.notAfter.slice(0, 10)}, in under 14 days, and has not been renewed.`)
     else if (c.level === 'warning') io.out(`The ${c.file} certificate expires on ${c.notAfter.slice(0, 10)}; it renews once the authority answers.`)
   }
   return 0
+}
+
+// The project index part of `hobby fleet status` (F4).
+function printIndexStatus(io: Io, status: FleetStatusResponse): void {
+  const index = status.index
+  if (index === null) return
+  if (index.stamp !== 'ok') {
+    io.err("This box's data folder does not belong to the fleet node it is set up as, so I write nothing to the fleet's index.")
+    io.err('Its projects here keep running. If you moved or restored HOBBY_HOME, put back the state.db that belongs to this node and restart the daemon.')
+  }
+  if (index.error !== null) {
+    io.err(`I could not read the project index: ${index.error}. Projects keep running; making and deleting them waits.`)
+  } else {
+    const away = status.members.filter((m) => m.live === false).map((m) => m.label)
+    if (away.length > 0) io.out(`Not heard from lately: ${away.join(', ')}.`)
+    io.out(index.projects.length === 0 ? 'No projects in the fleet yet.' : 'Projects:')
+    for (const p of index.projects) io.out(`  ${p.name.padEnd(24)} ${p.node.label}${p.node.live ? '' : '  (that node is not answering)'}`)
+  }
+  if (index.conflicts.length > 0) {
+    io.err('Ownership in conflict, so changes to these wait. `hobby fleet names repair` on the authority settles it:')
+    for (const c of index.conflicts) io.err(`  ${c.name}: ${c.reason}`)
+  }
+  for (const n of index.nameless) io.err(`${n.name} keeps running here without a name in the fleet: ${n.node} has it. Move its data to a new name and delete this one when you are ready.`)
+  if (index.recreated.length > 0) {
+    io.out('Names I found missing from the index and put back (an interrupted delete, or another node removing names):')
+    for (const r of index.recreated) io.out(`  ${r.name}  ${r.at}`)
+  }
+  if (index.candidates.length > 0) {
+    io.out(`In the index for this node, with no project here: ${index.candidates.map((c) => c.name).join(', ')}.`)
+    io.out(index.held ? 'That is a lot at once, so I left them. If they really are gone, `hobby fleet reconcile --apply` removes them.' : 'The next pass removes them.')
+  }
+  if (index.reconcileError !== null) io.err(`The last pass over the index did not finish: ${index.reconcileError}`)
+}
+
+// `hobby projects`: every project in the fleet and the node it is on, from
+// any node (F5 "Before Phase E"). On a box in no fleet, its own projects.
+export async function cmdProjects(c: Ctx, positionals: string[], flags: Flags): Promise<number> {
+  if (positionals.length > 0) throw new UsageError('usage: hobby projects [--json]')
+  const { projects, fleet } = await c.api.listProjects({ fleet: true })
+  if (flags.json === true) {
+    c.io.out(JSON.stringify({ projects, fleet: fleet ?? null }))
+    return 0
+  }
+  if (fleet === undefined || fleet === null) {
+    if (projects.length === 0) c.io.out('no projects yet. `hobby new <name>` makes one')
+    for (const p of projects) c.io.out(p.name)
+    return 0
+  }
+  if (fleet.error !== null) {
+    for (const p of projects) c.io.out(`${p.name.padEnd(24)} ${fleet.node.label}`)
+    c.io.err(`These are the projects on ${fleet.node.label} only. I could not read the fleet's index: ${fleet.error}`)
+    return 1
+  }
+  if (fleet.projects.length === 0) c.io.out('No projects in the fleet yet. `hobby new <name>` makes one.')
+  for (const p of fleet.projects) c.io.out(`${p.name.padEnd(24)} ${p.node.label}${p.node.live ? '' : '  (that node is not answering)'}`)
+  const listed = new Set([...fleet.projects.map((p) => p.id)])
+  const disputed = new Set(fleet.conflicts.map((x) => x.name))
+  for (const p of projects) if (!listed.has(p.id) && !disputed.has(p.name)) c.io.out(`${p.name.padEnd(24)} ${fleet.node.label}  (here, not in the index)`)
+  for (const x of fleet.conflicts) c.io.err(`ownership of ${x.name} is in conflict, see "hobby fleet status"`)
+  return 0
+}
+
+// `hobby fleet reconcile [--apply]`: this node's pass over the index, now.
+export async function cmdFleetReconcile(io: Io, paths: Paths, positionals: string[], flags: Flags): Promise<number> {
+  if (positionals.length > 0) throw new UsageError('usage: hobby fleet reconcile [--apply] [--json]')
+  const result = await fleetReconcileOverSocket(paths.socketPath, { apply: flags.apply === true })
+  if (flags.json === true) {
+    io.out(JSON.stringify(result))
+    return 0
+  }
+  if (result.registered.length > 0) io.out(`I put these in the index: ${result.registered.join(', ')}.`)
+  if (result.recreated.length > 0) io.out(`I put back missing names: ${result.recreated.join(', ')}.`)
+  if (result.removed.length > 0) io.out(`I removed records with no project here: ${result.removed.join(', ')}.`)
+  if (result.candidates.length > 0) {
+    io.out(`These are in the index for this node, and I have no project for them: ${result.candidates.map((c) => c.name).join(', ')}.`)
+    io.out('That is a lot at once, so I left them. If they really are gone, run `hobby fleet reconcile --apply`.')
+  }
+  for (const c of result.conflicts) io.err(`${c.name} is in conflict: ${c.reason}. \`hobby fleet names repair\` on the authority settles it.`)
+  for (const n of result.nameless) io.err(`${n.name} keeps running here without a name in the fleet: ${n.node} has it.`)
+  if (Object.values(result).every((list) => list.length === 0)) io.out('The index matches the projects on this box.')
+  return 0
+}
+
+// `hobby fleet names repair [--yes]`, on the authority: every change printed
+// first, then done once confirmed, and only if the index still says the same.
+export async function cmdFleetNamesRepair(io: Io, paths: Paths, positionals: string[], flags: Flags): Promise<number> {
+  if (positionals.length > 0) throw new UsageError('usage: hobby fleet names repair [--yes] [--json]')
+  const plan = await fleetNamesRepairOverSocket(paths.socketPath, {})
+  const json = flags.json === true
+  if (plan.changes.length === 0 && plan.conflicts.length === 0) {
+    io.out(json ? JSON.stringify(plan) : 'Every name already points at its project, and nothing is in conflict. I changed nothing.')
+    return 0
+  }
+  if (!json) {
+    io.out(plan.changes.length === 0 ? 'No name needs to change. Repairing records these owners as settled, which ends the conflicts below.' : 'I would change these names:')
+    for (const c of plan.changes) {
+      const from = c.fromLabel === null ? 'nothing' : c.fromLabel
+      io.out(c.toLabel === null ? `  ${c.name}: remove it (it points at ${from}, and no node has the project)` : `  ${c.name}: from ${from} to ${c.toLabel}`)
+      if (c.lastSeenLabel !== null) io.err(`    careful: I last confirmed this project on ${c.lastSeenLabel}, not ${c.toLabel ?? ''}. If you did not expect that, stop and find out why.`)
+    }
+    if (plan.conflicts.length > 0) io.out('In conflict now:')
+    for (const c of plan.conflicts) io.out(`  ${c.name}: ${c.reason}`)
+  }
+  if (flags.yes !== true) {
+    if (json) {
+      io.out(JSON.stringify(plan))
+      return 0
+    }
+    io.out('type "repair" to do this:')
+    if ((await io.readLine()).trim() !== 'repair') {
+      io.err('confirmation did not match, so I changed nothing')
+      return 1
+    }
+  }
+  const done = await fleetNamesRepairOverSocket(paths.socketPath, { changes: plan.changes })
+  if (json) io.out(JSON.stringify(done))
+  else if (done.applied) io.out('Done. Every node follows within a minute.')
+  if (done.skipped.length > 0) io.err(`These changed while I worked, so I left them and settled nothing: ${done.skipped.join(', ')}. Run it again.`)
+  else for (const c of done.conflicts) io.err(`Still in conflict: ${c.name}: ${c.reason}`)
+  return done.applied && done.conflicts.length === 0 ? 0 : 1
 }
 
 // `hobby fleet voters promote | demote <node> | allow <node>`, on the

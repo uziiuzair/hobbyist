@@ -179,12 +179,19 @@ export interface AdminResponse {
   admin: { id: string; name: string; email: string }
 }
 
+export type FleetListing = import('../daemon/fleet/index-node.js').FleetListing
+export type FleetNode = import('../daemon/fleet/index-node.js').FleetNode
+
 export interface ProjectsResponse {
   projects: Project[]
   // The daemon's own default idle threshold (null when the box never
   // sleeps anything), so `hobby ls` can mark the projects that differ from
   // it (issue #111). Absent from a daemon older than this field.
   defaultSleepAfterSeconds?: number | null
+  // Every project in the fleet with its node, when asked for with `fleet`
+  // (ADR 0024 F5). Null on a box in no fleet, absent when not asked for or
+  // from a daemon older than this field.
+  fleet?: FleetListing | null
 }
 export interface ProjectResponse {
   project: Project
@@ -353,6 +360,8 @@ export interface ConnectionResponse {
   // Null when the proxy has no TLS certificate (ADR 0019); absent from a
   // daemon older than this field, treated the same.
   publicConnectionString?: string | null
+  // The node it is on. Absent on a box in no fleet.
+  node?: FleetNode
 }
 export interface LogsResponse {
   logs: string
@@ -463,10 +472,13 @@ export type { ImportReport }
 export interface Api {
   health(): Promise<HealthResponse>
   version(): Promise<VersionResponse>
-  listProjects(): Promise<ProjectsResponse>
+  listProjects(opts?: { fleet?: boolean }): Promise<ProjectsResponse>
   // sleepAfterSeconds: omitted takes the daemon's config default, null pins
   // the project awake, a positive number is its own idle threshold.
-  createProject(name: string, sleepAfterSeconds?: number | null): Promise<ProjectResponse>
+  // on: a node of this fleet, by label or id; refused unless it is this one.
+  createProject(name: string, sleepAfterSeconds?: number | null, on?: string): Promise<ProjectResponse>
+  // `hobby fleet status`, socket only (GET /v1/fleet).
+  fleetStatus(): Promise<FleetStatusResponse>
   // The same value, changed after creation. POST /v1/projects/:name/sleep-policy.
   // Undefined sends no field, and the daemon applies its own default
   // (issue #110): the box-wide value, not this process's.
@@ -663,8 +675,9 @@ export function createApi(transport: string | DaemonClient): Api {
   return {
     health: () => call(client, 'GET', '/v1/health'),
     version: () => call(client, 'GET', '/v1/version'),
-    listProjects: () => call(client, 'GET', '/v1/projects'),
-    createProject: (name, sleepAfterSeconds) =>
+    listProjects: (opts) => call(client, 'GET', opts?.fleet === true ? '/v1/projects?fleet=true' : '/v1/projects'),
+    fleetStatus: () => call(client, 'GET', '/v1/fleet'),
+    createProject: (name, sleepAfterSeconds, on) =>
       call(
         client,
         'POST',
@@ -672,7 +685,7 @@ export function createApi(transport: string | DaemonClient): Api {
         // JSON.stringify drops an undefined property, but building the body
         // conditionally keeps "the field was not sent" explicit rather than
         // an artifact of serialization.
-        sleepAfterSeconds === undefined ? { name } : { name, sleepAfterSeconds }
+        { name, ...(sleepAfterSeconds === undefined ? {} : { sleepAfterSeconds }), ...(on === undefined ? {} : { on }) }
       ),
     setSleepPolicy: (project, sleepAfterSeconds) =>
       call(
@@ -875,4 +888,17 @@ export function fleetVoterDemoteOverSocket(socketPath: string, node: string): Pr
 
 export function fleetVoterAllowOverSocket(socketPath: string, node: string): Promise<{ node: string; held: string[] }> {
   return call(createClient(socketPath), 'POST', `/v1/fleet/voters/${encodeURIComponent(node)}/allow`, {})
+}
+
+// This node's pass over the project index, now, and the authority's names
+// repair, socket-only (F4, fleet/index-loop.ts and names-repair.ts).
+export type FleetReconcileResponse = import('../daemon/fleet/index-loop.js').ReconcileResult
+export type FleetNamesRepairResponse = import('../daemon/fleet/names-repair.js').NamesRepairResult
+
+export function fleetReconcileOverSocket(socketPath: string, input: { apply: boolean }): Promise<FleetReconcileResponse> {
+  return call(createClient(socketPath), 'POST', '/v1/fleet/reconcile', input)
+}
+
+export function fleetNamesRepairOverSocket(socketPath: string, input: { changes?: FleetNamesRepairResponse['changes'] }): Promise<FleetNamesRepairResponse> {
+  return call(createClient(socketPath), 'POST', '/v1/fleet/names/repair', input)
 }
