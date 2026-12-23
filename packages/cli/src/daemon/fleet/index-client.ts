@@ -11,8 +11,10 @@
 // step 6), a plain read and write of one key, for the fleet document (F4,
 // document.ts) and the join's check of project names, and since F3 etcd's
 // own membership API for voters (voters.ts): the member list, a learner
-// added, promoted, a member removed. The rest of the index (F4) is not
-// built.
+// added, promoted, a member removed. Since F4 also the three things the
+// project index is made of: a range read with revisions, a transaction, and
+// a lease. All three are etcd's own, through etcd3; what they mean is in
+// index-view.ts, index-node.ts and index-loop.ts.
 //
 // Every client checks one TLS server name, ETCD_SERVER_NAME (`hobby-etcd`),
 // which every voter's etcd server certificate carries (ca.ts PROFILES), so
@@ -69,6 +71,46 @@ export interface IndexMember {
   isLearner: boolean
 }
 
+// One key as a range read gives it. Revisions are etcd's, as decimal strings
+// (they are 64 bit). `leased` says whether it goes when a lease does.
+export interface IndexEntry {
+  key: string
+  value: string
+  createRevision: string
+  modRevision: string
+  leased: boolean
+}
+
+export interface IndexRange {
+  // The cluster that answered, which must be the fleet document's
+  // `etcdClusterId` (F4, F7).
+  clusterId: string
+  entries: IndexEntry[]
+}
+
+// What must hold for a transaction to be applied: the key is absent, or was
+// last written at exactly this revision.
+export type IndexCompare = { key: string; absent: true } | { key: string; modRevision: string }
+
+export interface IndexTransaction {
+  when: [IndexCompare, ...IndexCompare[]]
+  put?: Array<{ key: string; value: string; lease?: IndexLease }>
+  remove?: string[]
+}
+
+// A lease etcd3 keeps alive every third of its duration, so 5 s for the 15 s
+// one and 20 s for the 60 s one.
+export interface IndexLease {
+  readonly id: string
+  // etcd said the lease is gone, or nothing reached etcd for twice its
+  // duration.
+  lost(): boolean
+  // Ends it now, with every key on it.
+  revoke(): Promise<void>
+  // Stops keeping it alive and lets it run out.
+  abandon(): void
+}
+
 // What fleet init asks of etcd. openIndexAdmin is the real one; tests pass a
 // fake factory.
 export interface IndexAdmin {
@@ -89,7 +131,15 @@ export interface IndexAdmin {
   countKeys(prefix: string): Promise<number>
   // One key's value as a string, or null when it is not there.
   getKey(key: string): Promise<string | null>
-  putKey(key: string, value: string): Promise<void>
+  putKey(key: string, value: string, lease?: IndexLease): Promise<void>
+  // Every key under a prefix, read at one revision (F4).
+  readPrefix(prefix: string): Promise<IndexRange>
+  // Applies puts and removals in one step if every comparison holds.
+  // `revision` is the modRevision of every key it put. etcd3 retries a call
+  // it lost the answer to, so `applied: false` can mean the first try
+  // landed: a caller that must know reads the keys back.
+  transact(txn: IndexTransaction): Promise<{ applied: boolean; revision: string }>
+  grantLease(seconds: number): Promise<IndexLease>
   // etcd's membership API (F3). Each needs root but memberList, which any
   // user may call. Errors carry etcd's own words (`etcdserver: unhealthy
   // cluster`, `... in sync with leader`), which voters.ts retries on.
@@ -245,23 +295,84 @@ export const openIndexAdmin: OpenIndexAdmin = (conn) => {
     },
     async countKeys(prefix) {
       try {
-        return await client.getAll().prefix(prefix).count()
+        return await client.getAll().prefix(prefix).options(deadline()).count()
       } catch (err) {
         throw unavailable(`a read of ${prefix}`, err)
       }
     },
     async getKey(key) {
       try {
-        return await client.get(key).string()
+        return await client.get(key).options(deadline()).string()
       } catch (err) {
         throw unavailable(`a read of ${key}`, err)
       }
     },
-    async putKey(key, value) {
+    async putKey(key, value, lease) {
       try {
-        await client.put(key).value(value)
+        const put = client.put(key).value(value).options(deadline())
+        await (lease === undefined ? put : put.lease(lease.id))
       } catch (err) {
         throw unavailable(`a write of ${key}`, err)
+      }
+    },
+    async readPrefix(prefix) {
+      try {
+        const res = await client.getAll().prefix(prefix).options(deadline()).exec()
+        return {
+          clusterId: String(res.header.cluster_id),
+          entries: res.kvs.map((kv) => ({
+            key: kv.key.toString(),
+            value: kv.value.toString(),
+            createRevision: String(kv.create_revision),
+            modRevision: String(kv.mod_revision),
+            leased: String(kv.lease) !== '0',
+          })),
+        }
+      } catch (err) {
+        throw unavailable(`a read of ${prefix}`, err)
+      }
+    },
+    async transact(txn) {
+      try {
+        const [first, ...more] = txn.when
+        let builder = 'absent' in first ? client.if(first.key, 'Create', '==', 0) : client.if(first.key, 'Mod', '==', first.modRevision)
+        for (const c of more) {
+          builder = 'absent' in c ? builder.and(c.key, 'Create', '==', 0) : builder.and(c.key, 'Mod', '==', c.modRevision)
+        }
+        const res = await builder
+          .options(deadline())
+          .then(
+            ...(txn.put ?? []).map((p) => (p.lease === undefined ? client.put(p.key).value(p.value) : client.put(p.key).value(p.value).lease(p.lease.id))),
+            ...(txn.remove ?? []).map((key) => client.delete().key(key))
+          )
+          .commit()
+        return { applied: res.succeeded, revision: String(res.header.revision) }
+      } catch (err) {
+        throw unavailable('a transaction', err)
+      }
+    },
+    async grantLease(seconds) {
+      const lease = client.lease(seconds, deadline())
+      let lost = false
+      lease.on('lost', () => {
+        lost = true
+      })
+      try {
+        const id = await lease.grant()
+        return {
+          id,
+          lost: () => lost,
+          async revoke() {
+            try {
+              await lease.revoke(deadline())
+            } catch (err) {
+              throw unavailable('ending a lease', err)
+            }
+          },
+          abandon: () => lease.release(),
+        }
+      } catch (err) {
+        throw unavailable('a lease', err)
       }
     },
     async memberList() {

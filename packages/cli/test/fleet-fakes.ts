@@ -8,6 +8,7 @@ import { X509Certificate } from 'node:crypto'
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { HobbyError } from '@hobby.sh/core'
 import type { DnsProbe } from '../src/daemon/fleet/dns-check.js'
 import type { FleetSystem } from '../src/daemon/fleet/system.js'
 import type { FleetService } from '../src/daemon/fleet/services.js'
@@ -34,7 +35,8 @@ export interface FakeFleet {
     backend: 'NoState' | 'NeedsLogin' | 'Running'
     meshIp: string
     upExitsNonZero: boolean
-    etcd: { users: string[]; roles: string[]; authEnabled: boolean; kv: Map<string, string> }
+    // Shared by every box whose fake has the same `clusterOf`.
+    etcd: FakeEtcd
     connections: { cn: string; endpoints: readonly string[] }[]
     // What the fake resolver answers for any name, and the box's addresses.
     dns: { resolved: string[]; local: string[]; reachable: string[] }
@@ -53,6 +55,39 @@ export interface FakeFleet {
     pings: string[]
   }
   dir: string
+}
+
+// etcd's keys with the revisions and leases F4 compares. A test may write
+// `kv` directly: such a key gets a revision of its own when next read.
+export interface FakeEtcd {
+  users: string[]
+  roles: string[]
+  authEnabled: boolean
+  kv: Map<string, string>
+  meta: Map<string, { value: string; create: number; mod: number; lease: string | null }>
+  revision: number
+  leases: Set<string>
+  nextLease: number
+  // Mesh IPs that cannot reach etcd, or every box.
+  cutOff: Set<string>
+  down: boolean
+  // Runs before each index call, to make something happen in between.
+  before: ((op: string, cn: string) => void | Promise<void>) | null
+}
+
+export function fakeEtcd(): FakeEtcd {
+  return { users: [], roles: ['root'], authEnabled: false, kv: new Map(), meta: new Map(), revision: 1, leases: new Set(), nextLease: 1, cutOff: new Set(), down: false, before: null }
+}
+
+// A lease running out: etcd drops it with every key on it.
+export function expireLease(etcd: FakeEtcd, id: string): void {
+  etcd.leases.delete(id)
+  for (const [key, meta] of etcd.meta) {
+    if (meta.lease === id) {
+      etcd.kv.delete(key)
+      etcd.meta.delete(key)
+    }
+  }
 }
 
 export interface FakeMember {
@@ -104,7 +139,7 @@ export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number |
     backend: 'NeedsLogin',
     meshIp: opts.meshIp ?? MESH_IP,
     upExitsNonZero: false,
-    etcd: { users: [], roles: ['root'], authEnabled: false, kv: new Map() },
+    etcd: opts.clusterOf?.state.etcd ?? fakeEtcd(),
     connections: [],
     dns: { resolved: ['203.0.113.7'], local: ['127.0.0.1', '203.0.113.7'], reachable: [] },
     etcdctl: [],
@@ -236,6 +271,38 @@ export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number |
       const ensureRunning = (): void => {
         if (!state.running.has('etcd')) throw new Error('connection refused')
       }
+      const etcd = state.etcd
+      const cn = commonName(conn.certPem)
+      // The index as a client sees it: through any voter, as its own user.
+      const reach = async (op: string): Promise<void> => {
+        call(`index.${op}`)
+        await etcd.before?.(op, cn)
+        if (etcd.down || etcd.cutOff.has(state.meshIp)) throw new HobbyError('runtime_unavailable', 'etcd refused a call: 14 UNAVAILABLE: no connection established (fake)')
+      }
+      const metaOf = (key: string): { value: string; create: number; mod: number; lease: string | null } | null => {
+        const value = etcd.kv.get(key)
+        if (value === undefined) {
+          etcd.meta.delete(key)
+          return null
+        }
+        const had = etcd.meta.get(key)
+        if (had !== undefined && had.value === value) return had
+        const revision = ++etcd.revision
+        const meta = { value, create: had?.create ?? revision, mod: revision, lease: null }
+        etcd.meta.set(key, meta)
+        return meta
+      }
+      const mayWrite = (key: string): void => {
+        if (cn === 'root' || cn === 'authority') return
+        if (key.startsWith(`/hobby/v1/nodes/${cn}/`) || key.startsWith('/hobby/v1/names/')) return
+        throw new HobbyError('runtime_unavailable', `etcd refused a transaction: etcdserver: permission denied (fake, ${cn} on ${key})`)
+      }
+      const write = (key: string, value: string, lease: string | null, revision: number): void => {
+        if (lease !== null && !etcd.leases.has(lease)) throw new HobbyError('runtime_unavailable', 'etcd refused a transaction: etcdserver: requested lease not found (fake)')
+        const had = metaOf(key)
+        etcd.kv.set(key, value)
+        etcd.meta.set(key, { value, create: had?.create ?? revision, mod: revision, lease })
+      }
       return {
         async status(): Promise<IndexStatus> {
           call('index.status')
@@ -344,10 +411,51 @@ export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number |
           ensureRunning()
           return state.etcd.kv.get(key) ?? null
         },
-        async putKey(key, value) {
-          call(`index.putKey:${key}`)
-          ensureRunning()
-          state.etcd.kv.set(key, value)
+        async putKey(key, value, lease) {
+          await reach(`putKey:${key}`)
+          mayWrite(key)
+          write(key, value, lease?.id ?? null, ++etcd.revision)
+        },
+        async readPrefix(prefix) {
+          await reach('readPrefix')
+          return {
+            clusterId: '7',
+            entries: [...etcd.kv.keys()]
+              .filter((k) => k.startsWith(prefix))
+              .sort()
+              .map((key) => {
+                const meta = metaOf(key) as NonNullable<ReturnType<typeof metaOf>>
+                return { key, value: meta.value, createRevision: String(meta.create), modRevision: String(meta.mod), leased: meta.lease !== null }
+              }),
+          }
+        },
+        async transact(txn) {
+          await reach('transact')
+          for (const p of txn.put ?? []) mayWrite(p.key)
+          for (const key of txn.remove ?? []) mayWrite(key)
+          const holds = txn.when.every((c) => ('absent' in c ? metaOf(c.key) === null : String(metaOf(c.key)?.mod) === c.modRevision))
+          if (!holds) return { applied: false, revision: String(etcd.revision) }
+          const revision = ++etcd.revision
+          for (const p of txn.put ?? []) write(p.key, p.value, p.lease?.id ?? null, revision)
+          for (const key of txn.remove ?? []) {
+            etcd.kv.delete(key)
+            etcd.meta.delete(key)
+          }
+          return { applied: true, revision: String(revision) }
+        },
+        async grantLease(seconds) {
+          await reach(`grantLease:${seconds}`)
+          const id = String(etcd.nextLease++)
+          etcd.leases.add(id)
+          return {
+            id,
+            lost: () => !etcd.leases.has(id),
+            async revoke() {
+              await reach('revoke')
+              expireLease(etcd, id)
+            },
+            abandon: () => {},
+          }
         },
         close() {
           events.push('index.close')
