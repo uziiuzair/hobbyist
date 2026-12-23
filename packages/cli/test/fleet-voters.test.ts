@@ -15,147 +15,19 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { HobbyError } from '@hobby.sh/core'
-import { run, type Io } from '../src/cli/main.js'
-import type { DaemonContext } from '../src/daemon/context.js'
 import { certPaths } from '../src/daemon/fleet/authority.js'
 import { caFiles, peerRevocationListPath, readPeerRevocationList } from '../src/daemon/fleet/ca-store.js'
-import { parseCertificate, readRevocationList, revocationListIsFrom } from '../src/daemon/fleet/ca.js'
+import { readRevocationList } from '../src/daemon/fleet/ca.js'
 import { readLocalFleetDocument, signFleetDocument, type FleetDocument } from '../src/daemon/fleet/document.js'
 import { migrateAuthorityEtcd, serviceReadsEtcdEnv } from '../src/daemon/fleet/etcd-member.js'
 import { fleetLayout, parseEtcdEnv } from '../src/daemon/fleet/etcd-config.js'
 import type { FleetHttpRequest } from '../src/daemon/fleet/fleet-client.js'
-import { createInvite } from '../src/daemon/fleet/invites.js'
-import { joinFleet } from '../src/daemon/fleet/join.js'
-import { FLEET_ROUTES, authorityRoutes, dispatchFleetCall, nodeRoutes } from '../src/daemon/fleet/listener.js'
+import { FLEET_ROUTES, dispatchFleetCall, nodeRoutes } from '../src/daemon/fleet/listener.js'
 import { fleetStatus } from '../src/daemon/fleet/status.js'
 import { directPeers } from '../src/daemon/fleet/voter-node.js'
 import { allowVoter, demoteVoter, promoteVoters, readVoterState } from '../src/daemon/fleet/voters.js'
-import { fakeFleet, type FakeFleet } from './fleet-fakes.js'
-import { buildContext, withSocketDaemon } from './identity-helpers.js'
-
-async function hobby(argv: string[], env: NodeJS.ProcessEnv): Promise<{ code: number; out: string[]; err: string[] }> {
-  const out: string[] = []
-  const err: string[] = []
-  const io: Io = { out: (s) => out.push(s), err: (s) => err.push(s), env, cwd: mkdtempSync(join(tmpdir(), 'hobby-voters-cwd-')), isTTY: false, readLine: async () => '' }
-  return { code: await run(argv, io), out, err }
-}
-
-interface Box {
-  ctx: DaemonContext
-  fake: FakeFleet
-  ip: string
-  label: string
-  id: string
-  // Unreachable on the fleet listener.
-  down?: boolean
-  // Its etcd refuses every peer, as with a malformed list.
-  peerRefuses?: boolean
-}
-
-interface Fleet {
-  env: NodeJS.ProcessEnv
-  ctx: DaemonContext
-  fake: FakeFleet
-  boxes: Map<string, Box>
-  calls: string[]
-}
-
-const AUTHORITY_IP = '100.64.0.1'
-
-function fleetCaPem(ctx: DaemonContext): string {
-  return readFileSync(caFiles(ctx.paths.fleetCaDir, 'fleet').certificate, 'utf8')
-}
-
-function fleetIdOf(ctx: DaemonContext): string {
-  return (JSON.parse(readFileSync(fleetLayout(ctx.paths.fleetDir).authorityRecord, 'utf8')) as { fleetId: string }).fleetId
-}
-
-async function authorityDocument(ctx: DaemonContext) {
-  const doc = await readLocalFleetDocument(fleetLayout(ctx.paths.fleetDir).document, { fleetCa: fleetCaPem(ctx), fleetId: fleetIdOf(ctx) })
-  assert.ok(doc)
-  return doc
-}
-
-async function peerOf(req: FleetHttpRequest, caPem: string) {
-  if (req.client === undefined) return { der: null as Uint8Array | null, authorized: false, error: null as string | null }
-  const cert = parseCertificate(req.client.certPem)
-  const authorized = await cert.verify({ publicKey: parseCertificate(caPem).publicKey })
-  return { der: new Uint8Array(cert.rawData), authorized, error: authorized ? null : 'CERT_SIGNATURE_FAILURE' }
-}
-
-// etcd's peer port, as the F0 run saw it: refused while the list the
-// member reads is missing, empty, or not a DER list from the peer CA.
-async function peerPort(f: Fleet, host: string): Promise<{ status: number; body: unknown }> {
-  const peerCa = parseCertificate(readFileSync(caFiles(f.ctx.paths.fleetCaDir, 'peer').certificate, 'utf8'))
-  const box = f.boxes.get(host)
-  const layout = fleetLayout((host === AUTHORITY_IP ? f.ctx : (box as Box).ctx).paths.fleetDir)
-  if (box?.peerRefuses === true || box?.down === true) throw new HobbyError('runtime_unavailable', `I could not reach ${host}:2380: tls: bad certificate (fake)`)
-  if (!existsSync(layout.etcdPeerCrl) || !(await revocationListIsFrom(new Uint8Array(readFileSync(layout.etcdPeerCrl)), peerCa))) {
-    throw new HobbyError('runtime_unavailable', `I could not reach ${host}:2380: x509: malformed crl (fake)`)
-  }
-  return { status: 200, body: [] }
-}
-
-// The authority's calls to each node's routes, and each node's calls to
-// the authority's, through dispatchFleetCall with the caller's certificate.
-function wire(f: Fleet): void {
-  f.fake.system.fleetHttp = async (req) => {
-    f.calls.push(`${req.host}${req.path}`)
-    if (req.port === 2380) return peerPort(f, req.host)
-    const box = f.boxes.get(req.host)
-    if (box === undefined || box.down === true) throw new HobbyError('runtime_unavailable', `I could not reach the fleet listener at ${req.host}:${req.port}: connect ETIMEDOUT (fake)`)
-    const doc = await readLocalFleetDocument(fleetLayout(box.ctx.paths.fleetDir).document, { fleetCa: fleetCaPem(f.ctx), fleetId: fleetIdOf(f.ctx) })
-    assert.ok(doc)
-    if (req.expect !== box.id) throw new HobbyError('conflict', `the server at ${req.host} is not ${req.expect} (fake TLS)`)
-    const result = await dispatchFleetCall(
-      [...FLEET_ROUTES, ...nodeRoutes(box.ctx)],
-      { method: req.method, path: req.path, peer: await peerOf(req, fleetCaPem(f.ctx)), remoteAddress: AUTHORITY_IP, body: JSON.parse(JSON.stringify(req.body ?? null)) },
-      doc,
-      box.id
-    )
-    return { status: result.status, body: JSON.parse(JSON.stringify(result.body)) }
-  }
-}
-
-function wireNode(f: Fleet, node: FakeFleet): void {
-  node.system.fleetHttp = async (req) => {
-    const doc = await authorityDocument(f.ctx)
-    const result = await dispatchFleetCall(
-      [...FLEET_ROUTES, ...authorityRoutes(f.ctx)],
-      { method: req.method, path: req.path, peer: await peerOf(req, fleetCaPem(f.ctx)), remoteAddress: node.state.meshIp, body: JSON.parse(JSON.stringify(req.body ?? null)) },
-      doc,
-      'authority'
-    )
-    return { status: result.status, body: JSON.parse(JSON.stringify(result.body)) }
-  }
-}
-
-async function withFleet(fn: (f: Fleet) => Promise<void>): Promise<void> {
-  const fake = fakeFleet()
-  await withSocketDaemon(async (env, ctx) => {
-    ctx.fleetSystem = fake.system
-    const keyFile = join(mkdtempSync(join(tmpdir(), 'hobby-voters-key-')), 'k')
-    const init = await hobby(['fleet', 'init', '--name', 'acme', '--host', 'auth.acme.test', '--recovery-key-out', keyFile, '--json'], env)
-    assert.equal(init.code, 0, init.err.join('\n'))
-    const f: Fleet = { env, ctx, fake, boxes: new Map(), calls: [] }
-    wire(f)
-    await fn(f)
-  })
-}
-
-async function join_(f: Fleet, label: string, ip: string, opts: { noVote?: boolean } = {}): Promise<Box> {
-  const { token } = await createInvite(f.ctx, opts.noVote === true ? { noVote: true } : {})
-  const fake = fakeFleet({ meshIp: ip, meshOf: f.fake, clusterOf: f.fake })
-  fake.state.installed.delete('headscale')
-  wireNode(f, fake)
-  const ctx = buildContext(mkdtempSync(join(tmpdir(), 'hb-voter-')))
-  ctx.fleetSystem = fake.system
-  const result = await joinFleet(ctx, { token, label })
-  const box: Box = { ctx, fake, ip, label, id: result.node.id }
-  f.boxes.set(ip, box)
-  return box
-}
+import { AUTHORITY_IP, authorityDocument, fleetCaPem, fleetIdOf, hobby, join_, peerOf, withFleet, type Box, type Fleet } from './fleet-harness.js'
+import { buildContext } from './identity-helpers.js'
 
 function roles(doc: FleetDocument): string[] {
   return doc.members.map((m) => `${m.label}:${m.role}`)
