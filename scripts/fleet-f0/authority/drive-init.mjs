@@ -44,7 +44,7 @@ const { exportAuthority } = await import(`${DIST}/export.js`)
 const { generateRecoveryKey, recoveryKeyFile } = await import(`${DIST}/recovery.js`)
 const { FLEET_DOCUMENT_KEY, signFleetDocument, verifyFleetDocument } = await import(`${DIST}/document.js`)
 const { createCa } = await import(`${DIST}/ca.js`)
-const { resolvePaths } = await import('/repo/packages/core/dist/src/index.js')
+const { openStore, resolvePaths } = await import('/repo/packages/core/dist/src/index.js')
 
 const UNITS = {
   headscale: ['/etc/systemd/system/headscale.service', '/usr/lib/systemd/system/headscale.service', '/lib/systemd/system/headscale.service'],
@@ -207,6 +207,13 @@ const unitServiceManager = {
 }
 
 const paths = resolvePaths(process.env)
+
+// This node's own store, in the folder `hobby daemon` makes before it opens
+// one (cmdDaemon in packages/cli/src/cli/commands.ts).
+function nodeStore() {
+  mkdirSync(paths.home, { recursive: true, mode: 0o700 })
+  return openStore(paths.statePath)
+}
 const [command, ...args] = process.argv.slice(2)
 
 if (command === 'init') {
@@ -315,7 +322,7 @@ if (command === 'start' || command === 'stop' || command === 'restart') {
 
 if (command === 'node-listener') {
   const { startNodeListenerManager } = await import(`${DIST}/listener.js`)
-  const ctx = { paths, config: {}, store: { listProjects: () => [] }, identity: undefined, fleetSystem: defaultFleetSystem('linux') }
+  const ctx = { paths, config: {}, store: nodeStore(), identity: undefined, fleetSystem: defaultFleetSystem('linux') }
   const manager = startNodeListenerManager(ctx)
   const state = await manager.refresh()
   process.stderr.write(`node listener: ${JSON.stringify(state)}\n`)
@@ -326,7 +333,7 @@ if (command === 'node-listener') {
 
 if (command === 'status') {
   const { fleetStatus } = await import(`${DIST}/status.js`)
-  const ctx = { paths, config: {}, store: { listProjects: () => [] }, identity: undefined, fleetSystem: defaultFleetSystem('linux') }
+  const ctx = { paths, config: {}, store: nodeStore(), identity: undefined, fleetSystem: defaultFleetSystem('linux') }
   process.stdout.write(`${JSON.stringify(await fleetStatus(ctx))}\n`)
   process.exit(0)
 }
@@ -337,9 +344,9 @@ if (command === 'join') {
   const ctx = {
     paths,
     config: {},
-    // A fresh data node: no projects and no Organization (both refusals are
-    // unit-tested).
-    store: { listProjects: () => [] },
+    // A fresh data node: an empty store, which the join stamps, and no
+    // Organization (its refusal is unit-tested).
+    store: nodeStore(),
     identity: undefined,
     fleetSystem: { ...defaultFleetSystem('linux'), services: unitServiceManager },
   }
