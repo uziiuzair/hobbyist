@@ -1792,6 +1792,15 @@ stay.
     exactly one winner each, and a killed daemon's reservation was gone 60 s
     after the kill. No project there has a Postgres, so a branch or restore that is slow
     because of one has only been tested with fakes.
+52. **F3: one learner at a time, until it has caught up.** Both learners were
+    added back to back, and `80-voters-in-docker.sh` failed on it twice while
+    F4 was built: an etcd still starting reads the member list from the
+    cluster, and exits with `member count is unequal` when the second learner
+    was added since the list it was given. It would restart on the same list
+    and exit again until the promotion was undone after 120 s. The authority
+    now waits for the first to catch up before it adds the second
+    (`voters.ts` `caughtUp`). They are still promoted back to back, so the
+    two-voter window is the same.
 
 ## Open questions
 
