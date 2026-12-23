@@ -335,6 +335,10 @@ export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number |
             throw new Error('etcd refused adding the learner: etcdserver: unhealthy cluster')
           }
           if (cluster.members.filter((m) => m.isLearner).length >= 2) throw new Error('etcdserver: too many learner members in cluster')
+          // etcd 3.6.17, seen in 80-voters-in-docker.sh: a learner still
+          // starting exits with "member count is unequal" when another is
+          // added, and never comes up on the list it was given.
+          for (const m of cluster.members) if (m.isLearner && m.behind > 0) m.behind = Infinity
           const id = String(cluster.nextId++)
           cluster.members.push({ id, name: '', peerUrl, isLearner: true, started: false, behind: cluster.catchUpPolls })
           cluster.raftIndex++

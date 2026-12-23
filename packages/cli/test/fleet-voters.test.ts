@@ -139,11 +139,13 @@ test('one qualifying node waits for a second; --no-vote, a relayed path and an u
   })
 })
 
-test('a learner that does not catch up: both learners removed, their etcd stopped, their peer certificates revoked, one voter', async () => {
+test('a second learner that does not catch up: both learners removed, their etcd stopped, their peer certificates revoked, one voter', async () => {
   await withFleet(async (f) => {
     const a = await join_(f, 'box-a', '100.64.0.2')
     const b = await join_(f, 'box-b', '100.64.0.3')
-    f.fake.state.cluster.catchUpPolls = 1_000_000
+    // The first catches up at once, the second never does.
+    const cluster = f.fake.state.cluster
+    Object.defineProperty(cluster, 'catchUpPolls', { get: () => (cluster.members.length <= 2 ? 0 : 1_000_000) })
     f.fake.system.timing = { ...f.fake.system.timing, catchUpMs: 50 }
     await assert.rejects(promoteVoters(f.ctx), /did not catch up/)
     assert.deepEqual(etcdVoters(f), ['100.64.0.1:voter'])

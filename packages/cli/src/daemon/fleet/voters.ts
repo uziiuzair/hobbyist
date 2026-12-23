@@ -341,6 +341,27 @@ export interface VoterPassResult {
   resumed: string | null
 }
 
+// Waits until every one of these learners has caught up. Learners do not
+// vote, so nothing is at risk while this waits.
+async function caughtUp(a: Authority, nodes: FleetMember[]): Promise<void> {
+  const started = Date.now()
+  for (;;) {
+    const behind: string[] = []
+    const leader: IndexStatus = await rootIndex(a, (admin) => admin.status())
+    for (const node of nodes) {
+      try {
+        const own = await rootIndex(a, (admin) => admin.status(), node.meshAddress)
+        if (own.raftAppliedIndex < Math.floor(leader.raftIndex * CATCH_UP_RATIO)) behind.push(`${node.label} at ${own.raftAppliedIndex} of ${leader.raftIndex}`)
+      } catch (err) {
+        behind.push(`${node.label}: ${reason(err)}`)
+      }
+    }
+    if (behind.length === 0) return
+    if (Date.now() - started >= a.system.timing.catchUpMs) throw new HobbyError('runtime_unavailable', `the learners did not catch up within ${a.system.timing.catchUpMs / 1000} seconds: ${behind.join('; ')}`)
+    await a.system.sleep(a.system.timing.pollMs)
+  }
+}
+
 // Adds `nodes` (one or two) as learners, waits until each has caught up,
 // then promotes them back to back. Throws after taking them out again.
 async function addVoters(a: Authority, state: VoterState, nodes: FleetMember[]): Promise<number | null> {
@@ -372,24 +393,10 @@ async function addVoters(a: Authority, state: VoterState, nodes: FleetMember[]):
         cluster: clusterFrom(members, (await currentDocument(a)).document),
         clusterToken: authorityClusterToken(a.name),
       })
-    }
-    // Step 4: every learner caught up. Learners do not vote, so nothing is
-    // at risk while this waits.
-    const started = Date.now()
-    for (;;) {
-      const behind: string[] = []
-      const leader: IndexStatus = await rootIndex(a, (admin) => admin.status())
-      for (const node of nodes) {
-        try {
-          const own = await rootIndex(a, (admin) => admin.status(), node.meshAddress)
-          if (own.raftAppliedIndex < Math.floor(leader.raftIndex * CATCH_UP_RATIO)) behind.push(`${node.label} at ${own.raftAppliedIndex} of ${leader.raftIndex}`)
-        } catch (err) {
-          behind.push(`${node.label}: ${reason(err)}`)
-        }
-      }
-      if (behind.length === 0) break
-      if (Date.now() - started >= a.system.timing.catchUpMs) throw new HobbyError('runtime_unavailable', `the learners did not catch up within ${a.system.timing.catchUpMs / 1000} seconds: ${behind.join('; ')}`)
-      await a.system.sleep(a.system.timing.pollMs)
+      // Step 4, before the next learner is added: a new member reads the
+      // cluster's member list as its etcd starts, and exits with "member
+      // count is unequal" if one was added since the list it was given.
+      await caughtUp(a, nodes.slice(0, nodes.indexOf(node) + 1))
     }
   } catch (err) {
     await takeOut(a, state, nodes, `the promotion stopped before it began: ${reason(err)}`)
