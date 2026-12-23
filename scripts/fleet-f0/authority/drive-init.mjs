@@ -20,6 +20,16 @@
 //   bun drive-init.mjs join <token file> <label> [--resume]      joinFleet (join.ts) on a data node, as JSON
 //   bun drive-init.mjs reuse <token file>                        the join endpoint called again with the
 //                                                                token's secret and new keys, as JSON
+//   bun drive-init.mjs restart <service>                         stop, then start, a service from its unit
+//   bun drive-init.mjs node-listener                             a data node's fleet listener (listener.ts
+//                                                                startNodeListenerManager), until killed, as
+//                                                                a node's daemon serves it; it reaches its
+//                                                                services through the systemctl stand-in
+//   bun drive-init.mjs status                                    fleetStatus (status.ts) on this box, as JSON
+//
+// 80-voters-in-docker.sh puts a `systemctl` on PATH that calls this file's
+// start, stop, restart and the unit's text, so a daemon that asks systemd
+// to restart etcd (voter-node.ts) gets the same as on a real box.
 
 import { spawn, execFileSync } from 'node:child_process'
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync, chownSync, chmodSync } from 'node:fs'
@@ -80,7 +90,7 @@ function readEnvFile(path, env) {
   }
   for (const raw of readFileSync(file, 'utf8').split('\n')) {
     const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(raw)
-    if (m) env[m[1]] = m[2].replace(/^"(.*)"$/, '$1')
+    if (m) env[m[1]] = m[2].replace(/^"(.*)"$/, '$1').replace(/^'(.*)'$/, '$1')
   }
 }
 
@@ -295,10 +305,29 @@ if (command === 'export') {
   }
 }
 
-if (command === 'start' || command === 'stop') {
+if (command === 'start' || command === 'stop' || command === 'restart') {
   const [service] = args
   if (command === 'start') await unitServiceManager.start(service)
+  else if (command === 'restart') await unitServiceManager.restart(service)
   else await unitServiceManager.stop(service)
+  process.exit(0)
+}
+
+if (command === 'node-listener') {
+  const { startNodeListenerManager } = await import(`${DIST}/listener.js`)
+  const ctx = { paths, config: {}, store: { listProjects: () => [] }, identity: undefined, fleetSystem: defaultFleetSystem('linux') }
+  const manager = startNodeListenerManager(ctx)
+  const state = await manager.refresh()
+  process.stderr.write(`node listener: ${JSON.stringify(state)}\n`)
+  if (!state.running) process.exit(3)
+  process.on('SIGTERM', () => void manager.close().then(() => process.exit(0)))
+  setInterval(() => {}, 1 << 30)
+}
+
+if (command === 'status') {
+  const { fleetStatus } = await import(`${DIST}/status.js`)
+  const ctx = { paths, config: {}, store: { listProjects: () => [] }, identity: undefined, fleetSystem: defaultFleetSystem('linux') }
+  process.stdout.write(`${JSON.stringify(await fleetStatus(ctx))}\n`)
   process.exit(0)
 }
 
@@ -350,6 +379,8 @@ if (command === 'reuse') {
     process.exit(3)
   }
 }
+
+if (command === 'node-listener') await new Promise(() => {})
 
 process.stderr.write('usage: drive-init.mjs init <name> <host> <cert> <key> | check <cert name> | export <out> | start|stop <service> | join <token file> <label> | reuse <token file>\n')
 process.exit(2)
