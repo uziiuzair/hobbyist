@@ -40,6 +40,8 @@ import { deleteProject, handleRequest } from './routes.js'
 import { createStudioApp, FRONT_DOOR_HEADER } from './studio/routes.js'
 import { openIdentityIfPresent } from './identity.js'
 import { startFleetListenerManager, startNodeListenerManager } from './fleet/listener.js'
+import { startFleetIndex } from './fleet/index-loop.js'
+import { STAMP_MISMATCH } from './fleet/index-node.js'
 import { resolveProxyHosts } from './proxy-hosts.js'
 
 const execFileAsync = promisify(execFile)
@@ -542,6 +544,14 @@ export async function startDaemon(
     }
   }
 
+  // The project index (F4, fleet/index-loop.ts). Not awaited: an index out
+  // of reach must not hold up a start whose projects are already serving.
+  const fleetIndex = startFleetIndex(ctx)
+  ctx.fleetIndex = fleetIndex
+  void fleetIndex.refresh().then((state) => {
+    if (state.stamp !== null && state.stamp !== 'ok') console.error(`daemon: ${STAMP_MISMATCH} (fleet stamp ${state.stamp}), so nothing is written to the fleet's index`)
+    else if (state.error !== null) console.error(`daemon: the fleet's index: ${state.error}`)
+  })
 
   let shutdownPromise: Promise<void> | null = null
 
@@ -569,6 +579,7 @@ export async function startDaemon(
         tcpServer ? closeServer(tcpServer) : Promise.resolve(),
         dataPlane?.stopAccepting() ?? Promise.resolve(),
         fleetListener?.close() ?? Promise.resolve(),
+        fleetIndex.close(),
       ])
 
       await dataPlane?.stop(mode)

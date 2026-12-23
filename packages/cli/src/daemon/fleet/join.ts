@@ -35,9 +35,13 @@
 // fleet/ removed, and the operator asks for a new invite, since the
 // pre-auth key was spent at step 2.
 //
-// Not built (each is its own phase): the fleet stamp in the store, the
-// liveness key and registering this box's projects in the index (step 7,
-// F4); recording an identity node (step 8,
+// The rest of step 7 (F4) runs after the confirmation, because it is this
+// node writing the index as itself: the fleet stamp goes into the store with
+// the record of the join, then the node's index loop (index-loop.ts) starts
+// its liveness key and registers its projects. A join whose projects could
+// not be registered yet has still joined; the loop tries again every minute.
+//
+// Not built (each is its own phase): recording an identity node (step 8,
 // needs ADR 0026 Phase E); renewing this node's certificates (F1
 // "Renewal", POST /v1/fleet/certificates/renew); and this node's fleet
 // listener beyond the routes F3 needs (F5). Voter promotion (step 9) is the
@@ -48,7 +52,7 @@ import * as x509 from '@peculiar/x509'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { hostname } from 'node:os'
-import { HobbyError, type Paths } from '@hobby.sh/core'
+import { HobbyError, type Paths, type Store } from '@hobby.sh/core'
 import { getOrg } from '@hobby.sh/identity'
 import type { DaemonContext } from '../context.js'
 import { certPaths, readAuthorityRecord } from './authority.js'
@@ -84,6 +88,9 @@ export interface JoinRecord {
   nodeId?: string
   fleetId?: string
   joinedAt?: string
+  // When this node stamped its store (F4). A record without it is a join
+  // made before the stamp existed.
+  stampedAt?: string
 }
 
 export interface FleetJoinInput {
@@ -100,11 +107,13 @@ export interface FleetJoinResult {
   authority: { meshIp: string; listener: string }
   resumed: boolean
   fleetDocument: { epoch: number; members: Array<{ id: string; label: string; role: string }> }
+  // The first pass over this box's projects (F4), null when no daemon loop
+  // is there to run one. `error` is why it could not finish.
+  index: { registered: string[]; nameless: Array<{ name: string; node: string }>; error: string | null } | null
   notBuilt: string[]
 }
 
 export const JOIN_NOT_BUILT: readonly string[] = [
-  "the fleet stamp, this node's liveness key and its projects in the index (F4)",
   "renewing this node's certificates (F1, POST /v1/fleet/certificates/renew)",
   "this node's own fleet listener beyond what F3 asks of it (F5)",
 ]
@@ -127,6 +136,32 @@ export function isJoined(record: JoinRecord | null): boolean {
 // fleet node).
 export function isFleetMember(paths: Paths): boolean {
   return isJoined(readJoinRecord(fleetLayout(paths.fleetDir)))
+}
+
+export type StampState = 'ok' | 'missing' | 'mismatch'
+
+// The fleet stamp in the store against this node's configuration (F4 "The
+// fleet stamp"). Anything but `ok` means the store may be another box's:
+// the node keeps serving what it has and writes nothing to the index.
+export function stampState(store: Store, record: JoinRecord): StampState {
+  const stamp = store.getFleetStamp()
+  if (stamp === null) return 'missing'
+  return stamp.fleetId === record.fleetId && stamp.nodeId === record.nodeId ? 'ok' : 'mismatch'
+}
+
+// A node that joined before the stamp existed (F2, F3) has no stamp and no
+// `stampedAt`. It is stamped once: such a node never wrote a project record,
+// so there is nothing in the index a wrong data folder could remove. After
+// that a missing stamp is a mismatch like any other. The stamp goes first,
+// so stopping between the two writes only repeats this.
+export function adoptStamp(ctx: DaemonContext): boolean {
+  const layout = fleetLayout(ctx.paths.fleetDir)
+  const record = readJoinRecord(layout)
+  if (record === null || !isJoined(record) || record.stampedAt !== undefined || record.fleetId === undefined || record.nodeId === undefined) return false
+  if (stampState(ctx.store, record) !== 'missing') return false
+  ctx.store.setFleetStamp({ fleetId: record.fleetId, nodeId: record.nodeId })
+  saveJoinRecord(layout, { ...record, stampedAt: new Date().toISOString() })
+  return true
 }
 
 // This box's host name as a label, or null when it does not make one.
@@ -375,7 +410,9 @@ async function runJoin(ctx: DaemonContext, system: FleetSystem, input: FleetJoin
   // Joined: the secret and the pre-auth key are no use to anyone now.
   if (current.token !== undefined) {
     delete current.token
+    ctx.store.setFleetStamp({ fleetId, nodeId })
     current.joinedAt = new Date().toISOString()
+    current.stampedAt = current.joinedAt
     saveJoinRecord(layout, current)
   }
   const document = await readLocalFleetDocument(layout.document, { fleetCa: readFileSync(layout.nodeFleetCa, 'utf8'), fleetId })
@@ -383,12 +420,14 @@ async function runJoin(ctx: DaemonContext, system: FleetSystem, input: FleetJoin
   // The node's own fleet listener, which the authority calls to make it a
   // voter (F3). Never throws: a failure is its state's reason.
   await ctx.fleetListener?.refresh()
+  const index = await ctx.fleetIndex?.refresh()
   return {
     fleet: { id: fleetId, name: document.document.name, host: current.fleet.host },
     node: { id: nodeId, label: current.label, meshIp },
     authority: { meshIp: current.fleet.authorityMeshIp, listener: `https://${current.fleet.authorityMeshIp.includes(':') ? `[${current.fleet.authorityMeshIp}]` : current.fleet.authorityMeshIp}:${current.fleet.authorityPort}` },
     resumed,
     fleetDocument: { epoch: document.document.epoch, members: document.document.members.map((m) => ({ id: m.id, label: m.label, role: m.role })) },
+    index: index === undefined ? null : { registered: index.last?.registered ?? [], nameless: index.last?.nameless ?? [], error: index.error },
     notBuilt: [...JOIN_NOT_BUILT],
   }
 }

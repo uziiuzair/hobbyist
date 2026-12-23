@@ -48,6 +48,10 @@ import { initFleet } from './fleet/init.js'
 import { createInvite } from './fleet/invites.js'
 import { isFleetMember, joinFleet } from './fleet/join.js'
 import { fleetStatus } from './fleet/status.js'
+import { reconcileIndex } from './fleet/index-loop.js'
+import { conflictRefusal, createInFleet, listFleet, refusalElsewhere, releaseAfterDelete, requireDeletable, requirePlacementHere, thisNode } from './fleet/index-node.js'
+import type { NameChange } from './fleet/index-view.js'
+import { repairNames } from './fleet/names-repair.js'
 import { allowVoter, demoteVoter, promoteVoters } from './fleet/voters.js'
 import { accessOfCaller } from './studio/authorize.js'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -308,9 +312,19 @@ async function createProjectRoute(ctx: DaemonContext, req: IncomingMessage): Pro
   validateName(name)
   refuseSleepPolicyForDeveloper(req, 'sleepAfterSeconds' in fields)
   const sleepAfterSeconds = parseSleepAfterSeconds(fields['sleepAfterSeconds'], 'POST /v1/projects')
-  return ctx.store.createProject({
-    name,
-    sleepAfterSeconds: sleepAfterSeconds === undefined ? ctx.config.sleepAfterSeconds : sleepAfterSeconds,
+  const on = fields['on']
+  if (on !== undefined) {
+    if (typeof on !== 'string' || on.length === 0) throw new HobbyError('usage', 'on must be a node of this fleet, by label or id')
+    await requirePlacementHere(ctx, name, on)
+  }
+  return createInFleet(ctx, name, {
+    make: async (id) =>
+      ctx.store.createProject({
+        name,
+        sleepAfterSeconds: sleepAfterSeconds === undefined ? ctx.config.sleepAfterSeconds : sleepAfterSeconds,
+        ...(id === undefined ? {} : { id }),
+      }),
+    undo: () => undoCreate(ctx, name),
   })
 }
 
@@ -467,8 +481,33 @@ export async function deleteProject(ctx: DaemonContext, name: string): Promise<v
   await deleteProjectRoute(ctx, name)
 }
 
+// Taking back a project that was only just made. Never refused for an index
+// out of reach, as a delete is, because losing the index is one reason to be
+// here: reconcile removes whatever record is left (ADR 0024 F4).
+export async function undoCreate(ctx: DaemonContext, name: string): Promise<void> {
+  const project = getProjectByNameOrThrow(ctx, name)
+  try {
+    await deleteLocalProject(ctx, project)
+  } finally {
+    await releaseAfterDelete(ctx, project)
+  }
+}
+
+// On a fleet node the index is asked first and told last (ADR 0024 F4). The
+// row goes even when the teardown reports failures, so the name is released
+// then too.
 async function deleteProjectRoute(ctx: DaemonContext, name: string): Promise<RouteResult> {
   const project = getProjectByNameOrThrow(ctx, name)
+  await requireDeletable(ctx, project)
+  try {
+    return await deleteLocalProject(ctx, project)
+  } finally {
+    if (ctx.store.getProject(project.id) === null) await releaseAfterDelete(ctx, project)
+  }
+}
+
+async function deleteLocalProject(ctx: DaemonContext, project: Project): Promise<RouteResult> {
+  const name = project.name
   const resources = ctx.store.listResources(project.id)
   // A released project's data directory is open in the user's own compose
   // stack (issue #172): deleting it here destroyed the cluster they had just
@@ -1672,9 +1711,13 @@ async function connectionRoute(ctx: DaemonContext, id: string): Promise<RouteRes
           proxyPort: ctx.config.proxyPort,
           viaProxy: true,
         })}?sslmode=require`
+  // On a fleet node, which node this is (ADR 0024 F5). From this box's own
+  // files, never the index: a connection to a project here must not depend
+  // on it.
+  const node = await thisNode(ctx).catch(() => null)
   return {
     status: 200,
-    body: { connectionString: value, tailnetConnectionString: tailnetValue, publicConnectionString: publicValue },
+    body: { connectionString: value, tailnetConnectionString: tailnetValue, publicConnectionString: publicValue, ...(node === null ? {} : { node }) },
   }
 }
 
@@ -2773,11 +2816,12 @@ async function restoreSnapshotRoute(ctx: DaemonContext, req: IncomingMessage, id
     // restoreInPlace makes its own, fuller refusal for a project that is gone.
     const project = ctx.store.getProjectByName(found.manifest.project.name)
     if (project !== null) {
+      refuseIfDisputed(ctx, project.name)
       refusePausingPinned(ctx, project, allowPause, 'an in-place restore')
     }
   }
 
-  const result = await restoreSnapshot(ctx, id, inPlace ? { inPlace: true } : { as })
+  const result = await restoreSnapshot(ctx, id, inPlace ? { inPlace: true } : { as, remove: undoCreate })
   return {
     status: inPlace ? 200 : 201,
     body: {
@@ -3291,8 +3335,17 @@ export const ROUTES: readonly RouteDef[] = [
     // studio listener. The detail is in GET /v1/preflight (`hobby init`).
     handler: (ctx) => {
       const proxy = ctx.proxyHealth?.().state
-      if (proxy === undefined) return { status: 200, body: { status: 'ok' } }
-      return { status: 200, body: { status: proxy === 'failed' ? 'degraded' : 'ok', proxy } }
+      // A fleet node whose data folder is another box's (ADR 0024 F4, "The
+      // fleet stamp"). Absent otherwise, and on every box in no fleet.
+      const stamp = ctx.fleetIndex?.state().stamp ?? 'ok'
+      return {
+        status: 200,
+        body: {
+          status: proxy === 'failed' || stamp !== 'ok' ? 'degraded' : 'ok',
+          ...(proxy === undefined ? {} : { proxy }),
+          ...(stamp === 'ok' ? {} : { fleet: 'stamp-mismatch' }),
+        },
+      }
     },
   },
   {
@@ -3549,11 +3602,47 @@ export const ROUTES: readonly RouteDef[] = [
   {
     // GET /v1/fleet: `hobby fleet status` (Surface; F3 gives it the voters).
     // Socket-only until ADR 0026 Phase E: it lists every member's mesh
-    // address. The MCP tool the Surface table names is not built.
+    // address. MCP reaches it over the socket (hobby_fleet_status).
     method: 'GET',
     pattern: 'v1/fleet',
     access: { class: 'socket-only' },
     handler: async (ctx) => ({ status: 200, body: await fleetStatus(ctx) }),
+  },
+  {
+    // POST /v1/fleet/reconcile: this node's minute pass over the project
+    // index, now (F4 "Reconcile", fleet/index-loop.ts). `apply` also removes
+    // the records the mass-removal guard held back. Socket-only.
+    method: 'POST',
+    pattern: 'v1/fleet/reconcile',
+    access: { class: 'socket-only' },
+    handler: async (ctx, req) => {
+      const body = await readJsonBody(req)
+      const apply = isRecord(body) ? body['apply'] : undefined
+      if (apply !== undefined && typeof apply !== 'boolean') throw new HobbyError('usage', 'apply must be a boolean', 'POST /v1/fleet/reconcile expects { "apply"?: boolean }')
+      const result = await reconcileIndex(ctx, { apply: apply === true })
+      ctx.fleetIndex?.passed(result)
+      return { status: 200, body: result }
+    },
+  },
+  {
+    // POST /v1/fleet/names/repair: rebuild every name from the project
+    // records (F4 "Repairing names", fleet/names-repair.ts). Socket-only on
+    // the authority. Without `changes` it changes nothing and answers with
+    // what it would do; with the list the operator confirmed, it does that.
+    method: 'POST',
+    pattern: 'v1/fleet/names/repair',
+    access: { class: 'socket-only' },
+    handler: async (ctx, req) => {
+      const body = await readJsonBody(req)
+      const changes = isRecord(body) ? body['changes'] : undefined
+      if (changes !== undefined && !(Array.isArray(changes) && changes.every(isRecord))) {
+        throw new HobbyError('usage', 'changes must be the list an earlier answer gave', 'POST /v1/fleet/names/repair expects { "changes"?: [...] }')
+      }
+      const confirmed = (changes as Array<Record<string, unknown>> | undefined)?.map(
+        ({ name, from, to, modRevision, lastSeenOn }) => ({ name, from, to, modRevision, lastSeenOn }) as NameChange
+      )
+      return { status: 200, body: await repairNames(ctx, confirmed) }
+    },
   },
   {
     // POST /v1/fleet/voters/promote: a pass of voter promotion now, rather
@@ -3757,7 +3846,7 @@ export const ROUTES: readonly RouteDef[] = [
     access: guard('box.manage'),
     handler: async (ctx, req) => {
       const request = readImportRequest(await readJsonBody(req))
-      return { status: 200, body: { import: await runImport(ctx, request, { deleteProject }) } }
+      return { status: 200, body: { import: await runImport(ctx, request, { deleteProject: undoCreate }) } }
     },
   },
   {
@@ -3776,14 +3865,27 @@ export const ROUTES: readonly RouteDef[] = [
     // guessing from its own config, which may not match (issue #110).
     method: 'GET',
     pattern: 'v1/projects',
+    //
+    // `?fleet=true` adds every project in the fleet with its node, read from
+    // the index (ADR 0024 F5 "Before Phase E"). Asked for rather than always
+    // there, so a plain listing never waits on etcd. Refused to a signed-in
+    // person: which of the fleet's projects they may see is ADR 0026's to
+    // say, and cannot be asked yet.
     access: { class: 'guarded', permission: 'project.read', acrossProjects: true },
-    handler: (ctx, req) => ({
-      status: 200,
-      body: {
-        projects: visibleProjects(req, ctx.store.listProjects()).map((project) => projectFor(req, project)),
-        defaultSleepAfterSeconds: ctx.config.sleepAfterSeconds,
-      },
-    }),
+    handler: async (ctx, req, _params, url) => {
+      const wide = url.searchParams.get('fleet') === 'true'
+      if (wide && callerOf(req).kind === 'account') {
+        throw new HobbyError('forbidden', 'only the box owner can list projects across the fleet', 'leave out ?fleet=true for the projects on this node')
+      }
+      return {
+        status: 200,
+        body: {
+          projects: visibleProjects(req, ctx.store.listProjects()).map((project) => projectFor(req, project)),
+          defaultSleepAfterSeconds: ctx.config.sleepAfterSeconds,
+          ...(wide ? { fleet: await listFleet(ctx) } : {}),
+        },
+      }
+    },
   },
   {
     method: 'POST',
@@ -4119,7 +4221,46 @@ async function dispatch(ctx: DaemonContext, req: IncomingMessage): Promise<Route
   for (const [key, value] of Object.entries(found.params)) {
     params[key] = decodeURIComponent(value)
   }
-  return await found.route.handler(ctx, req, params, url)
+  if (method !== 'GET' && found.route.pattern !== 'v1/projects/:name') refuseChangeInConflict(ctx, found.route.pattern, params)
+  try {
+    return await found.route.handler(ctx, req, params, url)
+  } catch (err) {
+    // The box owner asking about a project this node does not have may mean
+    // one on another node (ADR 0024 F5 "The box owner"). Asked only once the
+    // answer here is "no such project", and never for a signed-in person,
+    // who is told nothing about projects they may not see.
+    const name = params['name']
+    if (
+      err instanceof HobbyError &&
+      err.code === 'project_not_found' &&
+      name !== undefined &&
+      found.route.pattern.startsWith('v1/projects/:name') &&
+      callerOf(req).kind !== 'account' &&
+      ctx.store.getProjectByName(name) === null
+    ) {
+      throw (await refusalElsewhere(ctx, name)) ?? err
+    }
+    throw err
+  }
+}
+
+const SERVING = /\/(start|stop|query|diff|eject|snapshots|queue\/messages)$/
+
+// F4 "Finding a project's owner": changes to a project whose ownership is in
+// conflict wait for `hobby fleet names repair`. From the last reconcile
+// pass, so no change to a running project waits on etcd. Using the project
+// (start, stop, a query, a queue message) goes on throughout, and so do a
+// snapshot and an eject, since you can always leave. A delete is checked
+// against the index itself (requireDeletable).
+function refuseChangeInConflict(ctx: DaemonContext, pattern: string, params: Record<string, string>): void {
+  if ((ctx.fleetIndex?.state().last?.conflicts ?? []).length === 0 || SERVING.test(pattern)) return
+  const resource = pattern.startsWith('v1/resources/:id') ? ctx.store.getResource(params['id'] ?? '') : null
+  const name = pattern.startsWith('v1/projects/:name') ? params['name'] : resource === null ? undefined : ctx.store.getProject(resource.projectId)?.name
+  if (name !== undefined) refuseIfDisputed(ctx, name)
+}
+
+function refuseIfDisputed(ctx: DaemonContext, name: string): void {
+  if (ctx.fleetIndex?.state().last?.conflicts.some((c) => c.name === name) === true) throw conflictRefusal(name)
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {

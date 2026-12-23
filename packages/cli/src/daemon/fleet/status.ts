@@ -15,11 +15,14 @@ import type { Paths } from '@hobby.sh/core'
 import type { DaemonContext } from '../context.js'
 import { authorityIndexConnection, certPaths, readAuthorityRecord, isFinished } from './authority.js'
 import { caFiles, readPeerRevocationList } from './ca-store.js'
-import { ETCD_SERVER_NAME, parseCertificate } from './ca.js'
+import { parseCertificate } from './ca.js'
 import { readLocalFleetDocument, type FleetDocument } from './document.js'
-import { ETCD_CLIENT_PORT, fleetLayout } from './etcd-config.js'
+import { fleetLayout } from './etcd-config.js'
 import type { IndexConnection, IndexMember } from './index-client.js'
-import { isJoined, readJoinRecord } from './join.js'
+import { readRecreated, type RecreatedName } from './index-loop.js'
+import { fleetSelf, listingOf, nodeIndexConnection, readIndex, voterIps, withIndex, type FleetListing } from './index-node.js'
+import { planReconcile } from './index-view.js'
+import { isJoined, readJoinRecord, stampState, type StampState } from './join.js'
 import { defaultFleetSystem, type FleetSystem } from './system.js'
 import { readVoterState } from './voters.js'
 
@@ -36,6 +39,8 @@ export interface MemberStatus {
   health: { ok: boolean; ms: number; error: string | null } | null
   // Why a non-voter is not a voter, from the authority's last pass.
   why: string | null
+  // Its `live` key is in the index. Null when the index could not be read.
+  live: boolean | null
 }
 
 export interface CertificateStatus {
@@ -43,6 +48,27 @@ export interface CertificateStatus {
   notAfter: string
   // `warning` from 60 days before expiry, `error` from 14 (F1 "Renewal").
   level: 'ok' | 'warning' | 'error'
+}
+
+// The project index as this box reads it now (F4).
+export interface IndexStatusReport {
+  // Why it could not be read, and then the lists that come from it are empty.
+  error: string | null
+  // `ok`, or this box's store is not the one that joined, and it writes
+  // nothing to the index.
+  stamp: StampState
+  projects: FleetListing['projects']
+  conflicts: FleetListing['conflicts']
+  // Names this node put back because their key was missing.
+  recreated: RecreatedName[]
+  // This node's records with no project here. `held` means there are too many
+  // to remove unasked, and `hobby fleet reconcile --apply` removes them.
+  candidates: Array<{ projectId: string; name: string }>
+  held: boolean
+  // This node's projects whose name another node has.
+  nameless: Array<{ name: string; node: string }>
+  lastReconcileAt: string | null
+  reconcileError: string | null
 }
 
 export interface FleetStatus {
@@ -62,14 +88,12 @@ export interface FleetStatus {
     peerRevocationList: { number: number; revoked: number }
   } | null
   certificates: CertificateStatus[]
+  // Null on a box in no fleet.
+  index: IndexStatusReport | null
 }
 
 function reason(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
-}
-
-function endpoint(ip: string): string {
-  return ip.includes(':') ? `https://[${ip}]:${ETCD_CLIENT_PORT}` : `https://${ip}:${ETCD_CLIENT_PORT}`
 }
 
 function certificatesOf(paths: Paths, files: readonly string[], now: Date): CertificateStatus[] {
@@ -109,8 +133,42 @@ function membersFrom(document: FleetDocument, etcdMembers: IndexMember[] | null,
       etcd: etcdMembers === null ? 'unknown' : em === undefined ? 'none' : em.isLearner ? 'learner' : 'voter',
       health: null,
       why: m.role === 'nonvoter' ? (why[m.id] ?? null) : null,
+      live: null,
     }
   })
+}
+
+async function indexStatus(ctx: DaemonContext, stamp: StampState, members: MemberStatus[]): Promise<IndexStatusReport> {
+  const loop = ctx.fleetIndex?.state()
+  const report: IndexStatusReport = {
+    error: null,
+    stamp,
+    projects: [],
+    conflicts: [],
+    recreated: readRecreated(ctx.paths),
+    candidates: [],
+    held: false,
+    nameless: [],
+    lastReconcileAt: loop?.lastPassAt ?? null,
+    reconcileError: loop?.error ?? null,
+  }
+  try {
+    const self = await fleetSelf(ctx)
+    if (self === null) return report
+    const { view, memory } = await withIndex(ctx, self, (admin) => readIndex(ctx, self, admin))
+    for (const m of members) m.live = view.live.has(m.id)
+    const { projects, conflicts } = listingOf(self, view, memory)
+    const plan = planReconcile(view, self.nodeId, stamp === 'ok' ? ctx.store.listProjects() : [])
+    return {
+      ...report,
+      projects,
+      conflicts,
+      ...(stamp === 'ok' ? { candidates: plan.candidates.map((c) => ({ projectId: c.projectId, name: c.name })), held: plan.held } : {}),
+      nameless: loop?.last?.nameless ?? [],
+    }
+  } catch (err) {
+    return { ...report, error: reason(err) }
+  }
 }
 
 export async function fleetStatus(ctx: DaemonContext, now: Date = new Date()): Promise<FleetStatus> {
@@ -127,6 +185,7 @@ export async function fleetStatus(ctx: DaemonContext, now: Date = new Date()): P
     etcd: { reachable: false, error: null, clusterId: null, voters: 0, learners: 0 },
     voters: null,
     certificates: [],
+    index: null,
   }
   const authority = readAuthorityRecord(layout)
   if (authority !== null) {
@@ -180,6 +239,7 @@ export async function fleetStatus(ctx: DaemonContext, now: Date = new Date()): P
         peerRevocationList: { number: list.number, revoked: list.entries.length },
       },
       certificates: certificatesOf(paths, ['node-client', 'listener', 'etcd-server', 'etcd-peer', 'root'], now),
+      index: await indexStatus(ctx, 'ok', members),
     }
   }
 
@@ -187,20 +247,13 @@ export async function fleetStatus(ctx: DaemonContext, now: Date = new Date()): P
   if (!isJoined(record) || record?.nodeId === undefined || record.meshIp === undefined || record.fleetId === undefined) return empty
   const fleetCa = readFileSync(layout.nodeFleetCa, 'utf8')
   const doc = await readLocalFleetDocument(layout.document, { fleetCa, fleetId: record.fleetId })
-  const client = certPaths(layout, 'node-client')
-  const conn = (ips: string[]): IndexConnection => ({
-    endpoints: ips.map(endpoint),
-    serverName: ETCD_SERVER_NAME,
-    caPem: fleetCa,
-    certPem: readFileSync(client.cert, 'utf8'),
-    keyPem: readFileSync(client.key, 'utf8'),
-  })
-  const voterIps = doc?.document.members.filter((m) => m.role === 'authority' || m.role === 'voter').map((m) => m.meshAddress) ?? []
+  const conn = (ips: string[]): IndexConnection => nodeIndexConnection(layout, fleetCa, ips)
+  const voters = doc === null ? [] : voterIps(doc.document)
   let etcdMembers: IndexMember[] | null = null
   let error: string | null = null
   let clusterId: string | null = null
-  if (voterIps.length > 0) {
-    const admin = system.openIndex(conn(voterIps))
+  if (voters.length > 0) {
+    const admin = system.openIndex(conn(voters))
     try {
       etcdMembers = await admin.memberList()
       clusterId = (await admin.status()).clusterId
@@ -235,5 +288,6 @@ export async function fleetStatus(ctx: DaemonContext, now: Date = new Date()): P
     },
     voters: null,
     certificates: certificatesOf(paths, ['node-client', 'listener', 'etcd-server', 'etcd-peer'], now),
+    index: await indexStatus(ctx, stampState(ctx.store, record), members),
   }
 }

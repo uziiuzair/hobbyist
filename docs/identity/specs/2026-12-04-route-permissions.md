@@ -46,6 +46,8 @@ The permissions, what each covers, and which cannot be contained are in
 | `POST /v1/fleet/invites` | socket-only |
 | `POST /v1/fleet/join` | socket-only |
 | `GET /v1/fleet` | socket-only |
+| `POST /v1/fleet/reconcile` | socket-only |
+| `POST /v1/fleet/names/repair` | socket-only |
 | `POST /v1/fleet/voters/promote` | socket-only |
 | `POST /v1/fleet/voters/:node/demote` | socket-only |
 | `POST /v1/fleet/voters/:node/allow` | socket-only |

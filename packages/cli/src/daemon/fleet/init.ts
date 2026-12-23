@@ -485,6 +485,8 @@ async function runInit(
     ctx.fleetListener === undefined
       ? { running: false, url: null, reason: 'this daemon is not in authority mode (HOBBY_FLEET_ROLE=authority)' }
       : await ctx.fleetListener.refresh()
+  // The authority's own liveness key (F4, index-loop.ts).
+  await ctx.fleetIndex?.refresh()
   let headscaleNodeId: string | null = null
   try {
     const node = (await system.headscale.listNodes()).find((n) => n.ipAddresses.includes(meshIp))
