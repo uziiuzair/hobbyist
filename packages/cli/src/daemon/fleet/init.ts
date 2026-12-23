@@ -504,7 +504,7 @@ async function runInit(
     },
     headscale: { serverUrl: `https://${host}`, tls: current.tls ?? tls.mode, user: FLEET_HEADSCALE_USER },
     mesh: { ip: meshIp, hostname: AUTHORITY_HOSTNAME, headscaleNodeId },
-    etcd: { endpoint, version: status.version, memberId: status.memberId, authEnabled: status.authEnabled, made },
+    etcd: { endpoint, version: status.version, memberId: status.memberId, authEnabled: status.authEnabled === true, made },
     dns,
     fleetDocument: {
       key: FLEET_DOCUMENT_KEY,

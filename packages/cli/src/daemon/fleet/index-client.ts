@@ -49,7 +49,9 @@ export interface IndexStatus {
   // The cluster id every response's header carries. The fleet document
   // records it as `etcdClusterId` (F4).
   clusterId: string
-  authEnabled: boolean
+  // null when this caller cannot say: on a learner, or as a user that is
+  // not root.
+  authEnabled: boolean | null
   // Raft's committed and applied index on the member that answered, and
   // whether it is a learner: how far a learner has caught up (F3).
   raftIndex: number
@@ -138,13 +140,23 @@ export const openIndexAdmin: OpenIndexAdmin = (conn) => {
     async status() {
       try {
         const status = await client.maintenance.status(deadline())
-        const auth = await client.auth.authStatus(deadline())
+        // A learner serves Status but refuses AuthStatus ("rpc not supported
+        // for learner"), and etcd gives AuthStatus to root only (a node's own
+        // user is refused), both seen in 80-voters-in-docker.sh. Either way
+        // the answer is null: this caller cannot say.
+        const auth =
+          status.isLearner === true
+            ? null
+            : await client.auth.authStatus(deadline()).catch((err: unknown) => {
+                if (/permission denied/i.test(err instanceof Error ? err.message : String(err))) return null
+                throw err
+              })
         return {
           version: status.version,
           leader: status.leader,
           memberId: status.header.member_id,
           clusterId: status.header.cluster_id,
-          authEnabled: auth.enabled,
+          authEnabled: auth === null ? null : auth.enabled,
           raftIndex: Number(status.raftIndex),
           raftAppliedIndex: Number(status.raftAppliedIndex),
           isLearner: status.isLearner === true,

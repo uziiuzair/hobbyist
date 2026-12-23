@@ -246,9 +246,9 @@ export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number |
             if (!only.started) throw new Error('connect ECONNREFUSED (fake learner not started)')
             if (only.behind > 0) {
               only.behind--
-              return { version: '3.6.17', leader: '42', memberId: only.id, clusterId: '7', authEnabled: state.etcd.authEnabled, raftIndex: 2, raftAppliedIndex: 2, isLearner: true }
+              return { version: '3.6.17', leader: '42', memberId: only.id, clusterId: '7', authEnabled: null, raftIndex: 2, raftAppliedIndex: 2, isLearner: true }
             }
-            return { version: '3.6.17', leader: '42', memberId: only.id, clusterId: '7', authEnabled: state.etcd.authEnabled, raftIndex: cluster.raftIndex, raftAppliedIndex: cluster.raftIndex, isLearner: true }
+            return { version: '3.6.17', leader: '42', memberId: only.id, clusterId: '7', authEnabled: null, raftIndex: cluster.raftIndex, raftAppliedIndex: cluster.raftIndex, isLearner: true }
           }
           if (only !== undefined && !only.started) throw new Error('connect ECONNREFUSED (fake member not started)')
           ensureRunning()
