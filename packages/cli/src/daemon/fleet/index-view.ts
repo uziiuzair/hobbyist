@@ -223,10 +223,13 @@ export function ownedProjects(view: IndexView, memory: Memory): FleetProject[] {
 // Only while its ready record is really disputed. A project that lost its
 // name (passed over by a repair, or never registered because another node
 // has the name) is nobody else's, so it can be changed and deleted: that is
-// its way out. A missing name is reconcile's to put back, not a dispute.
+// its way out. A missing name is reconcile's to put back, not a dispute,
+// unless another node has a ready record for it too.
 export function blocksOwnChanges(view: IndexView, memory: Memory, self: string, project: { id: string; name: string }): NameConflict | null {
   const record = view.records.find((r) => r.node === self && r.projectId === project.id && r.state === 'ready')
-  if (record === undefined || isPassedOver(view, record) || !view.names.has(project.name)) return null
+  if (record === undefined || isPassedOver(view, record)) return null
+  const rival = view.records.some((r) => r !== record && r.state === 'ready' && r.name === project.name && !isPassedOver(view, r))
+  if (!view.names.has(project.name) && !rival) return null
   const owner = ownerOf(view, project.name, memory)
   return owner.kind === 'conflict' ? { name: project.name, reason: owner.reason, nodes: owner.nodes } : null
 }

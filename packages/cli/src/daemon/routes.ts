@@ -4238,6 +4238,10 @@ async function dispatch(ctx: DaemonContext, req: IncomingMessage): Promise<Route
       callerOf(req).kind !== 'account' &&
       ctx.store.getProjectByName(name) === null
     ) {
+      // The route threw before reading the request's body. Under Bun, a request
+      // answered after a wait with its body unread is never counted as done,
+      // and server.close(), so the daemon's shutdown, waits for it forever.
+      req.resume()
       throw (await refusalElsewhere(ctx, name)) ?? err
     }
     throw err

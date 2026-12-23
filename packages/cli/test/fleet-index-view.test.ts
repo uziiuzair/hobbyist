@@ -132,6 +132,11 @@ test('both sides of a dispute have their changes held, and nothing else does', (
   assert.notEqual(blocksOwnChanges(v, NOTHING, B, { id: 'p1', name: 'shop' }), null)
   assert.notEqual(blocksOwnChanges(v, NOTHING, C, { id: 'p2', name: 'shop' }), null)
   assert.equal(blocksOwnChanges(v, NOTHING, B, { id: 'p3', name: 'blog' }), null)
+  // The name key gone as well: still a dispute with a rival record, and only
+  // reconcile's to mend without one.
+  const unnamed = view([record(B, 'p1', 'shop'), record(C, 'p2', 'shop'), record(B, 'p3', 'blog')])
+  assert.notEqual(blocksOwnChanges(unnamed, NOTHING, B, { id: 'p1', name: 'shop' }), null)
+  assert.equal(blocksOwnChanges(unnamed, NOTHING, B, { id: 'p3', name: 'blog' }), null)
   // Never registered: another node has the name, and this copy is nobody's.
   assert.equal(blocksOwnChanges(v, NOTHING, A, { id: 'p8', name: 'shop' }), null)
   assert.deepEqual(conflictsIn(v, NOTHING).map((c) => c.name), ['shop'])
