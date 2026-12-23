@@ -263,3 +263,39 @@ test('createProject records a parent and an expiry, and round-trips them', () =>
     store.close()
   }
 })
+
+test('createProject takes an id made beforehand, for a fleet name reservation', () => {
+  const store = openStore(':memory:')
+  try {
+    const project = store.createProject({ name: 'shop', sleepAfterSeconds: null, id: '7e6a6a3e-0b8c-4c0e-9c1d-3f0d4c1c9a11' })
+    assert.equal(project.id, '7e6a6a3e-0b8c-4c0e-9c1d-3f0d4c1c9a11')
+    assert.equal(store.getProjectByName('shop')?.id, project.id)
+  } finally {
+    store.close()
+  }
+})
+
+test('the fleet stamp is one row, and remembered owners are one row per project, on a database made before either existed', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hobby-store-fleet-'))
+  const path = join(dir, 'state.db')
+  try {
+    openStore(path).close()
+    const db = openDatabase(path)
+    db.exec('DROP TABLE fleet_stamp; DROP TABLE fleet_owners;')
+    db.close()
+    const store = openStore(path)
+    try {
+      assert.equal(store.getFleetStamp(), null)
+      store.setFleetStamp({ fleetId: 'f1', nodeId: 'node-a' })
+      store.setFleetStamp({ fleetId: 'f2', nodeId: 'node-b' })
+      assert.deepEqual(store.getFleetStamp(), { fleetId: 'f2', nodeId: 'node-b' })
+      store.rememberFleetOwner({ projectId: 'p1', nodeId: 'node-a', settledAt: 0 })
+      store.rememberFleetOwner({ projectId: 'p1', nodeId: 'node-b', settledAt: 7 })
+      assert.deepEqual(store.listFleetOwners(), [{ projectId: 'p1', nodeId: 'node-b', settledAt: 7 }])
+    } finally {
+      store.close()
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

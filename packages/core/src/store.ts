@@ -29,6 +29,10 @@ export interface Store {
     sleepAfterSeconds: number | null
     parentId?: ProjectId | null
     expiresAt?: Date | null
+    // Made by the store when omitted. A fleet node passes one, because its
+    // name reservation in the index names the id before the row exists
+    // (ADR 0024 F4).
+    id?: ProjectId
   }): Project
   getProject(id: ProjectId): Project | null
   getProjectByName(name: string): Project | null
@@ -52,7 +56,26 @@ export interface Store {
   updateResourceConfig(id: ResourceId, config: ResourceConfig): void
   deleteResource(id: ResourceId): void
   allocatePort(from: number, to: number, exclude?: number[]): number
+  // ADR 0024 F4. The fleet stamp is the one row saying which fleet and node
+  // this store belongs to; null on a box that never joined a fleet.
+  getFleetStamp(): FleetStamp | null
+  setFleetStamp(stamp: FleetStamp): void
+  // The node this box last confirmed as each project's owner, by project id,
+  // with the authority's newest repair it was accepted under (0 for none).
+  listFleetOwners(): RememberedOwner[]
+  rememberFleetOwner(owner: RememberedOwner): void
   close(): void
+}
+
+export interface FleetStamp {
+  fleetId: string
+  nodeId: string
+}
+
+export interface RememberedOwner {
+  projectId: ProjectId
+  nodeId: string
+  settledAt: number
 }
 
 interface ProjectRow {
@@ -102,6 +125,18 @@ CREATE TABLE IF NOT EXISTS resources (
   last_active_at TEXT,
   created_at TEXT NOT NULL,
   UNIQUE(project_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS fleet_stamp (
+  one INTEGER PRIMARY KEY CHECK (one = 1),
+  fleet_id TEXT NOT NULL,
+  node_id TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS fleet_owners (
+  project_id TEXT PRIMARY KEY,
+  node_id TEXT NOT NULL,
+  settled_at INTEGER NOT NULL
 );
 `
 
@@ -271,6 +306,7 @@ function storeOver(db: SqliteDatabase): Store {
       sleepAfterSeconds: number | null
       parentId?: ProjectId | null
       expiresAt?: Date | null
+      id?: ProjectId
     }): Project {
       // Checked here rather than relying on the UNIQUE constraint's raised error, so callers
       // always see a HobbyError. Safe today because the daemon is single-process and this
@@ -280,7 +316,7 @@ function storeOver(db: SqliteDatabase): Store {
       if (getProjectByName(input.name) !== null) {
         throw new HobbyError('name_taken', `project name already taken: ${input.name}`)
       }
-      const id = randomUUID()
+      const id = input.id ?? randomUUID()
       const createdAt = new Date()
       const networkName = `hobby-${input.name}`
       const parentId = input.parentId ?? null
@@ -459,6 +495,24 @@ function storeOver(db: SqliteDatabase): Store {
         if (!taken.has(port)) return port
       }
       throw new HobbyError('conflict', `no free port in range ${from}-${to}`)
+    },
+
+    getFleetStamp(): FleetStamp | null {
+      const row = db.prepare('SELECT fleet_id, node_id FROM fleet_stamp WHERE one = 1').get() as { fleet_id: string; node_id: string } | undefined
+      return row === undefined ? null : { fleetId: row.fleet_id, nodeId: row.node_id }
+    },
+
+    setFleetStamp(stamp: FleetStamp): void {
+      db.prepare('INSERT OR REPLACE INTO fleet_stamp (one, fleet_id, node_id) VALUES (1, ?, ?)').run(stamp.fleetId, stamp.nodeId)
+    },
+
+    listFleetOwners(): RememberedOwner[] {
+      const rows = db.prepare('SELECT project_id, node_id, settled_at FROM fleet_owners ORDER BY project_id').all() as unknown as Array<{ project_id: string; node_id: string; settled_at: number }>
+      return rows.map((row) => ({ projectId: row.project_id, nodeId: row.node_id, settledAt: row.settled_at }))
+    },
+
+    rememberFleetOwner(owner: RememberedOwner): void {
+      db.prepare('INSERT OR REPLACE INTO fleet_owners (project_id, node_id, settled_at) VALUES (?, ?, ?)').run(owner.projectId, owner.nodeId, owner.settledAt)
     },
 
     close(): void {
