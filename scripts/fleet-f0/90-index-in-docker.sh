@@ -19,13 +19,14 @@
 #      dropped): its queue still takes and hands out messages, a new project
 #      and a delete are refused, and both work once it is back
 #   8. a name key deleted: put back, and listed
-#   9. box-b writing over box-a's records (refused by etcd), then claiming a
-#      name of box-a's under its own prefix: a conflict, and `hobby fleet
+#   9. box-b writing over box-a's records (refused by etcd), then, its daemon
+#      held still, claiming a name of box-a's under its own prefix: a conflict, and `hobby fleet
 #      names repair` on the authority settles it on every node
 #  10. a data node whose state.db is not its own writes nothing
 #
 # What is not real here. There is no Docker inside the containers, so no
-# project has a Postgres: projects are made with `--empty`, and the one that
+# project has a Postgres, and a stand-in `docker` answers yes to `network rm`
+# (what a delete asks for) and fails everything else: projects are made with `--empty`, and the one that
 # must keep serving serves a queue, which the daemon runs itself. The slow
 # create in 4 and 5 is a snapshot restore with many small files added to the
 # snapshot by hand, so that there is time to kill it. systemd is the stand-in
@@ -60,6 +61,13 @@ until_ok() {
 }
 field() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 
+# There is no Docker here. The one thing a project with no Postgres asks it
+# for is the removal of its network when it is deleted, so that answers yes
+# and everything else fails, as it would with no docker at all.
+for run in in_na in_nb; do
+  $run "printf '#!/bin/sh\n[ \"\$1 \$2\" = \"network rm\" ] || { echo \"no docker in this test\" >&2; exit 1; }\n' > /usr/local/bin/docker && chmod 755 /usr/local/bin/docker"
+done
+
 hdr "each data node's own daemon, and hobby fleet join through it"
 expect_ok "box-a's daemon" start_daemon in_na box-a
 expect_ok "box-b's daemon" start_daemon in_nb box-b
@@ -78,7 +86,7 @@ keys() { in_a "$ROOT get --prefix --keys-only '$1' | grep . || true"; }
 value() { in_a "$ROOT get --print-value-only '$1'"; }
 has() { [ -n "$(keys "$1")" ]; }
 hasnt() { [ -z "$(keys "$1")" ]; }
-owner() { value "/hobby/v1/names/$1" | field 'd["node"]'; }
+owner() { value "/hobby/v1/names/$1" | field 'd["node"]' 2>/dev/null || echo none; }
 
 three_voters() { [ "$(in_a "$ROOT member list -w json" | field 'sum(1 for m in d["members"] if not m.get("isLearner"))')" = 3 ]; }
 ha "fleet voters promote >/dev/null" || true
@@ -171,6 +179,9 @@ SHOP="$(value /hobby/v1/names/shop | field 'd["projectId"]')"
 expect_refused "box-b's own certificate cannot change box-a's record" in_nb "$NODE put /hobby/v1/nodes/$ID_A/projects/$SHOP '{}'"
 expect_refused "nor delete it" in_nb "$NODE del /hobby/v1/nodes/$ID_A/projects/$SHOP"
 expect_refused "nor write a settlement" in_nb "$NODE put /hobby/v1/settled x"
+# box-b's own daemon would take the record back at its next pass, since it has
+# no such project. A compromised one would not, so it is held still.
+in_nb "kill -STOP $(daemon_pid in_nb)"
 in_nb "$NODE put /hobby/v1/nodes/$ID_B/projects/squat '{\"name\":\"shop\",\"term\":1,\"state\":\"ready\",\"createdAt\":\"\"}' >/dev/null && $NODE put /hobby/v1/names/shop '{\"projectId\":\"squat\",\"node\":\"$ID_B\"}' >/dev/null"
 hna "fleet reconcile" > "$WORK/reconcile-a.txt" 2>&1 || true
 expect_ok "box-a reports the conflict" grep -q 'shop is in conflict' "$WORK/reconcile-a.txt"
@@ -186,7 +197,9 @@ expect_ok "and box-a may change it again" hna "unpin shop"
 expect_ok "no conflict is left on the authority" bash -c "docker exec -e HOBBY_HOME=/root/.hobby $A hobby fleet status --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d[\"index\"][\"conflicts\"]==[], d[\"index\"]'"
 
 hdr "a data folder that is not this node's"
-in_nb "kill $(daemon_pid in_nb)"; sleep 4
+P="$(daemon_pid in_nb)"
+in_nb "kill -CONT $P; kill -TERM $P"
+expect_ok "box-b's daemon stops when asked" until_ok 30 in_nb "! kill -0 $P 2>/dev/null"
 in_nb "mkdir /root/aside && mv /root/.hobby/state.db* /root/aside/"
 BEFORE="$(keys "/hobby/v1/nodes/$ID_B/projects/" | sort)"
 expect_ok "box-b's daemon starts on an empty store" start_daemon in_nb box-b
