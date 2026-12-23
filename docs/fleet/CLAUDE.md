@@ -90,7 +90,12 @@
   unfinished changes are undone or finished from `fleet/authority/voters.json`.
   `hobby fleet status` (`status.ts` `fleetStatus`) lists members, etcd roles,
   health and certificate expiry. Checked in three Docker containers by
-  `scripts/fleet-f0/80-voters-in-docker.sh`.
+  `scripts/fleet-f0/80-voters-in-docker.sh` (38 checks, passing on
+  2026-12-23): three voters over mutual TLS, a node's permissions (its own
+  prefix and names, not another's, no snapshot, no membership), ten
+  demote and promote cycles with a worst two-voter window of 11 ms (24 ms
+  across four runs), and a demoted voter's peer certificate refused by etcd
+  from the rolled-out list.
 
 Not built: restore and `fetch-export`, the hourly export and its push to
 data nodes, renewal for any node but the authority (`POST
@@ -111,7 +116,8 @@ Tailscale version policy, the DNS check and more) is recorded in the spec's
 Bun's TLS client, the invite bound to the box, the `joined` state and more)
 in its "Building F2" items, and what building F3 found (`etcd.env` adopted
 and checked, the catch-up rule, the node routes, the pushed document, the
-voter verbs and more) in its "Building F3" items.
+voter verbs, AuthStatus on a learner, the measured window and more) in its
+"Building F3" items.
 
 ADR 0024
 (`docs/decisions/0024-a-fleet-of-whole-boxes-joined-by-a-mesh-and-a-shared-index.md`)

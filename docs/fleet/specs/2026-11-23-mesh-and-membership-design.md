@@ -1594,7 +1594,9 @@ each item says what changes; the accepted decisions stay.
     read alike, and a value with a quote, backslash or newline is refused.
     etcd 3.6.17 does honour `ETCD_PEER_CRL_FILE`: its log prints the peer TLS
     info with `crl-file = <path>`, and a revoked peer certificate is refused
-    on the peer port (`scripts/fleet-f0/80-voters-in-docker.sh`). An
+    on the peer port: etcd completes the handshake, then drops the
+    connection and logs `certificate serial <serial> revoked`
+    (`scripts/fleet-f0/80-voters-in-docker.sh`). An
     authority from F1 is moved over by the daemon at start and before any
     voter change (`etcd-member.ts` `migrateAuthorityEtcd`): it refuses while
     `systemctl cat` (or the plist) still shows `--config-file`, since only
@@ -1685,6 +1687,24 @@ each item says what changes; the accepted decisions stay.
     starts after being down, and the self-stop of F7 "Losing the majority".
     Promotion runs on the minute sweep rather than at the moment a join is
     confirmed.
+
+32. **A learner, and any user but root, cannot answer AuthStatus.** etcd
+    refuses it on a learner ("rpc not supported for learner") and to a
+    node's own user ("permission denied"), so catching up is read from the
+    learner's `Status` alone and `IndexStatus.authEnabled` is `null` when
+    the caller cannot say (`index-client.ts` `status`). Found by
+    `80-voters-in-docker.sh`; the fakes now model it.
+
+33. **The two-voter window, measured.** The authority times it from the
+    return of the first `member promote` to the return of the second, over
+    one held gRPC connection, and keeps the last 50 in `voters.json`
+    (`windows`). In `80-voters-in-docker.sh` (three Ubuntu containers on one
+    Docker network, Apple silicon, etcd 3.6.17) the passing run's eleven
+    promotions took 5 to 11 ms, median 6 ms; across four runs, 44
+    promotions, the worst was 24 ms. F0's 1.5 to 1.7 s timed the same two
+    commits, but through a new `etcdctl` container per call, about a second
+    of overhead each. Real boxes over the mesh add their round trip; F0 item
+    9 still times it there.
 
 ## Open questions
 
