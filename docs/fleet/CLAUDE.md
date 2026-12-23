@@ -1,6 +1,6 @@
 # `docs/fleet/` several boxes, one fleet
 
-**Status:** ACCEPTED for `staging` on 2026-12-15 (PR #236 onward). F1 is built, in three slices, F2's invites and joins, and F3's voters and permissions.
+**Status:** ACCEPTED for `staging` on 2026-12-15 (PR #236 onward). F1 is built, in three slices, F2's invites and joins, F3's voters and permissions, F4's index, and the part of F5 that works before ADR 0026 Phase E.
 
 - **F1a** (2026-12-15): the fleet CA and the peer CA, issuing every leaf
   certificate in F1's table, signing from a request, and the peer revocation
@@ -97,16 +97,39 @@
   across four runs), and a demoted voter's peer certificate refused by etcd
   from the rolled-out list.
 
+- **F4** (2026-12-23): the index of which node has which project, and F5
+  "Before Phase E". Every path that makes a project (new, branch, restore to
+  a new name, import) goes through `index-node.ts` `createInFleet`: the name
+  and a `creating` record reserved in one etcd transaction on a 60 s lease,
+  the local work, then both confirmed by revision, or the project taken back.
+  A delete reads the index first (`requireDeletable`) and releases the record
+  and name after (`releaseAfterDelete`); both are refused while the index is
+  out of reach, and nothing on the path of a running project asks it.
+  `index-view.ts` holds the rules as pure functions over one read of the
+  index: who owns a name, conflicts, what reconcile and a repair would do.
+  `index-loop.ts` `startFleetIndex` keeps `nodes/<id>/live` on a 15 s lease
+  and reconciles at start and every minute, holding back a mass removal for
+  `hobby fleet reconcile --apply`. The store carries the fleet stamp and the
+  owners last confirmed (`packages/core/src/store.ts` `getFleetStamp`,
+  `listFleetOwners`). `hobby fleet names repair` on the authority
+  (`names-repair.ts`) shows its changes, asks, and publishes a signed
+  settlement (`settlement.ts`) that ends the conflict on every node.
+  `hobby projects`, `hobby connect` and `hobby new --on` name the node that
+  has a project; nothing is forwarded. Checked on three Docker containers by
+  `scripts/fleet-f0/90-index-in-docker.sh` (70 checks, passing on
+  2026-12-23), with real daemons, mesh and etcd and, there being no Docker
+  inside, projects that hold a queue and no Postgres.
+
 Not built: restore and `fetch-export`, the hourly export and its push to
 data nodes, renewal for any node but the authority (`POST
 /v1/fleet/certificates/renew`), a data node's fleet listener beyond F3's
-routes (F5), an MCP tool for fleet status, replacing a voter relayed for ten
+routes (F5), replacing a voter relayed for ten
 minutes, the hourly root snapshot, a node fetching the peer list before its
 etcd starts, F7's self-stop on losing the majority, leaving and removal
 (F6), a box with an Organization joining as the identity
-node (needs ADR 0026 Phase E), the index
-(F4: the fleet stamp, liveness keys and a joined box's projects) and
-everything after. Headscale's ACME is written into its config but has not
+node (needs ADR 0026 Phase E), acting on
+another node (F5's assertions and forwarding, which need Phase E),
+`hobby fleet forget-projects` and everything after. Headscale's ACME is written into its config but has not
 been run against a public name (F0 item 7).
 
 What building F1 found for the spec (etcd's CRL flag, the node id name on
@@ -117,7 +140,9 @@ Bun's TLS client, the invite bound to the box, the `joined` state and more)
 in its "Building F2" items, and what building F3 found (`etcd.env` adopted
 and checked, the catch-up rule, the node routes, the pushed document, the
 voter verbs, AuthStatus on a learner, the measured window and more) in its
-"Building F3" items.
+"Building F3" items, and what building F4 found (the settlement, the paths that
+create, stamping an older node, what a conflict holds back and more) in its
+"Building F4" items.
 
 ADR 0024
 (`docs/decisions/0024-a-fleet-of-whole-boxes-joined-by-a-mesh-and-a-shared-index.md`)

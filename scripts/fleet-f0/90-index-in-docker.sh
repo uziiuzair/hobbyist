@@ -32,7 +32,7 @@
 # snapshot by hand, so that there is time to kill it. systemd is the stand-in
 # 80-voters-in-docker.sh describes. Everything else is the shipped code.
 #
-# Needs what 80-voters-in-docker.sh needs. Takes about six minutes, most of
+# Needs what 80-voters-in-docker.sh needs. Takes about eight minutes, most of
 # it waiting for real leases to run out.
 #
 #   ./scripts/fleet-f0/90-index-in-docker.sh

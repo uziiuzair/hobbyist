@@ -169,7 +169,7 @@ Takes no flags.
 
 ## Projects and resources
 
-### `hobby new <name> [--empty] [--pin] [--extension <ext>...] [--setting <name=value>...]`
+### `hobby new <name> [--empty] [--pin] [--on <node>] [--extension <ext>...] [--setting <name=value>...]`
 
 Creates a project, puts a `postgres` resource named `primary` in it, boots that
 database once so it is initialised, and prints a connection string. The new
@@ -178,6 +178,10 @@ first real start out of crash recovery (`createPostgres`,
 `packages/pg/src/postgres.ts`). The first connection wakes it.
 
 `--empty` creates the project with nothing in it.
+
+`--on <node>` is for a box in a [fleet](#fleets): the node to make it on, by
+label or id. Only the box you are on works for now; naming another is refused
+(exit `4`), telling you to run it there. `hobby create project` takes it too.
 
 `--pin` creates the project pinned, so it never auto-sleeps, the same state
 `hobby pin` puts an existing project in. Without it the project takes the
@@ -247,10 +251,10 @@ not exist yet.
 
 Accepts `--json`.
 
-### `hobby create project <name> [--empty] [--pin] [--extension <ext>...] [--setting <name=value>...]`
+### `hobby create project <name> [--empty] [--pin] [--on <node>] [--extension <ext>...] [--setting <name=value>...]`
 
 The same command as `hobby new <name>`, under the name the newer commands
-use. Same flags (`--empty`, `--pin`, `--extension`, `--setting`), same output,
+use. Same flags (`--empty`, `--pin`, `--on`, `--extension`, `--setting`), same output,
 same exit codes. `project` has to be the first word after `create`.
 
 Accepts `--json`.
@@ -552,6 +556,15 @@ read.
 
 ## Lifecycle
 
+### `hobby projects`
+
+Project names, one per line. On a box in a [fleet](#fleets) it lists every
+project in the fleet with the node it is on, says when that node is not
+answering, and names any whose ownership is in conflict. If the fleet's index
+cannot be read, it lists this box's own projects, says why, and exits `1`.
+Signed in to a box as a person, a fleet-wide list is refused. `hobby ls`
+stays about this box, with resources and sleep states. Accepts `--json`.
+
 ### `hobby connect <target>`
 
 Opens `psql` against a Postgres resource. The connection string never becomes an
@@ -565,6 +578,10 @@ If `psql` is not on `PATH`, the connection string is printed instead, with a
 hint on installing it (`brew install libpq` and link or add it to `PATH` on
 macOS, `apt install postgresql-client` on Debian and Ubuntu), and the exit
 code is 1.
+
+In a [fleet](#fleets), a project on another node is not opened: you get the
+node and its address, never a password, and exit code 1. Run the command on
+that node.
 
 ### `hobby sleep <target> [--force]`
 
@@ -1055,9 +1072,15 @@ exit `2`.
 
 Several boxes joined into one fleet (ADR 0024) are being built. Making the
 fleet's authority, inviting a box, joining it, and making joined boxes voters
-in the fleet's index are built. A joined box's projects are not in the index
-yet, its certificates are not renewed yet, and a box cannot leave or be
-removed yet: those come in later phases.
+in the fleet's index are built, and so is the index of which box has each
+project, so a project name is unique across the fleet. Commands are not passed
+on to another box yet, a joined box's certificates are not renewed yet, and a
+box cannot leave or be removed yet: those come in later phases.
+
+On a joined box, making or deleting a project needs the fleet's index: while
+it is out of reach both are refused, and everything already running carries
+on. A command for a project on another box is refused, saying which box has
+it.
 
 ### `hobby fleet init --name <fleet> --host <dns name>`
 
@@ -1140,8 +1163,31 @@ and why a node that could vote does not (it joined with `--no-vote`, it has no
 direct path to a voter, it was demoted, or it waits for a second node). On the
 authority it also shows a voter change left half done, the voters that have
 not got the latest peer revocation list, the last two-voter windows, and when
-each of the box's fleet certificates expires. Works on the box itself only.
+each of the box's fleet certificates expires. From the index it adds how many
+projects each node has, nodes not heard from lately, names in conflict, names
+that went missing and were put back, records this box has no project for, and
+whether the data folder belongs to this node. Works on the box itself only.
 Accepts `--json`.
+
+### `hobby fleet reconcile [--apply]`
+
+Compares this box's projects with the fleet's index now, which the box also
+does by itself at start and once a minute: missing records and names are put
+back, and records with no project here are removed. If there is
+more than one such record, and they are over half of the box's records or the
+box has no projects at all, it lists them and leaves them, since that usually
+means the box is looking at the wrong data; `--apply` removes them. Refused when the
+data folder does not belong to this node. Works on the box itself only.
+Accepts `--json`.
+
+### `hobby fleet names repair [--yes]`
+
+Run on the fleet's authority. Points every project name at the node that has
+the project, and settles names in conflict. It prints every change first and
+asks you to type `repair`; anything else changes nothing and exits `1`.
+`--yes` skips the question. It does only what it printed: if the index changed
+in between, it stops. With `--json` and no `--yes` it prints the plan and
+changes nothing. Works on the box itself only.
 
 ### `hobby fleet voters promote`
 

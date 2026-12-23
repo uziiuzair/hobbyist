@@ -1706,6 +1706,93 @@ each item says what changes; the accepted decisions stay.
     of overhead each. Real boxes over the mesh add their round trip; F0 item
     9 still times it there.
 
+### Building F4, 2026-12-23
+
+Building F4 (the index, and the part of F5 before Phase E, PR #236) found the
+following. As above, each item says what changes; the accepted decisions
+stay.
+
+34. **Which paths create.** `hobby new`, a branch, `snapshot restore --as` and
+    an import into a new project all run the one create flow
+    (`packages/cli/src/daemon/fleet/index-node.ts` `createInFleet`). An
+    in-place restore, a reset, an adopt and an eject make no project and do
+    not touch the index. The product has no rename.
+35. **When a name is confirmed.** Step 3 runs once the project's row and what
+    its path makes with it exist. For `hobby new` that is before its Postgres
+    is created, a later request: if that fails, the CLI deletes the project
+    as it always has, and with the index gone in between that delete is
+    refused and the empty project stays, to be deleted later. An import
+    confirms before it copies data, so no lease is held for the length of a
+    copy, and a failed import takes its project back even with the index out
+    of reach (`routes.ts` `undoCreate`); reconcile removes the record.
+36. **A transaction that did not apply may be our own.** `etcd3` retries a
+    call whose answer was lost, so the second try finds the first one's
+    keys. The create flow reads back before it reports a name as taken or
+    lost.
+37. **A repair has to be told to the nodes.** Rebuilding `names/` does not end
+    a conflict on a node that remembers another owner, nor one where two
+    nodes hold a `ready` record, since only a node may delete its own. So
+    `hobby fleet names repair` also writes `/hobby/v1/settled`, a JWT signed
+    by the fleet CA (`settlement.ts`), naming each project's owner and the
+    records passed over. Nodes accept those owners and ignore those records. A
+    voter can delete it or put an older one back, which can bring a conflict
+    back and can never name an owner the authority did not.
+38. **What a repair does and does not do.** It applies only the changes it
+    printed, each by revision compare, and settles nothing if any of them
+    changed meanwhile. It warns when the winner is not the owner the
+    authority last confirmed, because a compromised voter can rewrite the
+    records the rule goes by. It removes a name no `ready` record stands
+    behind, leaves live reservations, and a record passed over once does not
+    win the name back from a newer project.
+39. **A project that lost its name.** It is listed as running without a name
+    in the fleet, keeps serving, and can be changed and deleted on its own
+    node, which is the way out: there is no rename. Its record is ignored.
+40. **Which changes wait in a conflict.** A change is checked against the
+    last minute's pass (`routes.ts` `refuseChangeInConflict`), so it never
+    waits on etcd and can be a minute behind; a delete reads the index
+    itself. Starting, stopping, queries, queue messages,
+    snapshots and eject are not held back: the owner keeps serving, and
+    leaving is always possible.
+41. **A `ready` record holds its name even with the name key missing.** A
+    create checks both, so a deleted name key cannot be taken in the minute
+    before its owner puts it back. This is a check before the transaction,
+    not part of it.
+42. **The stamp on a node from F2 or F3.** The table is new, so such a node has
+    none. It is written once, at the first start after the upgrade, only when
+    `fleet/join.json` has no `stampedAt` (`join.ts` `adoptStamp`), which every
+    join writes from now on. After that a missing stamp is a mismatch. What
+    this cannot see is a folder that was already the wrong one before the
+    upgrade.
+43. **A wrong stamp also refuses creates and deletes**, not only reconcile, as
+    each writes the index. The node drops its `live` key. `/v1/health` says
+    `fleet: "stamp-mismatch"` and `degraded`, with no detail, since it is
+    unauthenticated.
+44. **A node reads the fleet document from the index too.** F3 pushes it; a
+    node that missed the push now takes a newer valid one from `fleet` when it
+    reads the index, and connects to the voters it lists.
+45. **The authority has a `live` key** as well, so status can say whether it
+    answers. It holds no projects and has no records.
+46. **`hobby projects` is a new verb, and `hobby ls` stays local.** The verb
+    did not exist, and `hobby ls` shows resources and sleep states only the
+    owner has. The API route is fleet-wide only with `?fleet=true`, so no
+    existing client waits on etcd. A signed-in person asking for it is refused
+    with 403.
+47. **Refusals.** One for a project elsewhere has the code `conflict`, exit
+    `4`. `hobby connect` for one prints the node and address and exits `1`,
+    since it opened nothing.
+48. **An expired branch** is not deleted while the index is out of reach; the
+    expiry sweep tries again.
+49. **Reconcile and names repair are socket-only**, like the other fleet verbs.
+50. **A refusal that asks the index first reads the request out.** Under Bun
+    1.3.14 a request answered after a wait, with its body unread, was never
+    counted as done, and the daemon's shutdown waited for it forever.
+    `routes.ts` drains the body before it looks for the project's node. F5's
+    forwarding has to do the same on any path that refuses late.
+51. **Seen in Docker.** In `90-index-in-docker.sh` ten races for one name gave
+    exactly one winner each, and a killed daemon's reservation was gone 60 s
+    after the kill. No project there has a Postgres, so a branch or restore that is slow
+    because of one has only been tested with fakes.
+
 ## Open questions
 
 1. **Headscale's certificate.** Its built-in ACME, or operator-provided files?

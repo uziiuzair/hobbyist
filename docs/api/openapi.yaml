@@ -89,6 +89,9 @@ paths:
                 properties:
                   status: { enum: [ok, degraded] }
                   proxy: { enum: [up, recovering, failed] }
+                  fleet:
+                    enum: [stamp-mismatch]
+                    description: "Only when this box's data folder does not belong to the fleet node its files say it is (packages/cli/src/daemon/fleet/join.ts `stampState`), which makes `status` `degraded`. `hobby fleet status` has the detail."
 
   /v1/version:
     get:
@@ -143,7 +146,12 @@ paths:
 
   /v1/projects:
     get:
-      summary: List projects.
+      summary: "List this box's projects. With `fleet=true`, also every project in the fleet with its node (ADR 0024). A signed-in person is refused the fleet-wide list, 403, until ADR 0026 Phase E."
+      parameters:
+        - name: fleet
+          in: query
+          required: false
+          schema: { enum: ["true"] }
       responses:
         "200":
           content:
@@ -154,6 +162,12 @@ paths:
                   projects:
                     type: array
                     items: { $ref: "#/components/schemas/Project" }
+                  fleet:
+                    description: "Only with `fleet=true`. Null on a box in no fleet."
+                    oneOf:
+                      - $ref: "#/components/schemas/FleetListing"
+                      - type: "null"
+        "403": { $ref: "#/components/responses/Error" }
     post:
       summary: Create a project. Name rules from core's validateName.
       requestBody:
@@ -171,6 +185,9 @@ paths:
                   type: [integer, "null"]
                   minimum: 1
                   description: "Optional. Omitted takes the daemon's config default; null pins the project awake from birth; a positive integer is the project's own idle threshold in seconds."
+                on:
+                  type: string
+                  description: "Optional, in a fleet only: the node to make it on, by label or id. Any node but this one is refused with 409, since nothing is forwarded yet."
       responses:
         "201":
           content:
@@ -741,6 +758,9 @@ paths:
                 properties:
                   connectionString: { type: string }
                   tailnetConnectionString: { type: [string, "null"] }
+                  node:
+                    $ref: "#/components/schemas/FleetNode"
+                    description: "The node it is on. Absent on a box in no fleet."
         "400": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
 
@@ -1128,6 +1148,41 @@ components:
           schema: { $ref: "#/components/schemas/ErrorEnvelope" }
 
   schemas:
+    FleetNode:
+      type: object
+      required: [id, label, address]
+      properties:
+        id: { type: string }
+        label: { type: string }
+        address: { type: string, description: The node's mesh address. }
+
+    FleetListing:
+      type: object
+      required: [node, error, projects, conflicts]
+      properties:
+        node: { $ref: "#/components/schemas/FleetNode" }
+        error: { type: [string, "null"], description: "Why the fleet's index could not be read; the lists are then empty." }
+        projects:
+          type: array
+          items:
+            type: object
+            required: [id, name, node]
+            properties:
+              id: { type: string }
+              name: { type: string }
+              node:
+                allOf:
+                  - $ref: "#/components/schemas/FleetNode"
+                  - type: object
+                    properties: { live: { type: boolean, description: The node has a live lease in the index. } }
+        conflicts:
+          type: array
+          items:
+            type: object
+            properties:
+              name: { type: string }
+              reason: { type: string }
+
     ImportReport:
       type: object
       description: "What an import copied (ImportReport, packages/cli/src/daemon/import.ts). Never contains the source string, its password or its user."

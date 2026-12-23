@@ -131,3 +131,17 @@ takes the source connection string by reference only, as `sourceEnv` or
 `sourceFile`, resolved in the MCP server process; there is no argument for the
 string itself. The reasoning is in `docs/portability/CLAUDE.md`'s 2026-11-17
 import amendment.
+
+## Amendment, 2026-12-23: `hobby_fleet_status`, and the fleet verbs left out
+
+`hobby_fleet_status` mirrors `hobby fleet status`, read only. `hobby_list`
+gives each project's node and the projects on other nodes, `hobby_new` takes
+`on`, and `hobby_connection_string` for a project on another node gives the
+node and its address with a null string (`packages/mcp/src/tools.ts`
+`listTool`, `newTool`, `connectionStringTool`). This is the Surface table of
+`docs/fleet/specs/2026-11-23-mesh-and-membership-design.md`.
+
+The other fleet verbs (`init`, `invite`, `join`, `authority export`, `voters`,
+`reconcile`, `names repair`) have no tool, on purpose: they hand out secrets,
+change who is in the fleet or rewrite who owns a name, and are for a person at
+the box.
