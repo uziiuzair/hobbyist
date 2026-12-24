@@ -20,6 +20,7 @@ import { tendIndexSpace } from '../src/daemon/fleet/index-space.js'
 import { createInvite } from '../src/daemon/fleet/invites.js'
 import { fleetStatus } from '../src/daemon/fleet/status.js'
 import { promoteVoters } from '../src/daemon/fleet/voters.js'
+import { nodeMeshPaths } from '../src/daemon/fleet/voter-node.js'
 import { joinFleet } from '../src/daemon/fleet/join.js'
 import { decryptWithIdentity, generateRecoveryKey, readRecoveryKeyFile } from '../src/daemon/fleet/recovery.js'
 import { identityToRecipient } from 'age-encryption'
@@ -506,4 +507,18 @@ test('M6: a peer revocation list older than the one installed is refused, and th
   await installPeerCrl(layout, two, pem)
   await installPeerCrl(layout, await createRevocationList(peerCa, 3, revoked), pem)
   assert.equal(readRevocationList(new Uint8Array(readFileSync(layout.etcdPeerCrl))).number, 3)
+})
+
+test('M5: the mesh-paths route pings mesh addresses only, and refuses anything else before a ping is made', async () => {
+  await withFleet(async (f) => {
+    const a = await join_(f, 'box-a', '100.64.0.2')
+    a.fake.events.length = 0
+    for (const peers of [['--tun=userspace-networking'], ['100.64.0.1', 'box-b.example'], ['100.64.0.1; reboot'], Array.from({ length: 65 }, (_, i) => `100.64.1.${i}`)]) {
+      await assert.rejects(nodeMeshPaths(a.ctx.paths, a.fake.system, { peers }), /mesh IP/)
+    }
+    assert.deepEqual(a.fake.events.filter((e) => e.startsWith('tailscale.ping')), [])
+    const ok = await nodeMeshPaths(a.ctx.paths, a.fake.system, { peers: ['100.64.0.1', 'fd7a:115c:a1e0::1'] })
+    assert.equal(ok.status, 200)
+    assert.equal(a.fake.events.filter((e) => e.startsWith('tailscale.ping')).length, 2)
+  })
 })

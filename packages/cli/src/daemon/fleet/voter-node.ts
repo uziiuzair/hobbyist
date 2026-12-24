@@ -35,6 +35,7 @@ import 'reflect-metadata'
 import * as x509 from '@peculiar/x509'
 import { createHash, createPrivateKey, createPublicKey } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync } from 'node:fs'
+import { isIP } from 'node:net'
 import { HobbyError, type Paths } from '@hobby.sh/core'
 import type { RouteResult } from '../route-table.js'
 import { certPaths } from './authority.js'
@@ -249,10 +250,19 @@ export async function meshPaths(system: FleetSystem, peers: readonly string[]): 
   return directPeers(await system.tailscale.status(), peers)
 }
 
+const MAX_PING_PEERS = 64
+
 export async function nodeMeshPaths(paths: Paths, system: FleetSystem, body: unknown): Promise<RouteResult> {
   requireJoinedNode(paths)
   const peers = isRecord(body) && Array.isArray(body['peers']) ? body['peers'].filter((p): p is string => typeof p === 'string') : null
   if (peers === null) throw new HobbyError('usage', 'the request is malformed: { "peers": [mesh IP] } expected')
+  // Each one becomes an argument of `tailscale ping` (the review of
+  // 2026-12-24, M5): an address and nothing else, and no more than a fleet
+  // could have.
+  const strange = peers.find((p) => isIP(p) === 0)
+  if (strange !== undefined || peers.length > MAX_PING_PEERS) {
+    throw new HobbyError('usage', strange !== undefined ? `${JSON.stringify(strange.slice(0, 64))} is not a mesh IP` : `at most ${MAX_PING_PEERS} peers at once, each a mesh IP`)
+  }
   return { status: 200, body: await meshPaths(system, peers) }
 }
 
