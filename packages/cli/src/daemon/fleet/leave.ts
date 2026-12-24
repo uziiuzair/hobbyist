@@ -35,7 +35,7 @@ import { fleetLayout, type FleetLayout } from './etcd-config.js'
 import type { FleetHttpResponse } from './fleet-client.js'
 import { INDEX_PREFIX } from './index-client.js'
 import { fleetSelf, readIndex, withIndex, type FleetSelf } from './index-node.js'
-import { isJoined, noteStuckTailnet, readJoinRecord, type JoinRecord } from './join.js'
+import { isJoined, noteStuckTailnet, readJoinRecord, tailnetLogin, type JoinRecord } from './join.js'
 import { deleteEntries, keysOf, type LeaveAnswer } from './removal.js'
 import { defaultFleetSystem, type FleetSystem } from './system.js'
 
@@ -337,17 +337,32 @@ async function localCleanup(ctx: DaemonContext, system: FleetSystem): Promise<st
   const paths = ctx.paths
   const layout = fleetLayout(paths.fleetDir)
   // Off the mesh first: after a leave the authority deletes this node from
-  // Headscale a moment after it answers, and a logout that gets there before
-  // that is a clean one.
+  // Headscale a while after it answers, and a logout that gets there before
+  // that is a clean one. Only out of the fleet's own login: a box cut off
+  // by `hobby fleet remove` may have been logged in to the operator's own
+  // tailnet since, to reach it, and that login is not this command's.
+  let join: JoinRecord | null = null
   try {
-    await system.tailscale.logout()
-  } catch (err) {
-    // The authority deleted this node from Headscale first, and tailscaled
-    // cannot log out of a server that no longer knows it. It is off the
-    // mesh all the same, and a later `hobby fleet join` is told that the
-    // login it finds is this one (join.ts noteStuckTailnet).
-    const stuck = await noteStuckTailnet(system, paths)
-    notes.push(`tailscale logout said: ${reason(err)}.${stuck ? ' This box is off the mesh all the same, and `hobby fleet join` will take over that login' : ''}`)
+    join = readJoinRecord(layout)
+  } catch {
+    // Damaged: the login cannot be shown to be the fleet's, so it is left.
+  }
+  const login = await tailnetLogin(system, join)
+  if (login === 'fleet') {
+    try {
+      await system.tailscale.logout()
+    } catch (err) {
+      // The authority deleted this node from Headscale first, and tailscaled
+      // cannot log out of a server that no longer knows it. It is off the
+      // mesh all the same, and a later `hobby fleet join` is told that the
+      // login it finds is this one (join.ts noteStuckTailnet).
+      const stuck = await noteStuckTailnet(system, paths)
+      notes.push(`tailscale logout said: ${reason(err)}.${stuck ? ' This box is off the mesh all the same, and `hobby fleet join` will take over that login' : ''}`)
+    }
+  } else if (login === 'other') {
+    notes.push("tailscaled is logged in to a tailnet that is not this fleet's, so I left it as it is. If that is wrong, `tailscale logout` takes this box off it")
+  } else if (login === 'unknown') {
+    notes.push("tailscaled did not answer, so I could not tell whether it is still on the fleet's mesh. `tailscale status` says, and `tailscale logout` takes it off")
   }
   await ctx.fleetListener?.stop().catch((err: unknown) => notes.push(`this box's fleet listener was not stopped: ${reason(err)}`))
   // A voter's etcd, and its data. Stopping an etcd that never ran is fine.

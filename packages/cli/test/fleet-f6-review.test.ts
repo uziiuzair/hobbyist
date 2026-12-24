@@ -138,5 +138,49 @@ test('S2: removing a node whose promotion was committed in etcd and not yet in t
   })
 })
 
+// --- S3 ---------------------------------------------------------------------------
+
+test('S3: leave --force leaves a tailscaled that is on somebody else\'s tailnet alone, and notes no login as the fleet\'s', async () => {
+  await withFleet(async (f) => {
+    const b = await join_(f, 'box-b', '100.64.0.3')
+    await removeNode(f.ctx, 'box-b')
+    // The operator logged tailscaled in to their own tailnet to reach the box.
+    b.fake.state.backend = 'Running'
+    b.fake.state.nodeKey = 'nodekey:the-operators-own'
+    b.fake.state.meshIp = '100.99.0.9'
+    // And were it asked to log out, it would fail for a reason of its own.
+    b.fake.failAt.add('tailscale.logout')
+    const forced = await leaveFleet(b.ctx, { force: true })
+    assert.ok(!b.fake.events.includes('tailscale.logout'), 'it logged out of a tailnet that is not the fleet\'s')
+    assert.equal(b.fake.state.backend, 'Running')
+    assert.match(forced.notes.join('\n'), /tailscaled is logged in to a tailnet that is not this fleet's, so I left it as it is/)
+    assert.ok(!existsSync(stuckFile(b)))
+    assert.ok(!existsSync(b.ctx.paths.fleetDir))
+    // The next join asks before it replaces that login.
+    b.fake.failAt.delete('tailscale.logout')
+    const { token } = await createInvite(f.ctx, {})
+    await assert.rejects(joinFleet(b.ctx, { token, label: 'box-b' }), /logged in to a tailnet/)
+  })
+})
+
+test('S3: the note of a login this box could not give back is taken only while tailscaled is stopped, and goes once a join is on the mesh', async () => {
+  await withFleet(async (f) => {
+    const b = await join_(f, 'box-b', '100.64.0.3')
+    await removeNode(f.ctx, 'box-b')
+    const forced = await leaveFleet(b.ctx, { force: true })
+    assert.match(forced.notes.join('\n'), /authkey already used/)
+    assert.equal(b.fake.state.backend, 'Stopped')
+    assert.ok(existsSync(stuckFile(b)))
+    // The same key in any other state is asked about.
+    ;(b.fake.state as { backend: string }).backend = 'Starting'
+    const first = await createInvite(f.ctx, {})
+    await assert.rejects(joinFleet(b.ctx, { token: first.token, label: 'box-b' }), /logged in to a tailnet/)
+    b.fake.state.backend = 'Stopped'
+    const second = await createInvite(f.ctx, {})
+    await joinFleet(b.ctx, { token: second.token, label: 'box-b' })
+    assert.ok(!existsSync(stuckFile(b)), 'the note outlived the join that used it')
+  })
+})
+
 
 void hobby

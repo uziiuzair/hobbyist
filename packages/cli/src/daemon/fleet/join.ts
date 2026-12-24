@@ -86,6 +86,9 @@ export interface JoinRecord {
   // tailnet tailscaled is on is the fleet's own.
   meshJoining?: boolean
   meshIp?: string
+  // tailscaled's node key once it was on the fleet's mesh: how a leave
+  // tells the fleet's login from one the operator made since (leave.ts).
+  meshNodeKey?: string
   // The signing requests made at the keys step, PEM.
   requests?: { client: string; listener: string }
   nodeId?: string
@@ -195,9 +198,25 @@ export function defaultLabel(name: string = hostname()): string | null {
 // reads here as a tailnet the operator may need. The box that could not log
 // out writes down which node key that was, and a later join treats exactly
 // that login as its own to replace. A tailscaled that has been logged in
-// anywhere since has another node key, and is asked about as ever.
+// anywhere since has another node key, and is asked about as ever. The note
+// is written only for a login shown to be the fleet's (tailnetLogin), read
+// only while tailscaled is "Stopped", which is the state it was seen left
+// in, and deleted once a join is on the mesh.
 function stuckTailnetPath(paths: Paths): string {
   return joinPath(dirname(paths.fleetDir), 'fleet-tailnet-left.json')
+}
+
+// The join is on the fleet's mesh: the node key tailscaled holds now is the
+// fleet's, and the note of an older login this box could not give back has
+// done its one job.
+async function onFleetMesh(system: FleetSystem, paths: Paths, record: JoinRecord): Promise<void> {
+  try {
+    const key = nodeKeyOf(await system.tailscale.status())
+    if (key !== null) record.meshNodeKey = key
+  } catch {
+    // Without it a leave goes by the mesh address.
+  }
+  rmSync(stuckTailnetPath(paths), { force: true })
 }
 
 function nodeKeyOf(stdout: string): string | null {
@@ -227,10 +246,48 @@ export async function noteStuckTailnet(system: FleetSystem, paths: Paths): Promi
 function isStuckTailnet(paths: Paths, status: string): boolean {
   try {
     const left = JSON.parse(readFileSync(stuckTailnetPath(paths), 'utf8')) as { nodeKey?: unknown }
-    return typeof left.nodeKey === 'string' && left.nodeKey === nodeKeyOf(status) && backendState(status) !== 'Running'
+    return typeof left.nodeKey === 'string' && left.nodeKey === nodeKeyOf(status) && backendState(status) === 'Stopped'
   } catch {
     return false
   }
+}
+
+function selfIps(stdout: string): string[] {
+  try {
+    const ips = (JSON.parse(stdout) as { Self?: { TailscaleIPs?: unknown } }).Self?.TailscaleIPs
+    return Array.isArray(ips) ? ips.filter((ip): ip is string => typeof ip === 'string') : []
+  } catch {
+    return []
+  }
+}
+
+// Whose login tailscaled holds, as far as this box can show: `fleet` when
+// its node key is the one the join recorded or its address is the one the
+// join was given, `none` when it is logged in nowhere, `other` for a login
+// that cannot be shown to be the fleet's, and `unknown` when tailscaled
+// does not answer. `hobby fleet leave` logs out of `fleet` only: a box cut
+// off by `hobby fleet remove` may since have been logged in to the
+// operator's own tailnet to reach it, and logging that out would cut them
+// off, which is what F2 step 1 asks `--replace-tailnet` for.
+export async function tailnetLogin(system: FleetSystem, join: JoinRecord | null): Promise<'fleet' | 'other' | 'none' | 'unknown'> {
+  let status: string
+  try {
+    status = await system.tailscale.status()
+  } catch {
+    return 'unknown'
+  }
+  const state = backendState(status)
+  if (state === null) return 'unknown'
+  if (join !== null) {
+    const key = nodeKeyOf(status)
+    if (join.meshNodeKey !== undefined && key === join.meshNodeKey) return 'fleet'
+    if (join.meshIp !== undefined && selfIps(status).includes(join.meshIp)) return 'fleet'
+  }
+  if (state === 'NeedsLogin' || state === 'NoState') return 'none'
+  // A join that stopped between `tailscale up` and writing down what it
+  // got: the login is the one it was making (step 1 reads it the same way).
+  if (join !== null && join.meshJoining === true && !join.done.includes('mesh')) return 'fleet'
+  return 'other'
 }
 
 function backendState(stdout: string): string | null {
@@ -387,6 +444,7 @@ async function runJoin(ctx: DaemonContext, system: FleetSystem, input: FleetJoin
     const before = await readMeshIp(system)
     if (before !== null && current.meshJoining === true) {
       current.meshIp = before
+      await onFleetMesh(system, paths, current)
       return
     }
     current.meshJoining = true
@@ -416,6 +474,7 @@ async function runJoin(ctx: DaemonContext, system: FleetSystem, input: FleetJoin
       )
     }
     current.meshIp = joined.value
+    await onFleetMesh(system, paths, current)
   })
   const meshIp = current.meshIp
   if (meshIp === undefined) throw new HobbyError('internal', 'the mesh step is recorded as done with no mesh IP')
