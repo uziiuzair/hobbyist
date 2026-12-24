@@ -32,7 +32,7 @@
 // to restart etcd (voter-node.ts) gets the same as on a real box.
 
 import { spawn, execFileSync } from 'node:child_process'
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync, chownSync, chmodSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, chownSync, chmodSync } from 'node:fs'
 import { join } from 'node:path'
 
 const DIST = '/repo/packages/cli/dist/src/daemon/fleet'
@@ -229,9 +229,20 @@ if (command === 'init') {
   try {
     // What `hobby fleet init` does in the CLI: the key pair here, only the
     // public half to initFleet.
+    // As with --recovery-key-out, the file is written before the daemon is
+    // told the key is in use (recoveryKeyShown), and kept only when this
+    // run's key is the one the fleet took.
     const key = await generateRecoveryKey()
-    const result = await initFleet(ctx, { name, host, tlsCert, tlsKey, recoveryRecipient: key.recipient })
-    if (result.recoveryKey.made) writeFileSync('/work/recovery.key', recoveryKeyFile(key, name), { mode: 0o600 })
+    writeFileSync('/work/recovery.key.new', recoveryKeyFile(key, name), { mode: 0o600 })
+    let result
+    try {
+      result = await initFleet(ctx, { name, host, tlsCert, tlsKey, recoveryRecipient: key.recipient, recoveryKeyShown: true })
+    } catch (err) {
+      rmSync('/work/recovery.key.new', { force: true })
+      throw err
+    }
+    if (result.recoveryKey.made) renameSync('/work/recovery.key.new', '/work/recovery.key')
+    else rmSync('/work/recovery.key.new', { force: true })
     process.stdout.write(`${JSON.stringify(result)}\n`)
     process.exit(0)
   } catch (err) {
