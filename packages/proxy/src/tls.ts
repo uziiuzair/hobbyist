@@ -117,6 +117,13 @@ export function holdUntilPiped(client: Duplex): (upstream: Duplex) => void {
   }
 }
 
+// One end of a loopback connection as a map key, the same text from the
+// side that dialled (local) and the side that accepted (remote).
+function endKey(address: string | undefined, port: number | undefined): string | null {
+  if (address === undefined || port === undefined) return null
+  return `${address.startsWith('::ffff:') ? address.slice('::ffff:'.length) : address}:${port}`
+}
+
 export interface TlsTerminator<C = unknown> {
   // Called after the proxy has written 'S'. Takes over the socket: pipes it
   // to the inner TLS server, whose decrypted connection arrives at the
@@ -128,9 +135,14 @@ export interface TlsTerminator<C = unknown> {
 // `context` is what the caller knows about the outer connection and the
 // inner one cannot: the inner server sees every connection as coming from
 // the relay on 127.0.0.1, so the real client address (the IP allowlist,
-// access.ts) would be lost here. Recorded against the relay's local port,
-// which is the inner server's view of the remote port, before a byte of the
-// handshake is sent; the same pattern serverless.ts uses for its own relay.
+// access.ts) would be lost here. Recorded against the relay's local address
+// and port, which is the inner server's view of the remote end, before a
+// byte of the handshake is sent; the same pattern serverless.ts uses for
+// its own relay. The address is part of the key because on Linux every
+// 127.x.y.z is local: a process that connected from 127.0.0.2 with the port
+// number of a relay still in its handshake would otherwise be handed that
+// relay's context (the fleet review of 2026-12-24, S3). The same address
+// and port cannot be held by two connections to one server at once.
 // A connection whose record is missing gets undefined, which the proxy
 // treats as an unknown client.
 export async function startTlsTerminator<C = unknown>(
@@ -138,11 +150,11 @@ export async function startTlsTerminator<C = unknown>(
   onConnection: (socket: tls.TLSSocket, context: C | undefined) => void,
   clients?: ClientCertificateOptions
 ): Promise<TlsTerminator<C>> {
-  const contexts = new Map<number, C>()
+  const contexts = new Map<string, C>()
   const deliver = (socket: tls.TLSSocket): void => {
-    const port = socket.remotePort
-    const context = port === undefined ? undefined : contexts.get(port)
-    if (port !== undefined) contexts.delete(port)
+    const key = endKey(socket.remoteAddress, socket.remotePort)
+    const context = key === null ? undefined : contexts.get(key)
+    if (key !== null) contexts.delete(key)
     onConnection(socket, context)
   }
   let current = await startInner(files, deliver, clients)
@@ -187,7 +199,7 @@ export async function startTlsTerminator<C = unknown>(
       const pipeTo = holdUntilPiped(client)
       refresh().then(() => {
         const upstream = net.createConnection({ host: '127.0.0.1', port: current.port })
-        let key: number | null = null
+        let key: string | null = null
         const forget = (): void => {
           if (key !== null) contexts.delete(key)
         }
@@ -208,7 +220,7 @@ export async function startTlsTerminator<C = unknown>(
           setTimeout(() => client.destroy(), FORCE_CLOSE_GRACE_MS).unref()
         })
         upstream.once('connect', () => {
-          key = upstream.localPort ?? null
+          key = endKey(upstream.localAddress, upstream.localPort)
           if (key !== null) contexts.set(key, context)
           pipeTo(upstream)
           upstream.pipe(client)

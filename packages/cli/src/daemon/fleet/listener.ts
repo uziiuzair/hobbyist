@@ -37,13 +37,13 @@
 
 import 'reflect-metadata'
 import * as x509 from '@peculiar/x509'
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
 import net from 'node:net'
 import type tls from 'node:tls'
 import { HobbyError } from '@hobby.sh/core'
-import { holdUntilPiped, startTlsTerminator, type TlsTerminator } from '@hobby.sh/proxy'
+import { startTlsTerminator, type TlsTerminator } from '@hobby.sh/proxy'
 import type { DaemonContext } from '../context.js'
 import { matchRoute, type RouteResult } from '../route-table.js'
 import { DEFAULT_FLEET_PORT, certPaths, readAuthorityRecord, isFinished, type FleetListenerControl, type FleetListenerState } from './authority.js'
@@ -324,11 +324,39 @@ export interface FleetListener {
   close(): Promise<void>
 }
 
+// The header the relay puts on each request it passes to the inner server,
+// and the only way that server learns who is calling.
+export const CONNECTION_HEADER = 'x-hobby-fleet-connection'
+// node:http's own limit for a request's head.
+const MAX_HEAD_BYTES = 16 * 1024
+
+// A relayed request's head with the relay's own lines put in: the token of
+// the connection it came over, and `connection: close`, since only the first
+// request of a connection is given the token (fleet-client.ts sends one per
+// connection). A header of either name from the client is dropped. Null for
+// a head with a folded line, which no client of ours sends and which could
+// hide a header from this check.
+export function rewriteRequestHead(head: Buffer, token: string): Buffer | null {
+  const [requestLine, ...headers] = head.toString('latin1').split('\r\n')
+  if (requestLine === undefined || headers.some((line) => line.startsWith(' ') || line.startsWith('\t'))) return null
+  const kept = headers.filter((line) => {
+    const colon = line.indexOf(':')
+    const name = (colon < 0 ? line : line.slice(0, colon)).trim().toLowerCase()
+    return name !== CONNECTION_HEADER && name !== 'connection'
+  })
+  return Buffer.from(`${[requestLine, `${CONNECTION_HEADER}: ${token}`, 'connection: close', ...kept].join('\r\n')}\r\n\r\n`, 'latin1')
+}
+
 export async function startFleetListener(opts: FleetListenerOptions): Promise<FleetListener> {
   const routes = opts.routes ?? FLEET_ROUTES
   // What each relayed connection's handshake said, and where it came from,
-  // by the relay's local port.
-  const peers = new Map<number, { peer: PeerCertificate; remoteAddress: string | null }>()
+  // by a token made for that connection: 32 random bytes that only this
+  // process holds, sent to the inner server inside the relayed request. It
+  // was the relay's port number until the review of 2026-12-24 (S3), which
+  // any local process could present from another loopback address; a
+  // connection that does not come through the relay has no token, and one
+  // cannot be guessed.
+  const connections = new Map<string, { peer: PeerCertificate; remoteAddress: string | null }>()
 
   const app = http.createServer((req, res) => {
     void handle(req, res).catch((err: unknown) => {
@@ -340,7 +368,11 @@ export async function startFleetListener(opts: FleetListenerOptions): Promise<Fl
     })
   })
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    const seen = peers.get(req.socket.remotePort ?? -1)
+    const token = req.headers[CONNECTION_HEADER]
+    const seen = typeof token === 'string' ? connections.get(token) : undefined
+    // Once: a second request on the connection is not rewritten by the
+    // relay, and gets no identity.
+    if (typeof token === 'string') connections.delete(token)
     const peer = seen?.peer ?? { der: null, authorized: false, error: 'no TLS connection' }
     const body = await readBody(req)
     const document = await opts.document()
@@ -373,26 +405,60 @@ export async function startFleetListener(opts: FleetListenerOptions): Promise<Fl
       authorized: socket.authorized === true,
       error: socket.authorizationError === undefined || socket.authorizationError === null ? null : String(socket.authorizationError),
     }
-    const pipeTo = holdUntilPiped(socket)
+    const token = randomBytes(32).toString('base64url')
+    connections.set(token, { peer, remoteAddress: context?.remoteAddress ?? null })
     const upstream = net.createConnection({ host: '127.0.0.1', port: appPort })
-    let key: number | null = null
     const finish = (): void => {
-      if (key !== null) peers.delete(key)
+      connections.delete(token)
       socket.destroy()
       upstream.destroy()
     }
+    // What the client has sent so far, kept until the request's head is
+    // whole and the inner connection is up (a 'data' listener, not pause():
+    // packages/proxy/src/tls.ts holdUntilPiped says why). Then the head goes
+    // on with the token in it, and the rest is piped as it is.
+    const held: Buffer[] = []
+    let connected = false
+    let passed = false
+    const pass = (): void => {
+      if (passed || !connected) return
+      const sofar = Buffer.concat(held)
+      const end = sofar.indexOf('\r\n\r\n')
+      if (end < 0) {
+        if (sofar.length > MAX_HEAD_BYTES) finish()
+        return
+      }
+      const head = end > MAX_HEAD_BYTES ? null : rewriteRequestHead(sofar.subarray(0, end), token)
+      if (head === null) {
+        finish()
+        return
+      }
+      passed = true
+      socket.off('data', hold)
+      upstream.write(head)
+      const rest = sofar.subarray(end + 4)
+      if (rest.length > 0) upstream.write(rest)
+      socket.pipe(upstream)
+      upstream.pipe(socket)
+    }
+    const hold = (chunk: Buffer): void => {
+      held.push(chunk)
+      pass()
+    }
+    socket.on('data', hold)
     socket.on('error', finish)
     upstream.on('error', finish)
-    socket.on('close', () => upstream.destroy())
+    socket.on('close', () => {
+      connections.delete(token)
+      upstream.destroy()
+    })
     upstream.on('close', () => {
-      if (key !== null) peers.delete(key)
+      connections.delete(token)
       socket.end()
     })
     upstream.once('connect', () => {
-      key = upstream.localPort ?? null
-      if (key !== null) peers.set(key, { peer, remoteAddress: context?.remoteAddress ?? null })
-      pipeTo(upstream)
-      upstream.pipe(socket)
+      connected = true
+      pass()
     })
   }
 

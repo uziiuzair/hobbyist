@@ -7,6 +7,8 @@
 import 'reflect-metadata'
 import assert from 'node:assert/strict'
 import { request as httpRequest } from 'node:http'
+import net from 'node:net'
+import tls from 'node:tls'
 import { request } from 'node:https'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -22,7 +24,7 @@ import { caFiles } from '../src/daemon/fleet/ca-store.js'
 import { certificateToPem, createCa, generateLeafKeys, issueCertificate, parseCertificate, privateKeyToPem } from '../src/daemon/fleet/ca.js'
 import { certificateFingerprint, readLocalFleetDocument, type FleetDocument } from '../src/daemon/fleet/document.js'
 import { fleetLayout } from '../src/daemon/fleet/etcd-config.js'
-import { identifyCaller, startFleetListenerManager, type FleetListenerManager } from '../src/daemon/fleet/listener.js'
+import { identifyCaller, rewriteRequestHead, startFleetListenerManager, type FleetListenerManager } from '../src/daemon/fleet/listener.js'
 import { isDueForRenewal, renewAuthorityCertificates } from '../src/daemon/fleet/renewal.js'
 import { fakeFleet, type FakeFleet } from './fleet-fakes.js'
 import { buildContext, withSocketDaemon } from './identity-helpers.js'
@@ -285,3 +287,121 @@ function socketCall(socketPath: string, method: string, path: string, body?: unk
   })
 }
 
+
+// --- review S3: who a relayed request is from --------------------------------------
+
+function canBind(address: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const server = net.createServer()
+    server.once('error', () => resolve(false))
+    server.listen(0, address, () => server.close(() => resolve(true)))
+  })
+}
+
+// Every connection the listener's relays open on loopback, in order: what a
+// local process reads from /proc/net/tcp or `ss`.
+function watchDials(): { dials: Array<{ port: number; socket: net.Socket }>; stop(): void } {
+  const dials: Array<{ port: number; socket: net.Socket }> = []
+  const real = net.createConnection
+  ;(net as { createConnection: unknown }).createConnection = (...args: unknown[]) => {
+    const socket = (real as (...a: unknown[]) => net.Socket).apply(net, args)
+    const port = (args[0] as { port?: number } | undefined)?.port
+    if (typeof port === 'number') dials.push({ port, socket })
+    return socket
+  }
+  return { dials, stop: () => void ((net as { createConnection: unknown }).createConnection = real) }
+}
+
+function plainGet(opts: { port: number; path: string; localAddress?: string; localPort?: number; headers?: Record<string, string> }): Promise<{ status: number; body: any }> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({ host: '127.0.0.1', agent: false, method: 'GET', ...opts }, (res) => {
+      let text = ''
+      res.on('data', (chunk) => (text += chunk))
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, body: JSON.parse(text) }))
+    })
+    req.on('error', reject)
+    req.end()
+  })
+}
+
+async function until(what: () => boolean): Promise<void> {
+  for (let i = 0; i < 500 && !what(); i++) await new Promise((r) => setTimeout(r, 10))
+  assert.ok(what(), 'timed out waiting')
+}
+
+// The decrypted connection goes to an HTTP server on loopback, which used
+// to know its caller by the relay's port number alone. On Linux all of
+// 127.0.0.0/8 is local, so a process on the box could connect from
+// 127.0.0.2 with the port of a relayed connection that was open, and be
+// taken for its caller. Needs a second loopback address, so it runs on
+// Linux (CI, Docker) and is skipped on a Mac.
+test('a local process that connects straight to the inner server from a live caller\'s port number is not that caller', async (t) => {
+  if (!(await canBind('127.0.0.2'))) {
+    t.skip('needs a second loopback address, 127.0.0.2 (Linux)')
+    return
+  }
+  await withAuthority(async (ctx, _manager, _fake, url) => {
+    const watch = watchDials()
+    const client = files(ctx, 'node-client')
+    // The authority's own client, connected and idle, as during a slow call.
+    const victim = tls.connect({ host: '127.0.0.1', port: Number(new URL(url).port), ca: fleetCaPem(ctx), cert: client.cert, key: client.key })
+    try {
+      await new Promise<void>((resolve, reject) => {
+        victim.once('secureConnect', resolve)
+        victim.once('error', reject)
+      })
+      // The second dial is the relay to the inner HTTP server.
+      await until(() => watch.dials.length >= 2 && typeof watch.dials[1]?.socket.localPort === 'number')
+      const inner = watch.dials[1] as { port: number; socket: net.Socket }
+      const stolen = await plainGet({ port: inner.port, path: '/v1/fleet/health', localAddress: '127.0.0.2', localPort: inner.socket.localPort as number })
+      assert.equal(stolen.status, 401, `taken for ${String(stolen.body?.caller)}: ${JSON.stringify(stolen.body)}`)
+      assert.equal(stolen.body.error.code, 'unauthenticated')
+    } finally {
+      watch.stop()
+      victim.destroy()
+    }
+  })
+})
+
+test('a request straight to the inner server is nobody, and a caller cannot name a connection itself', async () => {
+  await withAuthority(async (ctx, _manager, _fake, url) => {
+    const watch = watchDials()
+    try {
+      const ok = await call(ctx, url, files(ctx, 'node-client'))
+      assert.equal(ok.status, 200)
+      await until(() => watch.dials.length >= 2)
+      const innerPort = (watch.dials[1] as { port: number }).port
+      const direct = await plainGet({ port: innerPort, path: '/v1/fleet/health' })
+      assert.equal(direct.status, 401)
+      const guessed = await plainGet({ port: innerPort, path: '/v1/fleet/health', headers: { 'x-hobby-fleet-connection': 'a'.repeat(43) } })
+      assert.equal(guessed.status, 401)
+    } finally {
+      watch.stop()
+    }
+    // Over TLS with a real certificate, a header of that name from the
+    // client is dropped, and the caller is who the handshake says.
+    const target = new URL('/v1/fleet/health', url)
+    const client = files(ctx, 'node-client')
+    const res = await new Promise<{ status: number; body: any }>((resolve, reject) => {
+      const req = request(
+        { host: target.hostname, port: target.port, path: target.pathname, method: 'GET', ca: fleetCaPem(ctx), agent: false, cert: client.cert, key: client.key, headers: { 'X-Hobby-Fleet-Connection': 'made-up' } },
+        (r) => {
+          let text = ''
+          r.on('data', (chunk) => (text += chunk))
+          r.on('end', () => resolve({ status: r.statusCode ?? 0, body: JSON.parse(text) }))
+        }
+      )
+      req.on('error', reject)
+      req.end()
+    })
+    assert.equal(res.status, 200, JSON.stringify(res.body))
+    assert.equal(res.body.caller, 'authority')
+  })
+})
+
+test('rewriteRequestHead: the token and connection: close go in, the client\'s own are dropped, a folded line is refused', () => {
+  const head = Buffer.from(['POST /v1/fleet/join HTTP/1.1', 'Host: 100.64.0.1:7438', 'X-Hobby-Fleet-Connection: forged', 'Connection: keep-alive', 'Content-Length: 2'].join('\r\n'), 'latin1')
+  const out = rewriteRequestHead(head, 'tok')
+  assert.equal(out?.toString('latin1'), 'POST /v1/fleet/join HTTP/1.1\r\nx-hobby-fleet-connection: tok\r\nconnection: close\r\nHost: 100.64.0.1:7438\r\nContent-Length: 2\r\n\r\n')
+  assert.equal(rewriteRequestHead(Buffer.from('GET / HTTP/1.1\r\nA: b\r\n x-hobby-fleet-connection: c', 'latin1'), 'tok'), null)
+})
