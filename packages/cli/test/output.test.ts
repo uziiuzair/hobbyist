@@ -26,6 +26,13 @@ import {
 } from '../src/cli/output.js'
 import type { PreflightReport } from '../src/daemon/preflight.js'
 
+// A directory with no hobby.json in it or above it. These tests name their
+// project on the command line, and the CLI also looks for a linked project
+// from the working directory upwards (`hobby link`, ADR 0018). Run from a
+// checkout with a hobby.json anywhere above it, two of them asked the fake
+// daemon for that project and failed.
+const EMPTY_CWD = mkdtempSync(join(tmpdir(), 'hobby-cli-output-cwd-'))
+
 function makeIo(env: NodeJS.ProcessEnv): { io: Io; outLines: string[]; errLines: string[] } {
   const outLines: string[] = []
   const errLines: string[] = []
@@ -34,7 +41,7 @@ function makeIo(env: NodeJS.ProcessEnv): { io: Io; outLines: string[]; errLines:
       out: (s) => outLines.push(s),
       err: (s) => errLines.push(s),
       env,
-      cwd: process.cwd(),
+      cwd: EMPTY_CWD,
       readLine: async () => '',
     },
     outLines,
@@ -163,7 +170,7 @@ test('rm without --yes aborts with exit 1 when the typed confirmation does not m
       out: (s) => outLines.push(s),
       err: (s) => errLines.push(s),
       env: { HOBBY_HOME: home },
-      cwd: process.cwd(),
+      cwd: EMPTY_CWD,
       readLine: async () => 'not-the-right-name',
     }
     const code = await run(['rm', 'blog'], io)
