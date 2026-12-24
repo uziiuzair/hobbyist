@@ -522,3 +522,43 @@ test('M5: the mesh-paths route pings mesh addresses only, and refuses anything e
     assert.equal(a.fake.events.filter((e) => e.startsWith('tailscale.ping')).length, 2)
   })
 })
+
+test('M4: a voter that named its etcd with a comma and an equals sign cannot add a member to the next voter\'s initial cluster', async () => {
+  // The setting itself refuses such a name, and says whose it is.
+  const env = (name: string): string =>
+    renderEtcdEnv({
+      name: 'node-x',
+      meshIp: '100.64.0.9',
+      dataDir: '/d',
+      clusterState: 'existing',
+      initialCluster: [{ name, meshIp: '100.64.0.2' }, { name: 'node-x', meshIp: '100.64.0.9' }],
+      clusterToken: 't',
+      serverCert: '/s.crt',
+      serverKey: '/s.key',
+      peerCert: '/p.crt',
+      peerKey: '/p.key',
+      fleetCa: '/ca.crt',
+      peerCa: '/pca.crt',
+      peerCrl: '/p.crl',
+    })
+  assert.throws(() => env('a,evil=https://203.0.113.9:2380'), /the etcd member name "a,evil=https:\/\/203\.0\.113\.9:2380" \(at 100\.64\.0\.2\) is not one I put in a cluster list/)
+  assert.match(env('node-27306eeb-23c7-492b-a072-32fbe5dd9b9b'), /ETCD_INITIAL_CLUSTER='node-27306eeb/)
+
+  // And a promotion goes on past one: the member is listed under the id the
+  // fleet document gives its address.
+  await withFleet(async (f) => {
+    const a = await join_(f, 'box-a', '100.64.0.2')
+    await join_(f, 'box-b', '100.64.0.3')
+    await promoteVoters(f.ctx)
+    const hostile = f.fake.state.cluster.members.find((m) => m.peerUrl.includes('100.64.0.2'))
+    assert.ok(hostile)
+    hostile.name = 'a,evil=https://203.0.113.9:2380'
+    const c = await join_(f, 'box-c', '100.64.0.4')
+    await join_(f, 'box-d', '100.64.0.5')
+    const pass = await promoteVoters(f.ctx)
+    assert.equal(pass.promoted.length, 2, JSON.stringify(pass))
+    const cluster = parseEtcdEnv(readFileSync(fleetLayout(c.ctx.paths.fleetDir).etcdEnv, 'utf8'))['ETCD_INITIAL_CLUSTER'] ?? ''
+    assert.equal(cluster.includes('evil'), false, cluster)
+    assert.ok(cluster.includes(`${a.id}=https://100.64.0.2:2380`), cluster)
+  })
+})

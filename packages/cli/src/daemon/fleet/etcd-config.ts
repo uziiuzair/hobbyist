@@ -93,7 +93,19 @@ function value(name: string, text: string): string {
   return `${name}='${text}'`
 }
 
+// A name that can stand in ETCD_INITIAL_CLUSTER, whose text is
+// `name=url,name=url`: the daemon's own are `authority` and node ids. A
+// voter starts its own etcd and can name it anything, a comma and an equals
+// sign included, which would add a member to the list the next voter is
+// given (the review of 2026-12-24, M4).
+export function isEtcdMemberName(name: string): boolean {
+  return /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(name)
+}
+
 export function renderEtcdEnv(opts: EtcdConfigOptions): string {
+  for (const m of [{ name: opts.name, meshIp: opts.meshIp }, ...opts.initialCluster]) {
+    if (!isEtcdMemberName(m.name)) throw new Error(`the etcd member name ${JSON.stringify(m.name)} (at ${m.meshIp}) is not one I put in a cluster list: letters, digits, dots, dashes and underscores only`)
+  }
   const cluster = opts.initialCluster.map((m) => `${m.name}=${peerUrl(m.meshIp)}`).join(',')
   const settings: Array<[string, string]> = [
     ['ETCD_NAME', opts.name],

@@ -50,7 +50,7 @@ import { caFiles, isJsonObject, loadAuthorityCa, peerRevocationListPath, readFle
 import { AUTHORITY_NODE_ID, PEER_COMMON_NAME, certificateToPem, signRequest } from './ca.js'
 import { readLocalFleetDocument, type FleetDocument, type FleetMember, type VerifiedFleetDocument } from './document.js'
 import { authorityClusterToken, installPeerCrl, migrateAuthorityEtcd, restorePeerCrl } from './etcd-member.js'
-import { ETCD_PEER_PORT, fleetLayout, peerUrl, type EtcdMember } from './etcd-config.js'
+import { ETCD_PEER_PORT, fleetLayout, isEtcdMemberName, peerUrl, type EtcdMember } from './etcd-config.js'
 import type { FleetHttpResponse } from './fleet-client.js'
 import type { IndexAdmin, IndexMember, IndexStatus } from './index-client.js'
 import { readInvites } from './invites.js'
@@ -288,7 +288,10 @@ function clusterFrom(members: readonly IndexMember[], document: FleetDocument): 
     const url = m.peerUrls[0] ?? ''
     const ip = /^https:\/\/\[?([^\]]+?)\]?:\d+$/.exec(url)?.[1] ?? ''
     const named = document.members.find((d) => d.meshAddress === ip)
-    return { name: m.name !== '' ? m.name : (named?.id ?? ip), meshIp: ip }
+    // A name that cannot stand in the list (a voter names its own etcd) is
+    // replaced the same way: etcd matches a joining member's list to the
+    // cluster by peer URL, and reads a name only to find the member's own.
+    return { name: m.name !== '' && isEtcdMemberName(m.name) ? m.name : (named?.id ?? (isEtcdMemberName(ip) ? ip : `member-${m.id}`)), meshIp: ip }
   })
 }
 
