@@ -6,6 +6,8 @@
 # from. Sourced after F0_SUITE and lib.sh; never run directly. The comments
 # at the top of 80-voters-in-docker.sh say what each part is.
 #
+# (95-leave-in-docker.sh starts from it too.)
+#
 # Leaves: A, NA, NB (container names); in_a, in_na, in_nb (run in one);
 # A_MESH; DRIVE; two unused invites at /work/invite-a.token and -b.token.
 

@@ -92,8 +92,11 @@ three_voters() { [ "$(in_a "$ROOT member list -w json" | field 'sum(1 for m in d
 ha "fleet voters promote >/dev/null" || true
 expect_ok "the authority made both voters, so the index is three etcd members" until_ok 150 three_voters
 expect_ok "a live key for each of the three" bash -c "[ \$(docker exec $A $ROOT get --prefix --keys-only /hobby/v1/nodes/ | grep -c '/live\$') = 3 ]"
-LEASE="$(in_a "$ROOT get -w json /hobby/v1/nodes/$ID_A/live" | field '"%x" % d["kvs"][0]["lease"]')"
-expect_ok "box-a's is on a lease of 15 seconds" in_a "$ROOT lease timetolive $LEASE | tee /dev/stderr | grep -q 'granted with TTL(15s)'"
+# Read and asked in one go, and again if it misses: the node replaces a lease
+# it could not renew (index-loop.ts keepLive), and a lease read a moment
+# before that is gone by the time it is asked about.
+lease15() { in_a "$ROOT lease timetolive \$($ROOT get -w json /hobby/v1/nodes/$ID_A/live | python3 -c 'import json,sys; print(\"%x\" % json.load(sys.stdin)[\"kvs\"][0][\"lease\"])') | grep -q 'granted with TTL(15s)'"; }
+expect_ok "box-a's is on a lease of 15 seconds" until_ok 20 lease15
 
 hdr "the same name on both nodes at once, $RACES times"
 wins=0; bad=0
