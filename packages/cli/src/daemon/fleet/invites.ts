@@ -369,6 +369,10 @@ export async function claimJoin(ctx: DaemonContext, remoteAddress: string | null
     if (labelWrong !== null) reasons.push(labelWrong)
     else if (document.members.some((m) => m.label === request.label) || invites.some((i) => i.state === 'claimed' && i.claim?.label === request.label)) {
       reasons.push(`the label ${request.label} is used by a member already`)
+    } else if (document.removed.some((r) => r.label === request.label)) {
+      // Its projects are still in the index under that label (F6), and
+      // `hobby fleet forget-projects <label>` has to mean that node.
+      reasons.push(`the label ${request.label} is still listed for a node that was removed from the fleet with its projects in the index: \`hobby fleet forget-projects ${request.label}\` on the authority frees it, or join under another label`)
     }
     const taken = await takenProjectNames(system, ctx.paths, record.meshIp, request.projects, document)
     for (const name of taken) reasons.push(`the project name ${name} is taken in the fleet`)

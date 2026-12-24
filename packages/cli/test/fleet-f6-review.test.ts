@@ -585,3 +585,17 @@ test('M1: forget-projects still takes a node off the removed list when the index
   })
 })
 
+// --- M2 ---------------------------------------------------------------------------
+
+test('M2: a box cannot join under the label of a removed node whose projects are still in the index', async () => {
+  await withFleet(async (f) => {
+    await join_(f, 'box-a', '100.64.0.2')
+    const b = await join_(f, 'box-b', '100.64.0.3')
+    await make(b, 'blog')
+    await removeNode(f.ctx, 'box-b')
+    await assert.rejects(join_(f, 'box-b', '100.64.0.5'), /the label box-b is still listed for a node that was removed from the fleet/)
+    await forgetProjects(f.ctx, 'box-b', await forgetProjects(f.ctx, 'box-b'))
+    await join_(f, 'box-b', '100.64.0.6')
+  })
+})
+
