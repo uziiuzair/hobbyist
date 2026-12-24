@@ -158,6 +158,17 @@ export interface HobbyConfig {
   // an operator who fronts Studio with their own reverse proxy or tunnel.
   // HOBBY_STUDIO_HOSTS, comma-separated. Optional, and absent means none.
   studioHosts?: string[]
+  // Addresses of reverse proxies the operator runs in front of Studio
+  // (nginx, `tailscale serve`, a tunnel), as the daemon sees them connect:
+  // usually 127.0.0.1. A request from one of these is believed about who its
+  // client is (the last hop of X-Forwarded-For), so wrong guesses are counted
+  // per client and not against everyone behind the proxy at once
+  // (studio/routes.ts's remoteKey). Name only a proxy that sets or appends
+  // that header itself, and know what 127.0.0.1 means on the box: on Docker
+  // Desktop and OrbStack every container can connect from it too, and could
+  // then claim any client address it likes.
+  // HOBBY_STUDIO_TRUSTED_PROXIES, comma-separated. Optional, absent means none.
+  studioTrustedProxies?: string[]
   // The project this directory belongs to, written by `hobby link` (ADR 0018).
   // Null means unlinked, and commands that need a project ask for one.
   project: string | null
@@ -352,6 +363,11 @@ function readEnvConfig(env: NodeJS.ProcessEnv): Partial<HobbyConfig> {
     config.studioHosts = env.HOBBY_STUDIO_HOSTS.split(',')
       .map((host) => host.trim().toLowerCase())
       .filter((host) => host.length > 0)
+  }
+  if (env.HOBBY_STUDIO_TRUSTED_PROXIES !== undefined) {
+    config.studioTrustedProxies = env.HOBBY_STUDIO_TRUSTED_PROXIES.split(',')
+      .map((address) => address.trim().toLowerCase())
+      .filter((address) => address.length > 0)
   }
   return config
 }

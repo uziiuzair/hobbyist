@@ -216,8 +216,26 @@ async function inspectContainer(exec: ExecFn, name: string): Promise<ContainerSt
 // `docker` even is. Handing one of these to the client's own environment
 // would change what the client does (DOCKER_HOST points it at another
 // daemon), so a container variable with one of these names stays on argv.
+//
+// The client is a Go program, so it also honours the proxy variables in
+// either case, the certificate overrides and GODEBUG. With DOCKER_HOST set to
+// a tcp address, an app's own HTTPS_PROXY would otherwise carry `docker
+// create`, with every other variable of the container in it, through the
+// app's proxy.
+const CLIENT_VARIABLES = new Set([
+  'PATH',
+  'HOME',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'NO_PROXY',
+  'ALL_PROXY',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'GODEBUG',
+])
+
 function clientReadsVariable(key: string): boolean {
-  return key === 'PATH' || key === 'HOME' || key.startsWith('DOCKER_')
+  return key.startsWith('DOCKER_') || CLIENT_VARIABLES.has(key) || CLIENT_VARIABLES.has(key.toUpperCase())
 }
 
 // A container's variables are passed by NAME (`-e KEY`), with the value in
