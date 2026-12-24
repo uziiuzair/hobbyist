@@ -751,3 +751,27 @@ test('a box in no fleet opens no index, whatever it does', async () => {
   assert.equal(ctx.store.getFleetStamp(), null)
   await loop.close()
 })
+
+// The review of 2026-12-24, M8.
+test('work that outlives its reservation, with reconcile registering the project meanwhile, keeps the project', async () => {
+  await twoNodes(async ({ a, etcd }) => {
+    let undone = false
+    const made = await createInFleet(a.ctx, 'shop', {
+      make: async (id) => {
+        // A long branch, restore or import: the row is there early, the
+        // work goes on past the 60 seconds of the reservation, and the
+        // minute's reconcile registers the project under its own id.
+        const project = a.ctx.store.createProject({ name: 'shop', sleepAfterSeconds: 300, ...(id === undefined ? {} : { id }) })
+        for (const lease of [...etcd.leases]) expireLease(etcd, lease)
+        assert.deepEqual((await reconcileIndex(a.ctx)).registered, ['shop'])
+        return project.id
+      },
+      undo: async () => {
+        undone = true
+      },
+    })
+    assert.equal(undone, false, 'the finished copy is not taken down')
+    assert.equal(a.ctx.store.getProjectByName('shop')?.id, made)
+    assert.deepEqual(indexed(etcd), READY('shop'))
+  })
+})

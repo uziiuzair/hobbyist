@@ -216,7 +216,13 @@ export async function confirm(admin: IndexAdmin, self: FleetSelf, project: { nam
     try {
       const now = (await admin.readPrefix(INDEX_PREFIX)).entries
       const own = now.find((e) => e.key === record)
-      kept = own?.value === ready && !own.leased && now.some((e) => e.key === name && e.value === nameValue(held.projectId, self.nodeId))
+      // Kept when this node's record of this project is ready and off any
+      // lease, and the name points at it. Not by comparing the whole value:
+      // when the work outlived the reservation and reconcile registered the
+      // project meanwhile, the record carries the row's creation time, not
+      // the one this create began with, and it is the same project (the
+      // review of 2026-12-24, M8).
+      kept = own !== undefined && isReadyRecordOf(own.value, project.name) && !own.leased && now.some((e) => e.key === name && e.value === nameValue(held.projectId, self.nodeId) && !e.leased)
     } catch {
       // Not confirmed. If the transaction did land, reconcile finds a ready
       // record with no project and removes it.
@@ -226,6 +232,15 @@ export async function confirm(admin: IndexAdmin, self: FleetSelf, project: { nam
   // only when the confirmation failed.
   await held.lease.revoke().catch(() => held.lease.abandon())
   return kept
+}
+
+function isReadyRecordOf(value: string, name: string): boolean {
+  try {
+    const record = JSON.parse(value) as { name?: unknown; state?: unknown } | null
+    return typeof record === 'object' && record !== null && record.name === name && record.state === 'ready'
+  } catch {
+    return false
+  }
 }
 
 export interface LocalCreate<T> {
