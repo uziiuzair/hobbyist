@@ -358,11 +358,13 @@ test('runTailscale moves past a missing binary but not past a tailscale that ran
     if (file === 'tailscale') {
       done(Object.assign(new Error('spawn tailscale ENOENT'), { code: 'ENOENT' }), '')
     } else {
-      done(new Error('backend error: invalid key'), '')
+      // As execFile fails: the reason on stderr, the command line in the
+      // message, which runTailscale never repeats (review S1).
+      done(Object.assign(new Error(`Command failed: ${file} ${args.join(' ')}`), { code: 1 }), '', 'backend error: invalid key\n')
     }
   }
-  await assert.rejects(runTailscale(['up', '--authkey', 'k'], { exec }), /invalid key/)
-  assert.deepEqual(tried, ['tailscale up --authkey k', '/usr/local/bin/tailscale up --authkey k'])
+  await assert.rejects(runTailscale(['up', '--timeout', '60s'], { exec }), /^Error: tailscale up failed: backend error: invalid key$/)
+  assert.deepEqual(tried, ['tailscale up --timeout 60s', '/usr/local/bin/tailscale up --timeout 60s'])
 
   const ok: TailscaleExec = (_file, _args, _opts, done) => done(null, 'fine')
   assert.equal(await runTailscale(['version'], { exec: ok }), 'fine')
