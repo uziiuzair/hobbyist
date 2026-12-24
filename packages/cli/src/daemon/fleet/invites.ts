@@ -56,6 +56,7 @@ import { AUTHORITY_NODE_ID, ROOT_COMMON_NAME, certificateToPem, signRequest } fr
 import { certificateFingerprint, readLocalFleetDocument, type FleetDocument, type VerifiedFleetDocument } from './document.js'
 import { fleetLayout } from './etcd-config.js'
 import { INDEX_PREFIX } from './index-client.js'
+import { buildView } from './index-view.js'
 import { fleetUserId } from './init.js'
 import { leaveMeshDue, readRemovals } from './removal-records.js'
 import { defaultFleetSystem, type FleetSystem } from './system.js'
@@ -360,7 +361,7 @@ export async function claimJoin(ctx: DaemonContext, remoteAddress: string | null
     else if (document.members.some((m) => m.label === request.label) || invites.some((i) => i.state === 'claimed' && i.claim?.label === request.label)) {
       reasons.push(`the label ${request.label} is used by a member already`)
     }
-    const taken = await takenProjectNames(system, ctx.paths, record.meshIp, request.projects)
+    const taken = await takenProjectNames(system, ctx.paths, record.meshIp, request.projects, document)
     for (const name of taken) reasons.push(`the project name ${name} is taken in the fleet`)
     if (request.org !== null) {
       if (!invite.identity) {
@@ -403,14 +404,16 @@ export async function claimJoin(ctx: DaemonContext, remoteAddress: string | null
   })
 }
 
-async function takenProjectNames(system: FleetSystem, paths: Paths, meshIp: string, names: readonly string[]): Promise<string[]> {
+// Which of a joining box's project names the fleet has already: a name
+// key, or a ready record of that name with its key missing, a member's or
+// a removed node's (F6: that record holds the name until `hobby fleet
+// forget-projects`, as it does for a create, index-node.ts reserve).
+async function takenProjectNames(system: FleetSystem, paths: Paths, meshIp: string, names: readonly string[], document: FleetDocument): Promise<string[]> {
   if (names.length === 0) return []
   return withAuthorityIndex(system, paths, meshIp, 'node-client', async (admin) => {
-    const taken: string[] = []
-    for (const name of names) {
-      if ((await admin.getKey(`${INDEX_PREFIX}names/${name}`)) !== null) taken.push(name)
-    }
-    return taken
+    const view = buildView((await admin.readPrefix(INDEX_PREFIX)).entries, document, null)
+    const held = new Set([...view.records, ...view.gone].filter((r) => r.state === 'ready').map((r) => r.name))
+    return names.filter((name) => view.names.has(name) || held.has(name))
   })
 }
 

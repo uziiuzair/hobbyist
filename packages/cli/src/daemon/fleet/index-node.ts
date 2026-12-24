@@ -21,7 +21,7 @@ import { AUTHORITY_NODE_ID, ETCD_SERVER_NAME } from './ca.js'
 import { FLEET_DOCUMENT_KEY, keepFleetDocument, readLocalFleetDocument, type FleetDocument } from './document.js'
 import { ETCD_CLIENT_PORT, fleetLayout, type FleetLayout } from './etcd-config.js'
 import { INDEX_PREFIX, type IndexAdmin, type IndexConnection, type IndexLease } from './index-client.js'
-import { blocksOwnChanges, buildView, conflictsIn, goneProjects, labelOf, memoryOf, nameKey, nameValue, newlyConfirmed, ownedProjects, ownerOf, recordKey, recordValue, type IndexView, type Memory } from './index-view.js'
+import { blocksOwnChanges, buildView, conflictsIn, goneProjects, goneRecord, labelOf, memoryOf, nameKey, nameValue, newlyConfirmed, ownedProjects, ownerOf, recordKey, recordValue, type IndexView, type Memory } from './index-view.js'
 import { isJoined, readJoinRecord, stampState, type StampState } from './join.js'
 import { SETTLEMENT_KEY, verifySettlement } from './settlement.js'
 import { defaultFleetSystem } from './system.js'
@@ -183,15 +183,20 @@ export interface Reservation {
 }
 
 function heldBy(view: IndexView, self: FleetSelf, name: string): HobbyError {
-  const node = view.names.get(name)?.target?.node ?? view.records.find((r) => r.state === 'ready' && r.name === name)?.node
-  if (node !== undefined && view.removed.has(node)) {
+  const target = view.names.get(name)?.target ?? null
+  const member = view.records.find((r) => r.state === 'ready' && r.name === name)
+  // A removed node's own record, which holds the name with or without the
+  // name key (F6). Not while a member has the project too.
+  const left = member === undefined && (target === null || view.removed.has(target.node)) ? goneRecord(view, name, target ?? undefined) : undefined
+  if (left !== undefined) {
     return new HobbyError(
       'name_taken',
-      `the name ${name} is still held for ${labelOf(view, node)}, which was removed from the fleet with the project on its disk`,
-      `pick another name, or free its names with \`hobby fleet forget-projects ${labelOf(view, node)}\` on the authority`
+      `the name ${name} is still held for ${labelOf(view, left.node)}, which was removed from the fleet with the project on its disk`,
+      `pick another name, or free its names with \`hobby fleet forget-projects ${labelOf(view, left.node)}\` on the authority`
     )
   }
-  const where = node === undefined ? 'taken in this fleet' : node === self.nodeId ? 'taken on this node' : `taken: it is on ${labelOf(view, node)}`
+  const node = target?.node ?? member?.node
+  const where = node === undefined || !view.members.has(node) ? 'taken in this fleet' : node === self.nodeId ? 'taken on this node' : `taken: it is on ${labelOf(view, node)}`
   return new HobbyError('name_taken', `the name ${name} is already ${where}`, 'names are shared by the whole fleet, so pick another')
 }
 
@@ -199,8 +204,13 @@ function heldBy(view: IndexView, self: FleetSelf, name: string): HobbyError {
 // name is free, on a lease that ends with this process.
 export async function reserve(admin: IndexAdmin, self: FleetSelf, reading: IndexReading, project: { id: string; name: string; createdAt: Date }): Promise<Reservation> {
   // A ready record whose name key went missing still holds its name: its
-  // node puts the key back within a minute.
-  if (reading.view.names.has(project.name) || reading.view.records.some((r) => r.state === 'ready' && r.name === project.name && r.projectId !== project.id)) {
+  // node puts the key back within a minute. A removed node's does too
+  // (F6), though nothing puts its key back: the project is on its disk.
+  if (
+    reading.view.names.has(project.name) ||
+    reading.view.records.some((r) => r.state === 'ready' && r.name === project.name && r.projectId !== project.id) ||
+    goneRecord(reading.view, project.name) !== undefined
+  ) {
     throw heldBy(reading.view, self, project.name)
   }
   const lease = await admin.grantLease(RESERVATION_SECONDS)

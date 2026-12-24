@@ -280,5 +280,57 @@ test('S4: a leave that was never answered keeps its node on the mesh for fifteen
   assert.equal(leaveMeshDue({ ...record, kind: 'remove' }, 30_000, after(0)), true)
 })
 
+// --- S5 and S6 --------------------------------------------------------------------
+
+test('S5: a name pointed at a removed node with no record behind it is a conflict that names repair clears, not ownerGone', async () => {
+  await withFleet(async (f) => {
+    const a = await join_(f, 'box-a', '100.64.0.2')
+    const b = await join_(f, 'box-b', '100.64.0.3')
+    await make(b, 'blog')
+    await removeNode(f.ctx, 'box-b')
+    // Any member's etcd role can write any name.
+    f.fake.state.etcd.kv.set(nameKey('payroll'), nameValue('made-up', b.id))
+    const status = await fleetStatus(f.ctx)
+    assert.deepEqual(status.index?.ownerGone.map((p) => p.name), ['blog'])
+    assert.deepEqual(status.index?.conflicts.map((c) => c.name), ['payroll'])
+    assert.match(status.index?.conflicts[0]?.reason ?? '', /box-b, which was removed from the fleet and left no record of it/)
+    const plan = await repairNames(f.ctx)
+    assert.deepEqual(plan.changes.map((c) => [c.name, c.to]), [['payroll', null]])
+    await repairNames(f.ctx, plan.changes.map(({ fromLabel: _f, toLabel: _t, lastSeenLabel: _l, ...change }) => change))
+    assert.deepEqual((await fleetStatus(f.ctx)).index?.conflicts, [])
+    await make(a, 'payroll')
+    // The real one is untouched by the repair.
+    assert.deepEqual((await fleetStatus(f.ctx)).index?.ownerGone.map((p) => p.name), ['blog'])
+  })
+})
+
+test('S6: a removed node\'s record holds its name with the name key gone, for a create and for a join', async () => {
+  await withFleet(async (f) => {
+    const a = await join_(f, 'box-a', '100.64.0.2')
+    const b = await join_(f, 'box-b', '100.64.0.3')
+    await make(b, 'blog')
+    await removeNode(f.ctx, 'box-b')
+    // Any member's etcd role can delete any name.
+    f.fake.state.etcd.kv.delete(nameKey('blog'))
+    assert.deepEqual((await fleetStatus(a.ctx)).index?.ownerGone.map((p) => p.name), ['blog'])
+    await assert.rejects(make(a, 'blog'), (err: unknown) => err instanceof HobbyError && err.code === 'name_taken' && /blog is still held for box-b, which was removed/.test(err.message) && /forget-projects box-b/.test(err.hint ?? ''))
+    assert.deepEqual((await fleetStatus(a.ctx)).index?.ownerGone.map((p) => p.name), ['blog'])
+
+    // A box that brings a project of that name is refused the same way.
+    const { token } = await createInvite(f.ctx, {})
+    const fake = fakeFleet({ meshIp: '100.64.0.5', meshOf: f.fake, clusterOf: f.fake })
+    fake.state.installed.delete('headscale')
+    wireNode(f, fake)
+    const ctx = buildContext(mkdtempSync(join(tmpdir(), 'hb-f6-')))
+    ctx.fleetSystem = fake.system
+    await make({ ctx }, 'blog')
+    await assert.rejects(joinFleet(ctx, { token, label: 'box-e' }), /the project name blog is taken in the fleet/)
+
+    // Forgotten, it is free.
+    await forgetProjects(f.ctx, 'box-b', await forgetProjects(f.ctx, 'box-b'))
+    await make(a, 'blog')
+  })
+})
+
 
 void hobby

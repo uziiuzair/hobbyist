@@ -221,8 +221,17 @@ test('a name left by a removed node is ownerGone, not a conflict, and only for a
   assert.deepEqual(goneProjects(view(entries), NOTHING), [])
   // A record whose name key went missing is still listed, once.
   assert.deepEqual(goneProjects(viewAfter([record(R, 'p1', 'shop'), record(R, 'p9', 'half', 'creating')]), NOTHING), [{ id: 'p1', name: 'shop', node: R }])
-  // The name alone is enough: the box's disk has the data either way.
-  assert.deepEqual(goneProjects(viewAfter([named('shop', 'p1', R)]), NOTHING), [{ id: 'p1', name: 'shop', node: R }])
+  // The name alone is not enough (the F6 review, S5): any member's etcd
+  // role writes any name, so a name with no record of the removed node's
+  // behind it is a conflict, which a repair clears.
+  const alone = viewAfter([named('shop', 'p1', R)])
+  assert.deepEqual(goneProjects(alone, NOTHING), [])
+  assert.match((ownerOf(alone, 'shop', NOTHING) as { reason?: string }).reason ?? '', /box-r, which was removed from the fleet and left no record of it/)
+  assert.deepEqual(planRepair(alone, NOTHING).changes.map((c) => [c.name, c.to]), [['shop', null]])
+  // Nor is a name that points at another project id than the record's.
+  const other = viewAfter([named('shop', 'p2', R), record(R, 'p1', 'shop')])
+  assert.equal(ownerOf(other, 'shop', NOTHING).kind, 'conflict')
+  assert.deepEqual(planRepair(other, NOTHING).changes.map((c) => [c.name, c.to]), [['shop', null]])
 })
 
 test('a member with the project wins over a removed node: a conflict a repair gives to the member, never ownerGone', () => {

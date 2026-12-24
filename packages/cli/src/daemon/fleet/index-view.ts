@@ -11,7 +11,10 @@
 // document are never read as anyone's claim. The one exception is F6's: a
 // node the signed document lists as removed left its records and names
 // behind on purpose, and they are read apart (`gone`), only ever to say
-// `ownerGone` and never to own, win or block anything a member has.
+// `ownerGone` and never to own, win or block anything a member has. There
+// too a name alone decides nothing: it is `ownerGone` only with the removed
+// node's own ready record behind it, and that record holds the name with
+// or without the name key.
 
 import type { Project, RememberedOwner } from '@hobby.sh/core'
 import type { FleetDocument, FleetMember, RemovedNode } from './document.js'
@@ -151,6 +154,12 @@ export function buildView(entries: readonly IndexEntry[], document: FleetDocumen
   return view
 }
 
+// The removed node's ready record that holds `name`, if one does (F6). With
+// `target`, only the record a name key points at.
+export function goneRecord(view: IndexView, name: string, target?: { node: string; projectId: string }): ProjectRecord | undefined {
+  return view.gone.find((r) => r.state === 'ready' && r.name === name && (target === undefined || (r.node === target.node && r.projectId === target.projectId)))
+}
+
 export function labelOf(view: IndexView, node: string): string {
   return view.members.get(node)?.label ?? view.removed.get(node)?.label ?? node
 }
@@ -187,7 +196,7 @@ export function ownerOf(view: IndexView, name: string, memory: Memory): Ownershi
     if (claims.length === 0) {
       // A removed node's record whose name key is missing is still its
       // project, on its disk. Nothing puts the key back: its node is gone.
-      const left = view.gone.find((r) => r.state === 'ready' && r.name === name)
+      const left = goneRecord(view, name)
       return left === undefined ? { kind: 'none' } : { kind: 'gone', node: left.node, projectId: left.projectId }
     }
     const nodes = claims.map((r) => r.node)
@@ -198,8 +207,14 @@ export function ownerOf(view: IndexView, name: string, memory: Memory): Ownershi
   if (!view.members.has(node)) {
     if (view.removed.has(node)) {
       // A member that has the project too is a dispute, which a repair
-      // gives to the member (planRepair). With none, the owner is gone.
-      if (claims.length === 0) return { kind: 'gone', node, projectId }
+      // gives to the member (planRepair). With none, the owner is gone, if
+      // the removed node's own record says so. A name with no such record
+      // behind it is one any member could have written (every node's etcd
+      // role writes every name), and is a conflict that a repair clears.
+      if (claims.length === 0) {
+        if (goneRecord(view, name, entry.target) !== undefined) return { kind: 'gone', node, projectId }
+        return conflict(`its name points at ${labelOf(view, node)}, which was removed from the fleet and left no record of it`, [])
+      }
       return conflict(`its name points at ${labelOf(view, node)}, which was removed from the fleet, and ${say(claims.map((r) => r.node))} has the project`, claims.map((r) => r.node))
     }
     return conflict(`its name points at ${node}, which is not in the fleet`, claims.map((r) => r.node))
@@ -374,9 +389,9 @@ export function planRepair(view: IndexView, memory: Memory): RepairPlan {
     const winner = winners.get(name)
     const from = entry?.target ?? null
     if (winner === undefined) {
-      // A removed node's name stays (F6): only `hobby fleet forget-projects`
-      // frees it.
-      if (from !== null && view.removed.has(from.node)) continue
+      // A removed node's name stays while its record is behind it (F6):
+      // only `hobby fleet forget-projects` frees it.
+      if (from !== null && view.removed.has(from.node) && goneRecord(view, name, from) !== undefined) continue
       // A reservation in flight: its lease settles it.
       const reserved = from !== null && view.records.some((r) => r.state === 'creating' && r.node === from.node && r.projectId === from.projectId)
       if (!reserved) changes.push({ name, from, to: null, modRevision: entry?.modRevision ?? null, lastSeenOn: null })
