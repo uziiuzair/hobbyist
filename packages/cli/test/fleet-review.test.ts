@@ -13,7 +13,8 @@ import { test } from 'node:test'
 import { HobbyError, openDatabase } from '@hobby.sh/core'
 import type { DaemonContext } from '../src/daemon/context.js'
 import { startDaemon } from '../src/daemon/server.js'
-import { migrateAuthorityEtcd, migrateVoterEtcd } from '../src/daemon/fleet/etcd-member.js'
+import { certificateToPem, createCa, createRevocationList, readRevocationList } from '../src/daemon/fleet/ca.js'
+import { installPeerCrl, migrateAuthorityEtcd, migrateVoterEtcd } from '../src/daemon/fleet/etcd-member.js'
 import { certPaths, writeFleetDocumentToIndex } from '../src/daemon/fleet/authority.js'
 import { tendIndexSpace } from '../src/daemon/fleet/index-space.js'
 import { createInvite } from '../src/daemon/fleet/invites.js'
@@ -485,4 +486,24 @@ test('S8: the authority marks each of its invite refusals, and only those; the m
     assert.equal(fs.existsSync(node.ctx.paths.fleetDir), false)
 
   })
+})
+
+// --- minors -------------------------------------------------------------------------------
+
+test('M6: a peer revocation list older than the one installed is refused, and the same or a newer one is taken', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hb-m6-'))
+  const layout = fleetLayout(dir)
+  mkdirSync(dirname(layout.etcdPeerCrl), { recursive: true })
+  const peerCa = await createCa('peer', 'acme')
+  const pem = certificateToPem(peerCa.certificate)
+  const revoked = [{ serialNumber: '0a', revokedAt: new Date() }]
+  const two = await createRevocationList(peerCa, 2, revoked)
+  const one = await createRevocationList(peerCa, 1, [])
+  await installPeerCrl(layout, two, pem)
+  // The list from before the revocation, replayed.
+  await assert.rejects(installPeerCrl(layout, one, pem), /older \(number 1\) than the one this box holds \(number 2\)/)
+  assert.deepEqual(new Uint8Array(readFileSync(layout.etcdPeerCrl)), two)
+  await installPeerCrl(layout, two, pem)
+  await installPeerCrl(layout, await createRevocationList(peerCa, 3, revoked), pem)
+  assert.equal(readRevocationList(new Uint8Array(readFileSync(layout.etcdPeerCrl))).number, 3)
 })

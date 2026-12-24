@@ -32,7 +32,7 @@ import { copyFileSync, existsSync, readFileSync, renameSync, rmSync } from 'node
 import { HobbyError, type Paths } from '@hobby.sh/core'
 import { certPaths, readAuthorityRecord, withAuthorityIndex, type AuthorityRecord } from './authority.js'
 import { caFiles, loadAuthorityCa, peerRevocationListPath, writeFileAtomic } from './ca-store.js'
-import { AUTHORITY_NODE_ID, ETCD_SERVER_NAME, certificateToPem, generateLeafKeys, issueCertificate, parseCertificate, privateKeyToPem, revocationListIsFrom } from './ca.js'
+import { AUTHORITY_NODE_ID, ETCD_SERVER_NAME, certificateToPem, generateLeafKeys, issueCertificate, parseCertificate, privateKeyToPem, readRevocationList, revocationListIsFrom } from './ca.js'
 import { fleetLayout, renderEtcdEnv, withAutoCompaction, type FleetLayout } from './etcd-config.js'
 import type { FleetSystem } from './system.js'
 
@@ -80,6 +80,19 @@ export function writeAuthorityEtcdEnv(paths: Paths, record: Pick<AuthorityRecord
 export async function installPeerCrl(layout: FleetLayout, der: Uint8Array, peerCaPem: string): Promise<void> {
   if (der.length === 0 || !(await revocationListIsFrom(der, parseCertificate(peerCaPem)))) {
     throw new HobbyError('usage', 'that peer revocation list is not a DER list signed by the fleet\'s peer CA')
+  }
+  // Never an older list than the one held (the review of 2026-12-24, M6):
+  // a list from before a revocation is still signed by the peer CA, and
+  // putting it back would let the revoked voter in again. Compared only with
+  // a held list of the same CA; the same number again is a retry.
+  // restorePeerCrl, the rollback of a rollout that failed, is not this path.
+  if (existsSync(layout.etcdPeerCrl)) {
+    const held = new Uint8Array(readFileSync(layout.etcdPeerCrl))
+    if (held.length > 0 && (await revocationListIsFrom(held, parseCertificate(peerCaPem)))) {
+      const have = readRevocationList(held).number
+      const given = readRevocationList(der).number
+      if (given < have) throw new HobbyError('conflict', `that peer revocation list is older (number ${given}) than the one this box holds (number ${have})`)
+    }
   }
   if (existsSync(layout.etcdPeerCrl)) copyFileSync(layout.etcdPeerCrl, layout.etcdPeerCrlPrevious)
   writeFileAtomic(layout.etcdPeerCrl, der, 0o644)
