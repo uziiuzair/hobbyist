@@ -24,7 +24,7 @@ import {
   type ProxyDeps,
 } from '../src/index.js'
 import { PairSide } from '../src/socket-pair.js'
-import { startTlsTerminator } from '../src/tls.js'
+import { ALPN_PROTOCOLS, startTlsTerminator } from '../src/tls.js'
 
 // Compiled to dist/test, the fixtures stay in test/fixtures.
 const FIXTURES = fileURLToPath(new URL('../../test/fixtures/', import.meta.url))
@@ -76,6 +76,28 @@ async function negotiateTls(port: number): Promise<{ socket: tls.TLSSocket; comm
       resolve({ socket, commonName: String(socket.getPeerCertificate().subject.CN) })
     })
     socket.once('error', reject)
+  })
+}
+
+// A TLS handshake on an established connection, offering `alpn` (no ALPN
+// extension at all when undefined). `direct` is PostgreSQL 17's direct SSL,
+// and what an https:// or wss:// client does: the ClientHello is the first
+// thing sent. Otherwise an SSLRequest goes first and 'S' is awaited.
+async function handshakeOffering(port: number, alpn: string[] | undefined, direct: boolean): Promise<tls.TLSSocket> {
+  const raw = await connectClient(port)
+  if (!direct) {
+    raw.write(sslRequestBytes())
+    const answer = await new Promise<Buffer>((resolve) => raw.once('data', resolve))
+    assert.deepEqual(answer, Buffer.from('S', 'ascii'))
+  }
+  return new Promise((resolve, reject) => {
+    const socket = tls.connect({ socket: raw, rejectUnauthorized: false, ...(alpn === undefined ? {} : { ALPNProtocols: alpn }) }, () =>
+      resolve(socket)
+    )
+    socket.once('error', (err) => {
+      raw.destroy()
+      reject(err)
+    })
   })
 }
 
@@ -212,6 +234,130 @@ test('with a certificate, a plaintext CancelRequest from another machine is not 
     assert.notEqual(extractSqlState(response), '28000')
   } finally {
     await proxy.close()
+  }
+})
+
+// Issue #238. libpq with sslnegotiation=direct (PostgreSQL 17 and newer)
+// sends its ClientHello first and requires the server to select the ALPN
+// protocol `postgresql`. With nothing selected it gives up with "direct SSL
+// connection was established without ALPN protocol negotiation extension".
+test('direct SSL: a client offering ALPN postgresql gets it selected, and its startup packet is routed', async () => {
+  const upstream = await startFakeUpstream()
+  const proxy = await startPgProxy({ port: 0, deps: depsFor(upstream.port), wakeTimeoutMs: 1000, tls: fixtureFiles('first') })
+  try {
+    const socket = await handshakeOffering(proxy.port, ['postgresql'], true)
+    assert.equal(socket.alpnProtocol, 'postgresql')
+    socket.write(buildStartupPacket({ user: 'alice', database: 'blog' }))
+    const forwarded = await upstream.firstBytes
+    assert.ok(forwarded.includes(Buffer.from('alice\0')), 'the upstream received the decrypted startup packet')
+    socket.destroy()
+  } finally {
+    await proxy.close()
+    await upstream.close()
+  }
+})
+
+// libpq 17 and newer offer `postgresql` on the classic path too.
+test('SSLRequest: a client offering ALPN postgresql gets it selected, and its startup packet is routed', async () => {
+  const upstream = await startFakeUpstream()
+  const proxy = await startPgProxy({ port: 0, deps: depsFor(upstream.port), wakeTimeoutMs: 1000, tls: fixtureFiles('first') })
+  try {
+    const socket = await handshakeOffering(proxy.port, ['postgresql'], false)
+    assert.equal(socket.alpnProtocol, 'postgresql')
+    socket.write(buildStartupPacket({ user: 'alice', database: 'blog' }))
+    const forwarded = await upstream.firstBytes
+    assert.ok(forwarded.includes(Buffer.from('alice\0')))
+    socket.destroy()
+  } finally {
+    await proxy.close()
+    await upstream.close()
+  }
+})
+
+// Every client older than PostgreSQL 17, and every driver that never sends
+// the extension. Advertising ALPN must not cost them the connection.
+for (const direct of [false, true]) {
+  test(`${direct ? 'direct SSL' : 'SSLRequest'}: a client offering no ALPN still connects, with no protocol selected`, async () => {
+    const upstream = await startFakeUpstream()
+    const proxy = await startPgProxy({ port: 0, deps: depsFor(upstream.port), wakeTimeoutMs: 1000, tls: fixtureFiles('first') })
+    try {
+      const socket = await handshakeOffering(proxy.port, undefined, direct)
+      assert.equal(socket.alpnProtocol, false)
+      socket.write(buildStartupPacket({ user: 'alice', database: 'blog' }))
+      const forwarded = await upstream.firstBytes
+      assert.ok(forwarded.includes(Buffer.from('alice\0')))
+      socket.destroy()
+    } finally {
+      await proxy.close()
+      await upstream.close()
+    }
+  })
+}
+
+// The serverless driver's https:// and wss:// clients share the terminator
+// (serverless.ts). A browser or curl offers h2 and http/1.1, and must be
+// given the one the serverless front speaks rather than be refused.
+test('direct TLS: an https client offering h2 and http/1.1 gets http/1.1', async () => {
+  const upstream = await startFakeUpstream()
+  const proxy = await startPgProxy({ port: 0, deps: depsFor(upstream.port), wakeTimeoutMs: 1000, tls: fixtureFiles('first') })
+  try {
+    const socket = await handshakeOffering(proxy.port, ['h2', 'http/1.1'], true)
+    assert.equal(socket.alpnProtocol, 'http/1.1')
+    socket.destroy()
+  } finally {
+    await proxy.close()
+    await upstream.close()
+  }
+})
+
+test('a client offering both gets postgresql, the server preference', async () => {
+  assert.deepEqual(ALPN_PROTOCOLS, ['postgresql', 'http/1.1'])
+  const upstream = await startFakeUpstream()
+  const proxy = await startPgProxy({ port: 0, deps: depsFor(upstream.port), wakeTimeoutMs: 1000, tls: fixtureFiles('first') })
+  try {
+    const socket = await handshakeOffering(proxy.port, ['http/1.1', 'postgresql'], true)
+    assert.equal(socket.alpnProtocol, 'postgresql')
+    socket.destroy()
+  } finally {
+    await proxy.close()
+    await upstream.close()
+  }
+})
+
+// The one case where the runtimes differ (tls.ts, ALPN_PROTOCOLS). Under
+// Node the handshake fails with the fatal alert RFC 7301 section 3.2
+// requires, which is what a PostgreSQL server does too. Under Bun it
+// completes with nothing selected. What holds on both, and is the property
+// the Postgres protocol's ALPN requirement exists for: the client is never
+// told a protocol it did not offer was agreed, and nothing reaches Postgres
+// from the failed handshake.
+test('a client offering only another protocol is never given a selection', async () => {
+  const upstream = await startFakeUpstream()
+  const proxy = await startPgProxy({ port: 0, deps: depsFor(upstream.port), wakeTimeoutMs: 1000, tls: fixtureFiles('first') })
+  try {
+    for (const direct of [true, false]) {
+      const outcome = await handshakeOffering(proxy.port, ['h2'], direct).then(
+        (socket) => {
+          const selected = socket.alpnProtocol
+          socket.destroy()
+          return { selected }
+        },
+        (err: NodeJS.ErrnoException) => ({ refused: err.code })
+      )
+      if (process.versions.bun === undefined) {
+        assert.deepEqual(outcome, { refused: 'ERR_SSL_TLSV1_ALERT_NO_APPLICATION_PROTOCOL' })
+      } else {
+        assert.deepEqual(outcome, { selected: false })
+      }
+    }
+    assert.equal(upstream.dials(), 0)
+    // A refused handshake leaves the proxy serving.
+    const next = await handshakeOffering(proxy.port, ['postgresql'], true)
+    assert.equal(next.alpnProtocol, 'postgresql')
+    next.destroy()
+  } finally {
+    await proxy.close()
+    await upstream.close()
   }
 })
 
