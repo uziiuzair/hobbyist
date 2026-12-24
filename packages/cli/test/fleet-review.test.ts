@@ -10,10 +10,17 @@ import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
+import { HobbyError } from '@hobby.sh/core'
+import type { DaemonContext } from '../src/daemon/context.js'
 import { startDaemon } from '../src/daemon/server.js'
+import { createInvite } from '../src/daemon/fleet/invites.js'
+import { joinFleet } from '../src/daemon/fleet/join.js'
+import { startFleetListenerManager } from '../src/daemon/fleet/listener.js'
+import { fakeFleet, type FakeFleet } from './fleet-fakes.js'
+import { authorityDocument, hobby, wireNode, withFleet, type Fleet } from './fleet-harness.js'
 import { writeFileAtomic } from '../src/daemon/fleet/ca-store.js'
 import { fleetLayout } from '../src/daemon/fleet/etcd-config.js'
-import { buildContext } from './identity-helpers.js'
+import { buildContext, withSocketDaemon } from './identity-helpers.js'
 
 function socketCall(socketPath: string, method: string, path: string, body?: unknown): Promise<{ status: number; body: any }> {
   return new Promise((resolve, reject) => {
@@ -107,5 +114,63 @@ test('S4: an authority whose fleet.json is not JSON still starts its daemon and 
     assert.equal(status.status, 200, JSON.stringify(status.body))
     assert.match(status.body.fault, /fleet\.json/)
     void fleetLayout
+  })
+})
+
+// --- S5: a fleet document kept locally reaches etcd in the end -------------------------
+
+const DOCUMENT_KEY = '/hobby/v1/fleet'
+
+// A join whose new fleet document the authority signed and kept, and etcd
+// refused. Returns the node, stopped at its claim step.
+async function joinWithDocumentWriteLost(f: Fleet, ip: string): Promise<{ ctx: DaemonContext; fake: FakeFleet }> {
+  const { token } = await createInvite(f.ctx, {})
+  const fake = fakeFleet({ meshIp: ip, meshOf: f.fake, clusterOf: f.fake })
+  fake.state.installed.delete('headscale')
+  wireNode(f, fake)
+  const ctx = buildContext(mkdtempSync(join(tmpdir(), 'hb-s5-')))
+  ctx.fleetSystem = fake.system
+  f.fake.state.etcd.before = (op) => {
+    if (op === `putKey:${DOCUMENT_KEY}`) throw new HobbyError('runtime_unavailable', 'etcd refused a write: 14 UNAVAILABLE (fake)')
+  }
+  await assert.rejects(joinFleet(ctx, { token, label: 'box-b' }), /fleet join stopped at claim/)
+  f.fake.state.etcd.before = null
+  return { ctx, fake }
+}
+
+test('S5: a join resumed after etcd refused the new fleet document writes that document to etcd', async () => {
+  await withFleet(async (f) => {
+    const node = await joinWithDocumentWriteLost(f, '100.64.0.2')
+    const local = await authorityDocument(f.ctx)
+    assert.equal(local.document.epoch, 2, 'the authority kept the document it signed')
+    assert.notEqual(f.fake.state.etcd.kv.get(DOCUMENT_KEY), local.jwt, 'and etcd does not have it')
+
+    const joined = await joinFleet(node.ctx, { resume: true })
+    assert.equal(joined.fleetDocument.epoch, 2)
+    assert.equal(f.fake.state.etcd.kv.get(DOCUMENT_KEY), (await authorityDocument(f.ctx)).jwt, 'etcd has the document every other node reads')
+  })
+})
+
+test('S5: the authority\'s sweep writes a document etcd is behind on, with no resume and no other change', async () => {
+  const fake = fakeFleet()
+  fake.state.meshIp = '127.0.0.1'
+  fake.state.dns.local = ['127.0.0.1']
+  fake.state.dns.resolved = ['127.0.0.1']
+  await withSocketDaemon(async (env, ctx) => {
+    ctx.fleetSystem = fake.system
+    const manager = startFleetListenerManager(ctx, { port: 0, sweepEveryMs: 25, voterPass: false })
+    ctx.fleetListener = manager
+    try {
+      const init = await hobby(['fleet', 'init', '--name', 'acme', '--host', 'auth.acme.test', '--recovery-key-out', join(mkdtempSync(join(tmpdir(), 'hobby-s5-key-')), 'k'), '--json'], env)
+      assert.equal(init.code, 0, init.err.join('\n'))
+      const f: Fleet = { env, ctx, fake, boxes: new Map(), calls: [] }
+      await joinWithDocumentWriteLost(f, '100.64.0.2')
+      const local = await authorityDocument(ctx)
+      assert.equal(local.document.epoch, 2)
+      for (let i = 0; i < 200 && fake.state.etcd.kv.get(DOCUMENT_KEY) !== local.jwt; i++) await new Promise((r) => setTimeout(r, 10))
+      assert.equal(fake.state.etcd.kv.get(DOCUMENT_KEY), local.jwt, 'the sweep published it')
+    } finally {
+      await manager.close()
+    }
   })
 })

@@ -46,7 +46,7 @@ import { HobbyError } from '@hobby.sh/core'
 import { startTlsTerminator, type TlsTerminator } from '@hobby.sh/proxy'
 import type { DaemonContext } from '../context.js'
 import { matchRoute, type RouteResult } from '../route-table.js'
-import { DEFAULT_FLEET_PORT, certPaths, readAuthorityRecord, isFinished, type FleetListenerControl, type FleetListenerState } from './authority.js'
+import { DEFAULT_FLEET_PORT, certPaths, convergeFleetDocument, readAuthorityRecord, isFinished, type FleetListenerControl, type FleetListenerState } from './authority.js'
 import { caFiles } from './ca-store.js'
 import { AUTHORITY_NODE_ID } from './ca.js'
 import { readLocalFleetDocument, type FleetDocument, type FleetMember, type MemberRole, type VerifiedFleetDocument } from './document.js'
@@ -529,7 +529,9 @@ export function startFleetListenerManager(ctx: DaemonContext, opts: { port?: num
   let sweepTimer: NodeJS.Timeout | null = null
 
   // F2: every minute, take off the mesh what an abandoned, refused or
-  // stolen join left there (invites.ts sweepMeshNodes). F3: then a pass of
+  // stolen join left there (invites.ts sweepMeshNodes). Then the fleet
+  // document, written to etcd again if etcd is behind (authority.ts
+  // convergeFleetDocument). F3: then a pass of
   // voter promotion (voters.ts promoteVoters), which also finishes or
   // undoes a change a stopped daemon left, and resends the peer list to a
   // voter that was down.
@@ -539,6 +541,12 @@ export function startFleetListenerManager(ctx: DaemonContext, opts: { port?: num
       if (deleted.length > 0) console.error(`fleet: took ${deleted.length === 1 ? 'a node' : `${deleted.length} nodes`} that joined no fleet off the mesh (Headscale ${deleted.join(', ')})`)
     } catch (err) {
       console.error(`fleet: the mesh sweep failed, and runs again in a minute: ${err instanceof Error ? err.message : String(err)}`)
+    }
+    // S5: a fleet document this authority signed and etcd never got.
+    try {
+      if ((await convergeFleetDocument(ctx.fleetSystem ?? defaultFleetSystem(), ctx.paths)) === 'written') console.error("fleet: wrote the fleet document to the index, which was behind this authority's own copy")
+    } catch (err) {
+      console.error(`fleet: the index does not have the newest fleet document yet, and I try again in a minute: ${err instanceof Error ? err.message : String(err)}`)
     }
     if (opts.voterPass === false) return
     try {

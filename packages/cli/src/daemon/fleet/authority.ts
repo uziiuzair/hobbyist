@@ -15,6 +15,7 @@ import {
   nextFleetDocument,
   readLocalFleetDocument,
   signFleetDocument,
+  verifyFleetDocument,
   type FleetDocument,
   type VerifiedFleetDocument,
 } from './document.js'
@@ -153,9 +154,10 @@ export async function withAuthorityIndex<T>(
 
 // Signs `document`, keeps it as this node's newest, and writes it to
 // /hobby/v1/fleet as the authority user. Kept locally first: if etcd refuses
-// the write, the next attempt writes the same signed document again. A
-// document that is not newer than the one held is refused, so nothing goes
-// backwards.
+// the write, the same signed document is written by whichever comes first
+// of the caller's retry (updateFleetDocument, when it finds nothing left to
+// change) and the minute sweep (convergeFleetDocument). A document that is
+// not newer than the one held is refused, so nothing goes backwards.
 export async function publishFleetDocument(system: FleetSystem, paths: Paths, meshIp: string, document: FleetDocument, now: Date = new Date()): Promise<VerifiedFleetDocument> {
   const layout = fleetLayout(paths.fleetDir)
   const fleetCa = await loadAuthorityCa(paths, 'fleet')
@@ -200,8 +202,49 @@ export async function updateFleetDocument(
     const next = nextFleetDocument(current.document, (draft) => {
       changed = change(draft) !== false
     })
-    if (!changed) return current
+    if (!changed) {
+      // Nothing to sign, but the document held may be one etcd never got: a
+      // write that failed after the document was kept, or a daemon stopped
+      // between the two. The caller is about to answer as if it were
+      // published, so it is, or this throws (the review of 2026-12-24, S5).
+      await writeIfIndexIsBehind(system, paths, meshIp, current, fleetCaPem)
+      return current
+    }
     return publishFleetDocument(system, paths, meshIp, next)
+  })
+}
+
+export type FleetDocumentConvergence = 'same' | 'written' | 'index-newer'
+
+async function writeIfIndexIsBehind(system: FleetSystem, paths: Paths, meshIp: string, held: VerifiedFleetDocument, fleetCaPem: string): Promise<FleetDocumentConvergence> {
+  const inIndex = await withAuthorityIndex(system, paths, meshIp, 'node-client', (admin) => admin.getKey(FLEET_DOCUMENT_KEY))
+  if (inIndex === held.jwt) return 'same'
+  if (inIndex !== null) {
+    // Never backwards: a valid, newer document in etcd means this box's file
+    // is the old one (a restored folder), which is not this function's to mend.
+    const verdict = await verifyFleetDocument(inIndex, { fleetCa: fleetCaPem, fleetId: held.document.fleetId, current: held.document })
+    if (verdict.accepted) return 'index-newer'
+  }
+  await writeFleetDocumentToIndex(system, paths, meshIp, held.jwt)
+  return 'written'
+}
+
+// Makes etcd's copy of the fleet document the one this authority holds,
+// when etcd's is missing, older or not the authority's at all. Run by the
+// authority's minute sweep (listener.ts), so a publication that failed
+// converges within a minute with no join resumed and no other change (S5).
+// Under the document lock, so it never writes a document a change is
+// replacing.
+export async function convergeFleetDocument(system: FleetSystem, paths: Paths): Promise<FleetDocumentConvergence> {
+  const layout = fleetLayout(paths.fleetDir)
+  const record = readAuthorityRecord(layout)
+  if (record === null || !isFinished(record) || record.meshIp === undefined || record.fleetId === undefined) return 'same'
+  const { meshIp, fleetId } = record
+  return withFleetDocumentLock(async () => {
+    const fleetCaPem = readFileSync(caFiles(paths.fleetCaDir, 'fleet').certificate, 'utf8')
+    const held = await readLocalFleetDocument(layout.document, { fleetCa: fleetCaPem, fleetId })
+    if (held === null) return 'same'
+    return writeIfIndexIsBehind(system, paths, meshIp, held, fleetCaPem)
   })
 }
 
