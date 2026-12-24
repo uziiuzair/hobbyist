@@ -299,3 +299,28 @@ test('the fleet stamp is one row, and remembered owners are one row per project,
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('remembered owners are pruned to the nodes that are still members, or all of them, and the stamp can be cleared', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hobby-store-fleet-'))
+  try {
+    const store = openStore(join(dir, 'state.db'))
+    try {
+      store.setFleetStamp({ fleetId: 'f1', nodeId: 'node-a' })
+      store.rememberFleetOwner({ projectId: 'p1', nodeId: 'node-a', settledAt: 0 })
+      store.rememberFleetOwner({ projectId: 'p2', nodeId: 'node-b', settledAt: 0 })
+      store.rememberFleetOwner({ projectId: 'p3', nodeId: 'node-gone', settledAt: 3 })
+      assert.equal(store.pruneFleetOwners(['node-a', 'node-b']), 1)
+      assert.deepEqual(store.listFleetOwners().map((o) => o.projectId), ['p1', 'p2'])
+      assert.equal(store.pruneFleetOwners(['node-a', 'node-b']), 0)
+      assert.equal(store.pruneFleetOwners([]), 2)
+      assert.deepEqual(store.listFleetOwners(), [])
+      store.clearFleetStamp()
+      assert.equal(store.getFleetStamp(), null)
+      store.clearFleetStamp()
+    } finally {
+      store.close()
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

@@ -139,6 +139,10 @@ export interface IndexAdmin {
   // /hobby/v1/names/ (F3 "Permissions for clients"). Made only where
   // missing. Needs root. Returns what it made.
   ensureNodeUser(nodeId: string): Promise<string[]>
+  // F6: the etcd user and role of a node that left or was removed, deleted
+  // where they exist, the user first so nothing can act as it while its
+  // role goes. Needs root. Returns what it deleted.
+  removeNodeUser(nodeId: string): Promise<string[]>
   // How many keys the caller can read under the prefix. A permission check
   // as much as a read: a user without read on it is refused.
   countKeys(prefix: string): Promise<number>
@@ -322,6 +326,23 @@ export const openIndexAdmin: OpenIndexAdmin = (conn) => {
         throw unavailable(`making the etcd user ${nodeId}`, err)
       }
       return made
+    },
+    async removeNodeUser(nodeId) {
+      if (nodeId === ROOT_USER || nodeId === AUTHORITY_USER) throw new HobbyError('internal', `the etcd user ${nodeId} is never deleted`)
+      const gone: string[] = []
+      try {
+        if ((await client.auth.userList(deadline())).users.includes(nodeId)) {
+          await client.auth.userDelete({ name: nodeId }, deadline())
+          gone.push(`user ${nodeId}`)
+        }
+        if ((await client.auth.roleList(deadline())).roles.includes(nodeId)) {
+          await client.auth.roleDelete({ role: nodeId }, deadline())
+          gone.push(`role ${nodeId}`)
+        }
+      } catch (err) {
+        throw unavailable(`deleting the etcd user ${nodeId}`, err)
+      }
+      return gone
     },
     async countKeys(prefix) {
       try {

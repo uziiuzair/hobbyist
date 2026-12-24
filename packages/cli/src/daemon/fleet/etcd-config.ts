@@ -202,6 +202,11 @@ export interface FleetLayout {
   etcdPeerCa: string
   // The authority's voter changes (voters.ts), mode 0600.
   voters: string
+  // The authority's removals, each step by step (F6, removal.ts), mode 0600.
+  removals: string
+  // A data node's leave, step by step (F6, leave.ts), mode 0600. While it
+  // is there this node registers nothing in the index.
+  leave: string
 }
 
 export function fleetLayout(fleetDir: string): FleetLayout {
@@ -221,5 +226,7 @@ export function fleetLayout(fleetDir: string): FleetLayout {
     etcdPeerCrlPrevious: join(etcdDir, 'peer.crl.previous'),
     etcdPeerCa: join(etcdDir, 'peer-ca.crt'),
     voters: join(fleetDir, 'authority', 'voters.json'),
+    removals: join(fleetDir, 'authority', 'removals.json'),
+    leave: join(fleetDir, 'leave.json'),
   }
 }

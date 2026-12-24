@@ -54,6 +54,17 @@ export interface RevokedCertificate {
   notAfter: string
 }
 
+// A node `hobby fleet remove` took out whose project records and names are
+// still in the index (F6): its data is on that box's disk. Listed here,
+// under the authority's signature, so every node tells such a prefix from
+// one somebody made up, and marks its projects `ownerGone`. `hobby fleet
+// forget-projects` deletes the records and the entry.
+export interface RemovedNode {
+  id: string
+  label: string
+  removedAt: string
+}
+
 export interface FleetDocument {
   epoch: number
   authorityGeneration: number
@@ -65,6 +76,8 @@ export interface FleetDocument {
   members: FleetMember[]
   revoked: RevokedCertificate[]
   identity: { node: string; assertionKey: string } | null
+  // Absent from a document signed before F6, which reads as none.
+  removed: RemovedNode[]
 }
 
 // A verified document, with the claims jose checked.
@@ -150,6 +163,16 @@ export function parseFleetDocument(payload: unknown): FleetDocument {
     if (!isRecord(identity)) fail('identity is neither null nor an object')
     parsedIdentity = { node: text(identity['node'], 'identity.node'), assertionKey: text(identity['assertionKey'], 'identity.assertionKey') }
   }
+  const removed = payload['removed'] ?? []
+  if (!Array.isArray(removed)) fail('removed is not a list')
+  const parsedRemoved = (removed as unknown[]).map((entry, index): RemovedNode => {
+    if (!isRecord(entry)) fail(`removed[${index}] is not an object`)
+    const id = text(entry['id'], `removed[${index}].id`)
+    if (!NODE_ID.test(id) || id === 'authority') fail(`removed[${index}].id is not a data node's id`)
+    if (ids.has(id)) fail(`removed[${index}] is also a member`)
+    return { id, label: text(entry['label'], `removed[${index}].label`), removedAt: text(entry['removedAt'], `removed[${index}].removedAt`) }
+  })
+  if (new Set(parsedRemoved.map((r) => r.id)).size !== parsedRemoved.length) fail('a removed node is listed twice')
   return {
     epoch: positiveInteger(payload['epoch'], 'epoch'),
     authorityGeneration: positiveInteger(payload['authorityGeneration'], 'authorityGeneration'),
@@ -161,6 +184,7 @@ export function parseFleetDocument(payload: unknown): FleetDocument {
     members: parsedMembers,
     revoked: parsedRevoked,
     identity: parsedIdentity,
+    removed: parsedRemoved,
   }
 }
 

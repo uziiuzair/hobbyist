@@ -166,6 +166,7 @@ test('identifyCaller: revoked, unlisted, wrong name and unverified certificates'
     members: [{ id: 'authority', label: 'authority', meshAddress: '100.64.0.1', role: 'authority', certFingerprints: [fp], joinedAt: 'x' }],
     revoked: [],
     identity: null,
+    removed: [],
   }
   const peer = { der, authorized: true, error: null }
   assert.deepEqual(identifyCaller(peer, doc), { ok: true, caller: { node: 'authority', role: 'authority', fingerprint: fp } })

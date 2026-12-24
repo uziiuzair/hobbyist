@@ -475,6 +475,7 @@ async function runInit(
       ],
       revoked: [],
       identity: null,
+      removed: [],
     }
     await publishFleetDocument(system, paths, meshIp, document, now)
   })

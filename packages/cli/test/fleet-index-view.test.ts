@@ -12,6 +12,8 @@ import {
   blocksOwnChanges,
   buildView,
   conflictsIn,
+  goneProjects,
+  labelOf,
   memoryOf,
   nameKey,
   nameValue,
@@ -31,7 +33,12 @@ const C = 'node-c'
 
 const DOCUMENT = {
   members: [A, B, C].map((id) => ({ id, label: id.replace('node-', 'box-'), meshAddress: '100.64.0.9', role: 'nonvoter', certFingerprints: [], joinedAt: '' })),
+  removed: [],
 } as unknown as FleetDocument
+// The same fleet after `hobby fleet remove box-r`, whose projects stay.
+const R = 'node-r'
+const AFTER_REMOVAL = { ...DOCUMENT, removed: [{ id: R, label: 'box-r', removedAt: '2026-12-24T00:00:00.000Z' }] } as unknown as FleetDocument
+const viewAfter = (entries: IndexEntry[]): IndexView => buildView(entries, AFTER_REMOVAL, null)
 
 let revision = 0
 function entry(key: string, value: string): IndexEntry {
@@ -198,4 +205,44 @@ test('a name redirected under a new project id is a conflict on a node that reme
   assert.equal(ownerOf(redirected, 'shop', memory).kind, 'conflict')
   assert.deepEqual(conflictsIn(redirected, memory).map((c) => c.name), ['shop'])
   assert.deepEqual(newlyConfirmed(redirected, memory), [], 'the new owner is not remembered')
+})
+
+// --- F6: a removed node's projects ---------------------------------------------------
+
+test('a name left by a removed node is ownerGone, not a conflict, and only for a node the document lists as removed', () => {
+  const entries = [named('shop', 'p1', R), record(R, 'p1', 'shop')]
+  const v = viewAfter(entries)
+  assert.deepEqual(ownerOf(v, 'shop', NOTHING), { kind: 'gone', node: R, projectId: 'p1' })
+  assert.deepEqual(goneProjects(v, NOTHING), [{ id: 'p1', name: 'shop', node: R }])
+  assert.equal(labelOf(v, R), 'box-r')
+  assert.deepEqual(conflictsIn(v, NOTHING), [])
+  // The same keys under a prefix nobody signed for stay what they were.
+  assert.equal(ownerOf(view(entries), 'shop', NOTHING).kind, 'conflict')
+  assert.deepEqual(goneProjects(view(entries), NOTHING), [])
+  // A record whose name key went missing is still listed, once.
+  assert.deepEqual(goneProjects(viewAfter([record(R, 'p1', 'shop'), record(R, 'p9', 'half', 'creating')]), NOTHING), [{ id: 'p1', name: 'shop', node: R }])
+  // The name alone is enough: the box's disk has the data either way.
+  assert.deepEqual(goneProjects(viewAfter([named('shop', 'p1', R)]), NOTHING), [{ id: 'p1', name: 'shop', node: R }])
+})
+
+test('a member with the project wins over a removed node: a conflict a repair gives to the member, never ownerGone', () => {
+  const v = viewAfter([named('shop', 'p1', R), record(R, 'p1', 'shop'), record(B, 'p2', 'shop')])
+  assert.equal(ownerOf(v, 'shop', NOTHING).kind, 'conflict')
+  assert.deepEqual(goneProjects(v, NOTHING), [])
+  assert.deepEqual(planRepair(v, NOTHING).changes.map((c) => [c.name, c.to?.node ?? null]), [['shop', B]])
+  // And a member that owns the name outright is not disturbed by what the removed node left.
+  const owned = viewAfter([named('shop', 'p2', B), record(B, 'p2', 'shop'), record(R, 'p1', 'shop')])
+  assert.equal(ownerOf(owned, 'shop', NOTHING).kind, 'owned')
+  assert.deepEqual(goneProjects(owned, NOTHING), [])
+})
+
+test('a names repair leaves a removed node\'s names alone: only forget-projects frees them', () => {
+  const v = viewAfter([named('shop', 'p1', R), record(R, 'p1', 'shop'), named('stale', 'p7', 'node-z')])
+  assert.deepEqual(planRepair(v, NOTHING).changes.map((c) => [c.name, c.to]), [['stale', null]])
+})
+
+test('reconcile and a remembered owner treat a removed node as no member', () => {
+  const v = viewAfter([named('shop', 'p1', B), record(B, 'p1', 'shop')])
+  assert.equal(ownerOf(v, 'shop', remembered(['p1', R])).kind, 'owned')
+  assert.deepEqual(planReconcile(viewAfter([named('shop', 'p1', R), record(R, 'p1', 'shop')]), B, []).candidates, [])
 })

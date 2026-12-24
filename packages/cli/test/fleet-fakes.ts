@@ -414,6 +414,21 @@ export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number |
           }
           return made
         },
+        async removeNodeUser(nodeId) {
+          call(`index.removeNodeUser:${nodeId}`)
+          ensureRunning()
+          if (cn !== 'root') throw new HobbyError('runtime_unavailable', `etcd refused deleting the etcd user ${nodeId}: etcdserver: permission denied (fake)`)
+          const gone: string[] = []
+          if (state.etcd.users.includes(nodeId)) {
+            state.etcd.users = state.etcd.users.filter((u) => u !== nodeId)
+            gone.push(`user ${nodeId}`)
+          }
+          if (state.etcd.roles.includes(nodeId)) {
+            state.etcd.roles = state.etcd.roles.filter((r) => r !== nodeId)
+            gone.push(`role ${nodeId}`)
+          }
+          return gone
+        },
         async countKeys(prefix) {
           call(`index.countKeys:${prefix}`)
           ensureRunning()

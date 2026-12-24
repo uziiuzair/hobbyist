@@ -8,10 +8,13 @@
 // write anything (Security), so every value is parsed as untrusted text. A
 // project record that does not parse is ignored, a name that does not parse
 // is a conflict, and records of nodes that are not members in the fleet
-// document are never read.
+// document are never read as anyone's claim. The one exception is F6's: a
+// node the signed document lists as removed left its records and names
+// behind on purpose, and they are read apart (`gone`), only ever to say
+// `ownerGone` and never to own, win or block anything a member has.
 
 import type { Project, RememberedOwner } from '@hobby.sh/core'
-import type { FleetDocument, FleetMember } from './document.js'
+import type { FleetDocument, FleetMember, RemovedNode } from './document.js'
 import { INDEX_PREFIX, type IndexEntry } from './index-client.js'
 
 const NODES = `${INDEX_PREFIX}nodes/`
@@ -67,9 +70,13 @@ export interface Settlement {
 
 export interface IndexView {
   members: Map<string, FleetMember>
+  // Nodes the document lists as removed with their projects still here (F6).
+  removed: Map<string, RemovedNode>
   names: Map<string, NameEntry>
   // Members' records only.
   records: ProjectRecord[]
+  // Removed nodes' records.
+  gone: ProjectRecord[]
   live: Map<string, LiveNode>
   settlement: Settlement | null
 }
@@ -93,7 +100,15 @@ function printable(text: string): boolean {
 }
 
 export function buildView(entries: readonly IndexEntry[], document: FleetDocument, settlement: Settlement | null): IndexView {
-  const view: IndexView = { members: new Map(document.members.map((m) => [m.id, m])), names: new Map(), records: [], live: new Map(), settlement }
+  const view: IndexView = {
+    members: new Map(document.members.map((m) => [m.id, m])),
+    removed: new Map(document.removed.map((r) => [r.id, r])),
+    names: new Map(),
+    records: [],
+    gone: [],
+    live: new Map(),
+    settlement,
+  }
   for (const entry of entries) {
     if (entry.key.startsWith(NAMES)) {
       const name = entry.key.slice(NAMES.length)
@@ -108,10 +123,14 @@ export function buildView(entries: readonly IndexEntry[], document: FleetDocumen
     }
     if (!entry.key.startsWith(NODES)) continue
     const [node, kind, projectId, ...rest] = entry.key.slice(NODES.length).split('/')
-    if (node === undefined || !view.members.has(node) || rest.length > 0) continue
+    if (node === undefined || rest.length > 0) continue
+    const left = view.removed.has(node)
+    if (!view.members.has(node) && !left) continue
     const value = parseObject(entry.value)
     if (value === null) continue
     if (kind === 'live' && projectId === undefined) {
+      // A removed node is not live, whatever its last lease still holds.
+      if (left) continue
       const protocols = value['protocols']
       view.live.set(node, {
         version: typeof value['version'] === 'string' ? value['version'] : 'unknown',
@@ -119,7 +138,7 @@ export function buildView(entries: readonly IndexEntry[], document: FleetDocumen
         meshAddress: typeof value['meshAddress'] === 'string' ? value['meshAddress'] : '',
       })
     } else if (kind === 'projects' && projectId !== undefined && printable(projectId) && typeof value['name'] === 'string' && printable(value['name']) && (value['state'] === 'ready' || value['state'] === 'creating')) {
-      view.records.push({
+      ;(left ? view.gone : view.records).push({
         node,
         projectId,
         name: value['name'],
@@ -133,7 +152,7 @@ export function buildView(entries: readonly IndexEntry[], document: FleetDocumen
 }
 
 export function labelOf(view: IndexView, node: string): string {
-  return view.members.get(node)?.label ?? node
+  return view.members.get(node)?.label ?? view.removed.get(node)?.label ?? node
 }
 
 const passKey = (r: { node: string; projectId: string }): string => `${r.node}/${r.projectId}`
@@ -152,6 +171,8 @@ export type Ownership =
   | { kind: 'none' }
   | { kind: 'creating'; node: string; projectId: string }
   | { kind: 'owned'; node: string; projectId: string }
+  // F6 `ownerGone`: the name is a removed node's, whose box has the data.
+  | { kind: 'gone'; node: string; projectId: string }
   | { kind: 'conflict'; reason: string; nodes: string[] }
 
 // F4 "Finding a project's owner". A name alone never decides: the owner is
@@ -163,13 +184,26 @@ export function ownerOf(view: IndexView, name: string, memory: Memory): Ownershi
   const say = (nodes: readonly string[]): string => [...new Set(nodes)].map((n) => labelOf(view, n)).join(' and ')
   const conflict = (reason: string, nodes: readonly string[]): Ownership => ({ kind: 'conflict', reason, nodes: [...new Set(nodes)] })
   if (entry === undefined) {
-    if (claims.length === 0) return { kind: 'none' }
+    if (claims.length === 0) {
+      // A removed node's record whose name key is missing is still its
+      // project, on its disk. Nothing puts the key back: its node is gone.
+      const left = view.gone.find((r) => r.state === 'ready' && r.name === name)
+      return left === undefined ? { kind: 'none' } : { kind: 'gone', node: left.node, projectId: left.projectId }
+    }
     const nodes = claims.map((r) => r.node)
     return conflict(`${say(nodes)} has the project, and its name is missing from the index`, nodes)
   }
   if (entry.target === null) return conflict('its name in the index cannot be read', claims.map((r) => r.node))
   const { node, projectId } = entry.target
-  if (!view.members.has(node)) return conflict(`its name points at ${node}, which is not in the fleet`, claims.map((r) => r.node))
+  if (!view.members.has(node)) {
+    if (view.removed.has(node)) {
+      // A member that has the project too is a dispute, which a repair
+      // gives to the member (planRepair). With none, the owner is gone.
+      if (claims.length === 0) return { kind: 'gone', node, projectId }
+      return conflict(`its name points at ${labelOf(view, node)}, which was removed from the fleet, and ${say(claims.map((r) => r.node))} has the project`, claims.map((r) => r.node))
+    }
+    return conflict(`its name points at ${node}, which is not in the fleet`, claims.map((r) => r.node))
+  }
   const record = view.records.find((r) => r.node === node && r.projectId === projectId)
   if (record === undefined) return conflict(`its name points at ${labelOf(view, node)}, which has no record of it`, [node, ...claims.map((r) => r.node)])
   if (record.name !== name) return conflict(`its name points at a project ${labelOf(view, node)} calls ${record.name}`, [node])
@@ -188,7 +222,7 @@ function settles(view: IndexView, projectId: string, node: string, before: Remem
 }
 
 function allNames(view: IndexView): string[] {
-  return [...new Set([...view.names.keys(), ...view.records.filter((r) => r.state === 'ready').map((r) => r.name)])].sort()
+  return [...new Set([...view.names.keys(), ...[...view.records, ...view.gone].filter((r) => r.state === 'ready').map((r) => r.name)])].sort()
 }
 
 // The rows of fleet_owners this view changes: every owner it confirms that
@@ -228,6 +262,16 @@ export function ownedProjects(view: IndexView, memory: Memory): FleetProject[] {
   return allNames(view).flatMap((name) => {
     const owner = ownerOf(view, name, memory)
     return owner.kind === 'owned' ? [{ id: owner.projectId, name, node: owner.node }] : []
+  })
+}
+
+// F6: the projects of removed nodes, which `hobby fleet status` and `hobby
+// projects` mark `ownerGone`. Their records and names stay until `hobby
+// fleet forget-projects`, because the data is on that box's disk.
+export function goneProjects(view: IndexView, memory: Memory): FleetProject[] {
+  return allNames(view).flatMap((name) => {
+    const owner = ownerOf(view, name, memory)
+    return owner.kind === 'gone' ? [{ id: owner.projectId, name, node: owner.node }] : []
   })
 }
 
@@ -330,6 +374,9 @@ export function planRepair(view: IndexView, memory: Memory): RepairPlan {
     const winner = winners.get(name)
     const from = entry?.target ?? null
     if (winner === undefined) {
+      // A removed node's name stays (F6): only `hobby fleet forget-projects`
+      // frees it.
+      if (from !== null && view.removed.has(from.node)) continue
       // A reservation in flight: its lease settles it.
       const reserved = from !== null && view.records.some((r) => r.state === 'creating' && r.node === from.node && r.projectId === from.projectId)
       if (!reserved) changes.push({ name, from, to: null, modRevision: entry?.modRevision ?? null, lastSeenOn: null })

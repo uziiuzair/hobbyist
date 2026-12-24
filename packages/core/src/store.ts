@@ -64,6 +64,13 @@ export interface Store {
   // with the authority's newest repair it was accepted under (0 for none).
   listFleetOwners(): RememberedOwner[]
   rememberFleetOwner(owner: RememberedOwner): void
+  // ADR 0024 F6. Forgets every remembered owner that is not one of `nodeIds`
+  // (the fleet's members now), so a removed node's rows do not pile up, and
+  // with no ids forgets them all, as a box that left its fleet does. Returns
+  // how many rows went.
+  pruneFleetOwners(nodeIds: readonly string[]): number
+  // A box that left its fleet is a single box again.
+  clearFleetStamp(): void
   close(): void
 }
 
@@ -513,6 +520,17 @@ function storeOver(db: SqliteDatabase): Store {
 
     rememberFleetOwner(owner: RememberedOwner): void {
       db.prepare('INSERT OR REPLACE INTO fleet_owners (project_id, node_id, settled_at) VALUES (?, ?, ?)').run(owner.projectId, owner.nodeId, owner.settledAt)
+    },
+
+    pruneFleetOwners(nodeIds: readonly string[]): number {
+      const before = (db.prepare('SELECT COUNT(*) AS n FROM fleet_owners').get() as { n: number }).n
+      if (nodeIds.length === 0) db.prepare('DELETE FROM fleet_owners').run()
+      else db.prepare(`DELETE FROM fleet_owners WHERE node_id NOT IN (${nodeIds.map(() => '?').join(', ')})`).run(...nodeIds)
+      return before - (db.prepare('SELECT COUNT(*) AS n FROM fleet_owners').get() as { n: number }).n
+    },
+
+    clearFleetStamp(): void {
+      db.prepare('DELETE FROM fleet_stamp').run()
     },
 
     close(): void {

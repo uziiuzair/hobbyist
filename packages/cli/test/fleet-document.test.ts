@@ -39,6 +39,7 @@ function doc(over: Partial<FleetDocument> = {}): FleetDocument {
     members: [{ id: 'authority', label: 'authority', meshAddress: '100.64.0.1', role: 'authority', certFingerprints: [FP], joinedAt: '2026-12-15T00:00:00.000Z' }],
     revoked: [],
     identity: null,
+    removed: [],
     ...over,
   }
 }
@@ -188,4 +189,24 @@ test('a file replaced inside one clock tick, at the same size, has another stamp
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+// F6: the nodes removed with their projects still in the index.
+test('the removed list: none in a document from before F6, signed and read back, and never a member, the authority or the same node twice', async () => {
+  const { removed: _none, ...before } = doc()
+  assert.deepEqual(parseFleetDocument(JSON.parse(JSON.stringify(before))).removed, [])
+  const gone = { id: 'node-11111111-2222-3333-4444-555555555555', label: 'box-b', removedAt: '2026-12-24T00:00:00.000Z' }
+  const jwt = await signFleetDocument(fleetCa, doc({ removed: [gone] }))
+  const verdict = await verifyFleetDocument(jwt, { fleetCa: fleetCa.certificate, fleetId: FLEET_ID })
+  assert.ok(verdict.accepted)
+  assert.deepEqual(verdict.verified.document.removed, [gone])
+  const member = { id: gone.id, label: 'box-b', meshAddress: '100.64.0.2', role: 'nonvoter' as const, certFingerprints: [FP], joinedAt: 'x' }
+  const bad: Array<[RegExp, Partial<FleetDocument>]> = [
+    [/also a member/, { members: [...doc().members, member], removed: [gone] }],
+    [/not a data node's id/, { removed: [{ ...gone, id: 'authority' }] }],
+    [/not a data node's id/, { removed: [{ ...gone, id: '../names' }] }],
+    [/listed twice/, { removed: [gone, gone] }],
+    [/removed is not a list/, { removed: 'box-b' as unknown as FleetDocument['removed'] }],
+  ]
+  for (const [message, over] of bad) await assert.rejects(signFleetDocument(fleetCa, doc(over)), message)
 })
