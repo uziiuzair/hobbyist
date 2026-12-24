@@ -159,3 +159,21 @@ test('the mass-removal guard: one candidate goes, several go only from a store w
   assert.equal(held(4, 2), false, 'exactly half')
   assert.equal(held(5, 2), true, 'more than half')
 })
+
+// The review of 2026-12-24, M9: any member writes these keys, and what is
+// read from them is printed to a person's terminal.
+test('a name or an id with a control character in it is not read from the index', () => {
+  const ESC = '\u001b'
+  const seen = view([
+    named(`shop${ESC}[2J`, 'p1', B),
+    record(B, 'p1', `shop${ESC}[2J`),
+    named('blog', 'p2', `${ESC}]0;x\u0007`),
+    record(C, `p3${ESC}[1m`, 'docs'),
+    named('wiki', 'p4', C),
+    record(C, 'p4', 'wiki'),
+  ])
+  assert.deepEqual([...seen.names.keys()], ['blog', 'wiki'])
+  assert.equal(seen.names.get('blog')?.target, null)
+  assert.deepEqual(seen.records.map((r) => r.name), ['wiki'])
+  assert.equal(JSON.stringify([...seen.names.values(), ...seen.records.map((r) => ({ ...r, createRevision: 0 }))]).includes('\\u001b'), false)
+})

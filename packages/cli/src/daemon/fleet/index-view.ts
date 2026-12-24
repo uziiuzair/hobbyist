@@ -83,14 +83,26 @@ function parseObject(value: string): Record<string, unknown> | null {
   }
 }
 
+// Any member writes these keys, and names and ids read from them reach a
+// person's terminal (`hobby fleet status`, `hobby ls --fleet`, refusals). No
+// project the daemon makes has a control character in its name or id, so
+// text that has one is not read at all: an escape sequence in a key is
+// never printed (the review of 2026-12-24, M9).
+function printable(text: string): boolean {
+  return !/[\u0000-\u001f\u007f-\u009f]/.test(text)
+}
+
 export function buildView(entries: readonly IndexEntry[], document: FleetDocument, settlement: Settlement | null): IndexView {
   const view: IndexView = { members: new Map(document.members.map((m) => [m.id, m])), names: new Map(), records: [], live: new Map(), settlement }
   for (const entry of entries) {
     if (entry.key.startsWith(NAMES)) {
       const name = entry.key.slice(NAMES.length)
+      if (!printable(name)) continue
       const value = parseObject(entry.value)
       const target =
-        value !== null && typeof value['projectId'] === 'string' && typeof value['node'] === 'string' ? { projectId: value['projectId'], node: value['node'] } : null
+        value !== null && typeof value['projectId'] === 'string' && typeof value['node'] === 'string' && printable(value['projectId']) && printable(value['node'])
+          ? { projectId: value['projectId'], node: value['node'] }
+          : null
       view.names.set(name, { name, target, modRevision: entry.modRevision })
       continue
     }
@@ -106,7 +118,7 @@ export function buildView(entries: readonly IndexEntry[], document: FleetDocumen
         protocols: Array.isArray(protocols) ? protocols.filter((p): p is number => typeof p === 'number') : [],
         meshAddress: typeof value['meshAddress'] === 'string' ? value['meshAddress'] : '',
       })
-    } else if (kind === 'projects' && projectId !== undefined && typeof value['name'] === 'string' && (value['state'] === 'ready' || value['state'] === 'creating')) {
+    } else if (kind === 'projects' && projectId !== undefined && printable(projectId) && typeof value['name'] === 'string' && printable(value['name']) && (value['state'] === 'ready' || value['state'] === 'creating')) {
       view.records.push({
         node,
         projectId,
