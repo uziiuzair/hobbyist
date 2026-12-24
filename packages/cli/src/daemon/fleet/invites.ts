@@ -57,6 +57,7 @@ import { certificateFingerprint, readLocalFleetDocument, type FleetDocument, typ
 import { fleetLayout } from './etcd-config.js'
 import { INDEX_PREFIX } from './index-client.js'
 import { fleetUserId } from './init.js'
+import { leaveMeshDue, readRemovals } from './removal-records.js'
 import { defaultFleetSystem, type FleetSystem } from './system.js'
 import { encodeJoinToken, secretHash } from './token.js'
 
@@ -488,7 +489,11 @@ export const SWEEP_EVERY_MS = 60_000
 // and whose invite is no longer open (refused, expired, or none at all).
 // A `claimed` invite's node is spared: it is a member as soon as step 6
 // publishes the document, and until then `--resume` may still finish it
-// (an abandoned one is `hobby fleet remove`'s, F6). Returns the ids deleted.
+// (an abandoned one is `hobby fleet remove`'s, F6). So is the node of a
+// leave the authority is still working on or has only just answered (F6,
+// removal-records.ts leaveMeshDue): it is no member once the document step
+// is done, and it needs the mesh until it has the answer. Returns the ids
+// deleted.
 export async function sweepMeshNodes(ctx: DaemonContext, now: Date = new Date()): Promise<string[]> {
   let record: { fleetId: string }
   try {
@@ -499,9 +504,13 @@ export async function sweepMeshNodes(ctx: DaemonContext, now: Date = new Date())
   const system = ctx.fleetSystem ?? defaultFleetSystem()
   const document = (await currentDocument(ctx.paths, record.fleetId)).document
   const invites = readInvites(ctx.paths)
+  const leaving = readRemovals(ctx.paths)
+    .filter((r) => r.finishedAt === undefined && !leaveMeshDue(r, system.timing.leaveGraceMs, now))
+    .map((r) => r.meshAddress)
   const deleted: string[] = []
   for (const node of await system.headscale.listNodes()) {
     if (node.ipAddresses.some((ip) => memberAt(document, ip))) continue
+    if (node.ipAddresses.some((ip) => leaving.includes(ip))) continue
     const invite = node.preAuthKeyId === null ? undefined : invites.find((i) => i.preAuthKeyId === node.preAuthKeyId)
     if (invite !== undefined && invite.state === 'claimed') continue
     if (invite !== undefined && invite.state === 'open' && Date.parse(invite.expiresAt) > now.getTime()) continue

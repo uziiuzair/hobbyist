@@ -25,7 +25,7 @@ import { joinFleet } from '../src/daemon/fleet/join.js'
 import { leaveFleet } from '../src/daemon/fleet/leave.js'
 import { FLEET_ROUTES, authorityRoutes, dispatchFleetCall } from '../src/daemon/fleet/listener.js'
 import { repairNames } from '../src/daemon/fleet/names-repair.js'
-import { finishRemovals, forgetProjects, leaveMember, readRemovals, removeNode, setAfterLeave } from '../src/daemon/fleet/removal.js'
+import { finishRemovals, forgetProjects, leaveMember, leaveMeshDue, readRemovals, removeNode, setAfterLeave, type RemovalRecord } from '../src/daemon/fleet/removal.js'
 import { fleetStatus } from '../src/daemon/fleet/status.js'
 import { decodeJoinToken } from '../src/daemon/fleet/token.js'
 import { promoteVoters, readVoterState, saveVoterState } from '../src/daemon/fleet/voters.js'
@@ -180,6 +180,104 @@ test('S3: the note of a login this box could not give back is taken only while t
     await joinFleet(b.ctx, { token: second.token, label: 'box-b' })
     assert.ok(!existsSync(stuckFile(b)), 'the note outlived the join that used it')
   })
+})
+
+// --- S4 ---------------------------------------------------------------------------
+
+test('S4: a sweep queued behind a leave does not take the node off the mesh before it has the answer', async () => {
+  await withFleet(async (f) => {
+    await join_(f, 'box-a', '100.64.0.2')
+    const b = await join_(f, 'box-b', '100.64.0.3')
+    f.fake.system.timing.leaveGraceMs = 30_000
+    // The minute sweep fires while the authority is working on the leave.
+    let sweep: Promise<string[]> | null = null
+    const push = f.fake.events.push.bind(f.fake.events)
+    f.fake.events.push = (...x: string[]) => {
+      if (sweep === null && x.some((e) => e.startsWith('index.removeNodeUser'))) sweep = finishRemovals(f.ctx)
+      return push(...x)
+    }
+    const result = await leaveFleet(b.ctx)
+    assert.ok(sweep !== null)
+    assert.deepEqual(await sweep, [])
+    assert.deepEqual(result.notes, [])
+    assert.ok(b.fake.events.includes('tailscale.logout'))
+    // The node logged out by itself; Headscale's node waits out the grace.
+    assert.ok(onMesh(f, b.ip))
+    assert.ok(!f.fake.events.some((e) => e.startsWith('headscale.deleteNode')))
+    assert.deepEqual(await sweepMeshNodes(f.ctx), [])
+    assert.deepEqual(await finishRemovals(f.ctx, later(29_000)), [])
+    assert.deepEqual(await finishRemovals(f.ctx, later(31_000)), ['finished the leave of box-b'])
+    assert.ok(!onMesh(f, b.ip))
+  })
+})
+
+test('S4: the mesh sweep leaves a leaving node alone while the authority is still working on its leave', async () => {
+  await withFleet(async (f) => {
+    await join_(f, 'box-a', '100.64.0.2')
+    const b = await join_(f, 'box-b', '100.64.0.3')
+    f.fake.system.timing.leaveGraceMs = 30_000
+    // A sweep tick lands after the document step, before the answer.
+    let swept: string[] | null = null
+    const http = f.fake.system.fleetHttp
+    f.fake.system.fleetHttp = async (req) => {
+      if (swept === null && req.path === '/v1/fleet/document' && !(await authorityDocument(f.ctx)).document.members.some((m) => m.id === b.id)) swept = await sweepMeshNodes(f.ctx)
+      return http(req)
+    }
+    const result = await leaveFleet(b.ctx)
+    assert.deepEqual(swept, [])
+    assert.deepEqual(result.notes, [])
+    assert.ok(!existsSync(b.ctx.paths.fleetDir))
+    // Once the grace is over the mesh sweep is behind the leave's own step,
+    // as before.
+    assert.deepEqual(await sweepMeshNodes(f.ctx, later(29_000)), [])
+    assert.equal((await sweepMeshNodes(f.ctx, later(31_000))).length, 1)
+    assert.ok(!onMesh(f, b.ip))
+    assert.deepEqual(await finishRemovals(f.ctx, later(31_000)), ['finished the leave of box-b'])
+  })
+})
+
+test('S4: the real timer takes the node off the mesh after the grace, with nothing stubbed', async () => {
+  await withFleet(async (f) => {
+    await join_(f, 'box-a', '100.64.0.2')
+    const b = await join_(f, 'box-b', '100.64.0.3')
+    f.fake.system.timing.leaveGraceMs = 150
+    setAfterLeave(null)
+    try {
+      const at: { answered?: number; loggedOut?: number; deleted?: number } = {}
+      const logout = b.fake.system.tailscale.logout.bind(b.fake.system.tailscale)
+      b.fake.system.tailscale.logout = async () => {
+        at.loggedOut = Date.now()
+        await logout()
+      }
+      const deleteNode = f.fake.system.headscale.deleteNode.bind(f.fake.system.headscale)
+      f.fake.system.headscale.deleteNode = async (id) => {
+        at.deleted = Date.now()
+        await deleteNode(id)
+      }
+      const result = await leaveFleet(b.ctx)
+      at.answered = Date.now()
+      assert.deepEqual(result.notes, [])
+      assert.ok(onMesh(f, b.ip))
+      for (let i = 0; i < 100 && onMesh(f, b.ip); i++) await new Promise((resolve) => setTimeout(resolve, 25))
+      assert.ok(!onMesh(f, b.ip), 'the timer never ran the mesh step')
+      assert.ok((at.loggedOut ?? Infinity) <= (at.deleted ?? 0))
+      assert.ok((at.deleted ?? 0) - (at.loggedOut ?? 0) >= 100, JSON.stringify(at))
+      assert.deepEqual(readRemovals(f.ctx.paths).map((r) => r.finishedAt !== undefined), [true])
+    } finally {
+      setAfterLeave(() => {})
+    }
+  })
+})
+
+test('S4: a leave that was never answered keeps its node on the mesh for fifteen minutes, not for ever, and a remove waits for nothing', () => {
+  const at = '2026-12-24T10:00:00.000Z'
+  const record: RemovalRecord = { id: 'node-x', label: 'box-x', meshAddress: '100.64.0.9', kind: 'leave', wasVoter: false, fingerprints: [], headscaleNodes: null, dropIdentity: false, startedAt: at, done: ['replacement', 'member', 'index', 'document'], outAt: at }
+  const after = (minutes: number): Date => new Date(Date.parse(at) + minutes * 60_000)
+  assert.equal(leaveMeshDue(record, 30_000, after(14)), false)
+  assert.equal(leaveMeshDue(record, 30_000, after(15)), true)
+  assert.equal(leaveMeshDue({ ...record, answeredAt: after(2).toISOString() }, 30_000, after(2.4)), false)
+  assert.equal(leaveMeshDue({ ...record, answeredAt: after(2).toISOString() }, 30_000, after(2.5)), true)
+  assert.equal(leaveMeshDue({ ...record, kind: 'remove' }, 30_000, after(0)), true)
 })
 
 

@@ -557,7 +557,7 @@ export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number |
       },
     } satisfies DnsProbe,
     headscaleGroupId: () => (opts.groupId === undefined ? (process.getgid?.() ?? 0) : opts.groupId),
-    timing: { pollMs: 0, headscaleReadyMs: 0, meshReadyMs: 0, etcdReadyMs: 0, membershipRetryMs: 10_000, catchUpMs: 10_000 },
+    timing: { pollMs: 0, headscaleReadyMs: 0, meshReadyMs: 0, etcdReadyMs: 0, membershipRetryMs: 10_000, catchUpMs: 10_000, leaveGraceMs: 0 },
     sleep: async () => {},
     async fleetHttp() {
       call('fleetHttp')

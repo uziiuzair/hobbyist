@@ -42,6 +42,7 @@ import { certificateFingerprint, type FleetDocument, type FleetMember, type Veri
 import { fleetLayout, peerUrl } from './etcd-config.js'
 import { INDEX_PREFIX, type IndexAdmin, type IndexEntry, type IndexMember } from './index-client.js'
 import { readInvites } from './invites.js'
+import { leaveMeshDue, readRemovals, saveRecord, type RemovalKind, type RemovalRecord, type RemovalStep } from './removal-records.js'
 import {
   addVoters,
   authorityOf,
@@ -65,64 +66,11 @@ import {
   type VoterState,
 } from './voters.js'
 
-export type RemovalKind = 'leave' | 'remove'
-
-// In the order `remove` takes them. A leave takes `replacement` first and
-// `mesh` last.
-export const REMOVAL_STEPS = ['mesh', 'replacement', 'member', 'index', 'document', 'crl', 'rebalance'] as const
-export type RemovalStep = (typeof REMOVAL_STEPS)[number]
+export { REMOVAL_STEPS, leaveMeshDue, readRemovals, type RemovalKind, type RemovalRecord, type RemovalStep } from './removal-records.js'
 
 const ORDER: Record<RemovalKind, readonly RemovalStep[]> = {
   remove: ['mesh', 'member', 'index', 'document', 'crl', 'rebalance'],
   leave: ['replacement', 'member', 'index', 'document', 'crl', 'rebalance', 'mesh'],
-}
-
-export interface RemovalRecord {
-  id: string
-  label: string
-  meshAddress: string
-  kind: RemovalKind
-  wasVoter: boolean
-  // Its client certificates' fingerprints, as the document listed them.
-  fingerprints: string[]
-  // Headscale's ids for the nodes at its address when the removal began.
-  // Null until Headscale has been asked.
-  headscaleNodes: string[] | null
-  dropIdentity: boolean
-  // Set at the index step of a `remove`: it left records or names behind,
-  // so the document lists it as removed and its projects are `ownerGone`.
-  leftProjects?: boolean
-  replacedBy?: string
-  alsoDemoted?: string[]
-  startedAt: string
-  done: RemovalStep[]
-  finishedAt?: string
-  // Why the last run stopped short.
-  waiting?: string
-}
-
-interface RemovalFile {
-  version: 1
-  removals: RemovalRecord[]
-}
-
-const FINISHED_KEPT = 50
-
-export function readRemovals(paths: Paths): RemovalRecord[] {
-  const file = readFleetJson<RemovalFile>(fleetLayout(paths.fleetDir).removals, isJsonObject)
-  return Array.isArray(file?.removals) ? file.removals : []
-}
-
-function saveRemovals(paths: Paths, removals: RemovalRecord[]): void {
-  const open = removals.filter((r) => r.finishedAt === undefined)
-  const finished = removals.filter((r) => r.finishedAt !== undefined).slice(-FINISHED_KEPT)
-  const file: RemovalFile = { version: 1, removals: [...finished, ...open] }
-  writeFileAtomic(fleetLayout(paths.fleetDir).removals, `${JSON.stringify(file, null, 2)}\n`, 0o600)
-}
-
-function saveRecord(paths: Paths, record: RemovalRecord): void {
-  const all = readRemovals(paths).filter((r) => !(r.id === record.id && r.startedAt === record.startedAt))
-  saveRemovals(paths, [...all, record])
 }
 
 export interface RemovalResult {
@@ -400,6 +348,7 @@ const STEPS: Record<RemovalStep, (run: Run) => Promise<void>> = {
       }
       return changed
     })
+    record.outAt ??= now.toISOString()
   },
 
   // So its peer certificate cannot join raft again (F3).
@@ -617,11 +566,13 @@ export function setAfterLeave(hook: ((ctx: DaemonContext) => void) | null): void
   afterLeave = hook
 }
 
+// Once the grace after the answer is over (leaveMeshDue). The minute sweep
+// is behind this, for a daemon that stopped in between.
 function scheduleFinish(ctx: DaemonContext, a: Authority): void {
   if (afterLeave !== null) return afterLeave(ctx)
   const timer = setTimeout(() => {
     void finishRemovals(ctx).catch((err: unknown) => console.error(`fleet: finishing a leave failed, and the next sweep tries again: ${reason(err)}`))
-  }, Math.max(a.system.timing.pollMs, 250))
+  }, a.system.timing.leaveGraceMs + Math.max(a.system.timing.pollMs, 250))
   timer.unref()
 }
 
@@ -648,6 +599,10 @@ export async function leaveMember(ctx: DaemonContext, nodeId: string, body: unkn
     if (record.kind === 'leave') {
       await settleVoterChange(ctx, a, notes)
       await runSteps(a, record, notes, 'mesh')
+      // From here the node is sent its answer, and its Headscale node is
+      // left alone for the grace after it.
+      record.answeredAt = new Date().toISOString()
+      saveRecord(a.paths, record)
       scheduleFinish(ctx, a)
     } else {
       // The operator began a `remove` of this node, and it is still here.
@@ -660,9 +615,10 @@ export async function leaveMember(ctx: DaemonContext, nodeId: string, body: unkn
 }
 
 // Every removal an earlier run left unfinished, carried on from its next
-// step. What each did, or why it is still waiting.
+// step. What each did, or why it is still waiting. A leave's Headscale step
+// waits for its grace (leaveMeshDue): everything before it is done now, and
+// nothing is said of the wait.
 export async function finishRemovals(ctx: DaemonContext, now: Date = new Date()): Promise<string[]> {
-  void now
   let a: Authority
   try {
     a = authorityOf(ctx)
@@ -674,12 +630,13 @@ export async function finishRemovals(ctx: DaemonContext, now: Date = new Date())
     const said: string[] = []
     for (const record of readRemovals(a.paths).filter((r) => r.finishedAt === undefined)) {
       const before = record.waiting
+      const what = `${record.kind === 'leave' ? 'the leave of' : 'removing'} ${record.label}`
       try {
-        await runSteps(a, record, [])
-        said.push(`finished ${record.kind === 'leave' ? 'the leave of' : 'removing'} ${record.label}`)
+        await runSteps(a, record, [], leaveMeshDue(record, a.system.timing.leaveGraceMs, now) ? undefined : 'mesh')
+        if (record.finishedAt !== undefined) said.push(`finished ${what}`)
       } catch (err) {
         // Said once, not every minute.
-        if (record.waiting !== before) said.push(`${record.kind === 'leave' ? 'the leave of' : 'removing'} ${record.label} is not finished: ${reason(err)}`)
+        if (record.waiting !== before) said.push(`${what} is not finished: ${reason(err)}`)
       }
     }
     return said

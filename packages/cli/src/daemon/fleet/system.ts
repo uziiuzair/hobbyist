@@ -42,6 +42,10 @@ export interface FleetTiming {
   // How long a new learner may take to catch up before the promotion is
   // given up and both learners removed.
   catchUpMs: number
+  // F6: how long after a leave is answered the authority waits before it
+  // deletes the node from Headscale, so the answer has arrived and the node
+  // has logged out by itself (removal.ts leaveMeshDue).
+  leaveGraceMs: number
 }
 
 export interface FleetSystem {
@@ -80,6 +84,7 @@ export const DEFAULT_TIMING: FleetTiming = {
   etcdReadyMs: 60_000,
   membershipRetryMs: 60_000,
   catchUpMs: 120_000,
+  leaveGraceMs: 30_000,
 }
 
 export function groupIdFrom(groupFile: string, name: string): number | null {
