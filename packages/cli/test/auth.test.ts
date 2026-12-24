@@ -1079,3 +1079,81 @@ test('a valid bearer token clears its source\'s backoff window', async () => {
 })
 
 void readFileSync
+
+// The review of PR #232, finding 7. Behind an operator's own proxy (nginx,
+// `tailscale serve`) every request reaches the daemon from 127.0.0.1, so
+// every client shares one throttle key. One person guessing passwords then
+// locked out the owner's CLI, whose token was never in doubt.
+async function guessUntilThrottled(baseUrl: string, headers: Record<string, string> = {}): Promise<void> {
+  for (let i = 0; i < 8; i += 1) {
+    const res = await call(baseUrl, 'POST', '/studio/login', { body: { password: `wrong-${i}` }, headers })
+    if (res.status === 429) return
+    assert.equal(res.status, 401)
+  }
+  assert.fail('wrong passwords were never throttled')
+}
+
+test('wrong passwords from an address do not lock out a valid API token from the same address', async () => {
+  const ctx = buildContext()
+  await setOperatorPassword(ctx.paths, 'correct horse battery staple')
+  const token = await issueToken(ctx.paths, 'laptop')
+  await withStudioServer(ctx, async (baseUrl) => {
+    await guessUntilThrottled(baseUrl)
+
+    const res = await call(baseUrl, 'GET', '/v1/projects', { headers: { authorization: `Bearer ${token}` } })
+    assert.equal(res.status, 200)
+  })
+})
+
+test('bogus API tokens from an address lock out neither a valid token nor the password from the same address', async () => {
+  const ctx = buildContext()
+  await setOperatorPassword(ctx.paths, 'correct horse battery staple')
+  const token = await issueToken(ctx.paths, 'laptop')
+  await withStudioServer(ctx, async (baseUrl) => {
+    let throttled = false
+    for (let i = 0; i < 8 && !throttled; i += 1) {
+      const res = await call(baseUrl, 'GET', '/v1/projects', { headers: { authorization: `Bearer hob_${'d'.repeat(42)}${i}` } })
+      throttled = res.status === 429
+    }
+    assert.equal(throttled, true, 'bogus tokens are still throttled')
+
+    const withToken = await call(baseUrl, 'GET', '/v1/projects', { headers: { authorization: `Bearer ${token}` } })
+    assert.equal(withToken.status, 200)
+    const login = await call(baseUrl, 'POST', '/studio/login', { body: { password: 'correct horse battery staple' } })
+    assert.equal(login.status, 200)
+  })
+})
+
+test('a proxy the operator names is believed about who its client is, so clients behind it are counted apart', async () => {
+  const ctx = buildContext()
+  ctx.config = { ...ctx.config, studioTrustedProxies: ['127.0.0.1'] }
+  await setOperatorPassword(ctx.paths, 'correct horse battery staple')
+  await withStudioServer(ctx, async (baseUrl) => {
+    await guessUntilThrottled(baseUrl, { 'x-forwarded-for': '203.0.113.9' })
+
+    const owner = await call(baseUrl, 'POST', '/studio/login', {
+      body: { password: 'correct horse battery staple' },
+      headers: { 'x-forwarded-for': '198.51.100.7' },
+    })
+    assert.equal(owner.status, 200)
+    const attacker = await call(baseUrl, 'POST', '/studio/login', {
+      body: { password: 'correct horse battery staple' },
+      headers: { 'x-forwarded-for': '203.0.113.9' },
+    })
+    assert.equal(attacker.status, 429, 'the guesser is still held')
+  })
+})
+
+test('with no proxy named, X-Forwarded-For from a plain connection is still not believed', async () => {
+  const ctx = buildContext()
+  await setOperatorPassword(ctx.paths, 'correct horse battery staple')
+  await withStudioServer(ctx, async (baseUrl) => {
+    await guessUntilThrottled(baseUrl, { 'x-forwarded-for': '203.0.113.9' })
+
+    const other = await call(baseUrl, 'POST', '/studio/login', {
+      body: { password: 'correct horse battery staple' },
+      headers: { 'x-forwarded-for': '198.51.100.7' },
+    })
+    assert.equal(other.status, 429, 'a header anyone can write must not buy a fresh count')
+  })
+})

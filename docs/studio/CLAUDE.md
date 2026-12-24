@@ -148,3 +148,36 @@ array types of the common scalars (`text[]`, `integer[]`, `uuid[]`,
 `jsonb[]`). An OID outside that set (a user-defined type, an enum, an
 uncommon array) still renders as `oid:N`, which is an honest "unlabeled"
 rather than a catalog lookup on every query.
+
+## Amendment, 2026-12-24: who a wrong guess is counted against (review of PR #232, finding 7)
+
+**Built.** Wrong sign-in attempts back off per source address
+(`LoginThrottle`, `packages/cli/src/daemon/studio/auth.ts`). Two things about
+that changed, both in `packages/cli/src/daemon/studio/routes.ts`.
+
+**Passwords and API tokens are counted apart** (`passwordKey`, `bearerKey`).
+They shared one count. Behind an operator's own proxy every request reaches
+the daemon from `127.0.0.1`, so every client shares one address, and a run of
+wrong passwords from anyone answered the owner's CLI with 429 as well, though
+its token was never in doubt.
+
+**A token some stored record could match is verified whatever the count
+says** (`tokenIsKnown`, `packages/cli/src/daemon/studio/tokens.ts`,
+`isAuthenticated`). The count exists to bound argon2 work spent on guesses. A
+token whose lookup key matches a record costs one comparison, and a guesser
+cannot produce one. So bogus tokens from a shared address no longer lock out
+the real token.
+
+**A proxy the operator names is believed about its client**
+(`HobbyConfig.studioTrustedProxies`, `HOBBY_STUDIO_TRUSTED_PROXIES`,
+`cameThroughTrustedProxy`). A request whose peer address is on that list has
+the last hop of its `X-Forwarded-For` used as the source, as a request
+through the managed Caddy already does. Absent, which is the default, nothing
+changes and the header is ignored from a plain connection.
+
+**Not solved by this.** With no proxy named, password attempts behind a
+shared address still share one count, so one person's wrong passwords still
+delay everyone's password sign-in there. The CLI is no longer caught in it.
+Naming `127.0.0.1` on Docker Desktop or OrbStack lets a container choose the
+address it is counted under, the same exposure finding 6 of that review
+describes for the front-door secret.

@@ -24,7 +24,7 @@ import { HobbyError } from '@hobby.sh/core'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { DaemonContext } from '../context.js'
 import { timingSafeEqual } from 'node:crypto'
-import { issueToken, readBearerToken, verifyToken } from './tokens.js'
+import { issueToken, readBearerToken, tokenIsKnown, verifyToken } from './tokens.js'
 import { DUMMY_CREDENTIAL_HASH, LoginThrottle, ThrottledError, readOperatorCredential, verifyPassword } from './auth.js'
 import { readSessionCookie, serializeClearCookie, serializeSessionCookie, SessionStore } from './session.js'
 import { resolveStudioDistDir, serveStudioStatic } from './static.js'
@@ -233,14 +233,41 @@ function cameThroughFrontDoor(req: IncomingMessage, secret: string | null): bool
   return a.length === b.length && timingSafeEqual(a, b)
 }
 
-function remoteKey(req: IncomingMessage, state: StudioState): string {
-  const forwardedFor = cameThroughFrontDoor(req, state.frontDoorSecret) ? req.headers['x-forwarded-for'] : undefined
-  return throttleKey(forwardedFor, req.socket.remoteAddress)
+// A proxy the operator runs in front of Studio themselves and has named
+// (HobbyConfig.studioTrustedProxies). Its requests carry no front-door
+// secret, so without this every client behind it shared the proxy's own
+// address as one throttle key, and one person's wrong guesses were everyone's
+// lockout (the review of PR #232, finding 7). Node reports an IPv4 peer on a
+// dual-stack listener as `::ffff:a.b.c.d`, which is the same address.
+function cameThroughTrustedProxy(req: IncomingMessage, trusted: readonly string[] | undefined): boolean {
+  if (trusted === undefined || trusted.length === 0) {
+    return false
+  }
+  const peer = (req.socket.remoteAddress ?? '').toLowerCase().replace(/^::ffff:/, '')
+  return peer.length > 0 && trusted.includes(peer)
+}
+
+function remoteKey(ctx: DaemonContext, req: IncomingMessage, state: StudioState): string {
+  const believed =
+    cameThroughFrontDoor(req, state.frontDoorSecret) || cameThroughTrustedProxy(req, ctx.config.studioTrustedProxies)
+  return throttleKey(believed ? req.headers['x-forwarded-for'] : undefined, req.socket.remoteAddress)
+}
+
+// Wrong passwords and wrong API tokens are counted apart, per source. They
+// used to share one count, so behind a shared address a run of wrong
+// passwords answered the owner's CLI, whose token was never in doubt, with
+// 429 as well, and a run of bogus tokens shut out the password.
+function passwordKey(ctx: DaemonContext, req: IncomingMessage, state: StudioState): string {
+  return `password ${remoteKey(ctx, req, state)}`
+}
+
+function bearerKey(ctx: DaemonContext, req: IncomingMessage, state: StudioState): string {
+  return `token ${remoteKey(ctx, req, state)}`
 }
 
 async function loginHandler(ctx: DaemonContext, req: IncomingMessage, res: ServerResponse): Promise<RouteResult> {
   const state = stateFor(ctx)
-  const key = remoteKey(req, state)
+  const key = passwordKey(ctx, req, state)
   state.throttle.check(key)
 
   const body = await readJsonBody(req)
@@ -317,7 +344,7 @@ function sessionHandler(ctx: DaemonContext, req: IncomingMessage): RouteResult {
 // survives revoking the first.
 async function tokenHandler(ctx: DaemonContext, req: IncomingMessage): Promise<RouteResult> {
   const state = stateFor(ctx)
-  const key = remoteKey(req, state)
+  const key = passwordKey(ctx, req, state)
   state.throttle.check(key)
 
   const body = await readJsonBody(req)
@@ -379,9 +406,10 @@ const UNAUTHENTICATED_PATHS = new Set(['studio/login', 'studio/logout', 'studio/
 // costs one argon2 verify (tokens.ts's verifyToken, issue #118), and a
 // browser making many requests should not pay that on every one.
 //
-// Bearer failures count against the same per-source throttle as a wrong
-// password (issue #118): a well-formed, wrong `hob_` token used to cost the
-// daemon an argon2 verify per stored token with nothing limiting the rate.
+// Bearer failures are throttled per source as wrong passwords are (issue
+// #118), in a count of their own (bearerKey above): a well-formed, wrong
+// `hob_` token used to cost the daemon an argon2 verify per stored token
+// with nothing limiting the rate.
 // Inside a backoff window this throws auth.ts's ThrottledError (429), which
 // the gate in handle() below renders exactly as the login route would; a
 // valid token clears the window the way a correct password does.
@@ -397,8 +425,14 @@ export async function isAuthenticated(ctx: DaemonContext, req: IncomingMessage):
   }
 
   const state = stateFor(ctx)
-  const key = remoteKey(req, state)
-  state.throttle.check(key)
+  const key = bearerKey(ctx, req, state)
+  // A token that a stored record could match is verified whatever the count
+  // says. The count exists to bound argon2 work spent on guesses, and this
+  // is one comparison for a token a guesser cannot produce (tokenIsKnown).
+  // Without it, bogus tokens from a shared address locked out the real one.
+  if (!tokenIsKnown(ctx.paths, bearer)) {
+    state.throttle.check(key)
+  }
   if (!(await verifyToken(ctx.paths, bearer))) {
     state.throttle.fail(key)
     return false

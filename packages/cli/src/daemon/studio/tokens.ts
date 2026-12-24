@@ -147,6 +147,19 @@ export async function verifyToken(paths: Paths, presented: string): Promise<bool
   return true
 }
 
+// Whether a stored record carries the presented token's lookup key. No
+// argon2 and no secret: it says a verify of this token costs one comparison
+// and has a real chance of passing. A caller cannot make it true by
+// guessing, since the lookup is 32 bits of a hash of a 256-bit token it does
+// not have, and the stored keys are in a 0600 file.
+export function tokenIsKnown(paths: Paths, presented: string): boolean {
+  if (!presented.startsWith(TOKEN_PREFIX)) {
+    return false
+  }
+  const lookup = tokenLookupKey(presented)
+  return readTokens(paths).some((record) => record.lookup === lookup)
+}
+
 // Best effort: the verify already succeeded, and a token file that cannot be
 // rewritten right now (read-only home, a concurrent `hobby token rm`) is
 // not a reason to refuse a request that presented the right credential.
