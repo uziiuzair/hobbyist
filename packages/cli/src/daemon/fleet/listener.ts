@@ -58,6 +58,7 @@ import { migrateAuthorityEtcd, migrateVoterEtcd } from './etcd-member.js'
 import { tendIndexSpace } from './index-space.js'
 import { isJoined, readJoinRecord } from './join.js'
 import { acceptPushedDocument, nodeMeshPaths, prepareVoter, rollbackNodePeerCrl, setNodePeerCrl, startVoter, stopVoter } from './voter-node.js'
+import { finishRemovals, leaveMember } from './removal.js'
 import { promoteVoters } from './voters.js'
 
 export { DEFAULT_FLEET_PORT }
@@ -191,6 +192,14 @@ export function authorityRoutes(ctx: DaemonContext): FleetRouteDef[] {
       pattern: 'v1/fleet/join/confirm',
       access: 'member',
       handler: (fleet) => confirmJoin(ctx, fleet.caller.node),
+    },
+    {
+      // F6: a node asking to be taken out, by its own client certificate
+      // (removal.ts leaveMember, leave.ts). Only ever the caller itself.
+      method: 'POST',
+      pattern: 'v1/fleet/leave',
+      access: 'member',
+      handler: (fleet, body) => leaveMember(ctx, fleet.caller.node, body),
     },
   ]
 }
@@ -580,6 +589,12 @@ export function startFleetListenerManager(ctx: DaemonContext, opts: { port?: num
     } catch (err) {
       console.error(`fleet: I could not look at the index's space, and try again in a minute: ${err instanceof Error ? err.message : String(err)}`)
     }
+    // F6: a leave or a removal an earlier run left part way.
+    try {
+      for (const line of await finishRemovals(ctx)) console.error(`fleet: ${line}`)
+    } catch (err) {
+      console.error(`fleet: a removal is unfinished, and I try again in a minute: ${err instanceof Error ? err.message : String(err)}`)
+    }
     if (opts.voterPass === false) return
     try {
       const pass = await promoteVoters(ctx)
@@ -678,6 +693,16 @@ export function startFleetListenerManager(ctx: DaemonContext, opts: { port?: num
       }
       return starting
     },
+    async stop() {
+      if (timer !== null) clearInterval(timer)
+      if (sweepTimer !== null) clearInterval(sweepTimer)
+      timer = null
+      sweepTimer = null
+      if (starting !== null) await starting.catch(() => {})
+      if (listener !== null) await listener.close()
+      listener = null
+      state = { running: false, url: null, reason: 'this box is not the authority of a fleet yet' }
+    },
     async close() {
       closed = true
       if (timer !== null) clearInterval(timer)
@@ -775,6 +800,12 @@ export function startNodeListenerManager(ctx: DaemonContext, opts: { port?: numb
           })
       }
       return starting
+    },
+    async stop() {
+      if (starting !== null) await starting.catch(() => {})
+      if (listener !== null) await listener.close()
+      listener = null
+      state = { running: false, url: null, reason: 'this box has not joined a fleet' }
     },
     async close() {
       closed = true

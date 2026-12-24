@@ -278,6 +278,9 @@ export interface FleetListenerControl {
   // running yet. Never throws: a failure is the state's reason.
   refresh(): Promise<FleetListenerState>
   state(): FleetListenerState
+  // Stops the listener and leaves it startable again by refresh(): what a
+  // node that leaves its fleet does (F6), and may join another after.
+  stop(): Promise<void>
 }
 
 // A new recovery key for a finished authority: every export from now on is

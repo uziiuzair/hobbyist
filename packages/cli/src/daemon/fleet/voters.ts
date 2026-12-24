@@ -38,9 +38,11 @@
 // first was, and otherwise takes the learners out again, as F3 "When the
 // step fails" says.
 //
+// `hobby fleet leave` and `hobby fleet remove` (F6) are in removal.ts, which
+// uses the pieces here for the voter half of each.
+//
 // Not built: the minute check of a voter's paths and swapping a voter that
-// has been relayed for over 10 minutes (F3 "Voter count"), `hobby fleet
-// leave` and `hobby fleet remove` (F6), and recovery (F7).
+// has been relayed for over 10 minutes (F3 "Voter count"), and recovery (F7).
 
 import { readFileSync, existsSync } from 'node:fs'
 import { HobbyError, type Paths } from '@hobby.sh/core'
@@ -99,7 +101,7 @@ export function readVoterState(paths: Paths): VoterState {
   return { version: 1, held: state.held ?? [], issued: state.issued ?? {}, crlBehind: state.crlBehind ?? [], windows: state.windows ?? [], ...(state.change !== undefined ? { change: state.change } : {}), ...(state.lastPass !== undefined ? { lastPass: state.lastPass } : {}) }
 }
 
-function saveVoterState(paths: Paths, state: VoterState): void {
+export function saveVoterState(paths: Paths, state: VoterState): void {
   writeFileAtomic(fleetLayout(paths.fleetDir).voters, `${JSON.stringify(state, null, 2)}\n`, 0o600)
 }
 
@@ -111,7 +113,7 @@ export function withVoterLock<T>(body: () => Promise<T>): Promise<T> {
   return next
 }
 
-function reason(err: unknown): string {
+export function reason(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
@@ -133,7 +135,7 @@ export async function retryMembership<T>(system: FleetSystem, what: string, call
   }
 }
 
-interface Authority {
+export interface Authority {
   ctx: DaemonContext
   paths: Paths
   system: FleetSystem
@@ -143,7 +145,7 @@ interface Authority {
   port: number
 }
 
-function authorityOf(ctx: DaemonContext): Authority {
+export function authorityOf(ctx: DaemonContext): Authority {
   const { record } = requireFinishedAuthority(ctx.paths)
   return {
     ctx,
@@ -156,13 +158,13 @@ function authorityOf(ctx: DaemonContext): Authority {
   }
 }
 
-async function currentDocument(a: Authority): Promise<VerifiedFleetDocument> {
+export async function currentDocument(a: Authority): Promise<VerifiedFleetDocument> {
   const doc = await readLocalFleetDocument(fleetLayout(a.paths.fleetDir).document, { fleetCa: readFileSync(caFiles(a.paths.fleetCaDir, 'fleet').certificate, 'utf8'), fleetId: a.fleetId })
   if (doc === null) throw new HobbyError('conflict', 'this authority holds no fleet document')
   return doc
 }
 
-const isVoter = (m: FleetMember): boolean => m.role === 'authority' || m.role === 'voter'
+export const isVoter = (m: FleetMember): boolean => m.role === 'authority' || m.role === 'voter'
 
 function errorOf(response: FleetHttpResponse): string {
   const body = response.body as { error?: { message?: unknown } } | null
@@ -170,7 +172,7 @@ function errorOf(response: FleetHttpResponse): string {
 }
 
 // A call to a node's fleet listener with the authority's client certificate.
-async function callNode(a: Authority, member: FleetMember, path: string, body: unknown = {}, method: 'GET' | 'POST' = 'POST'): Promise<unknown> {
+export async function callNode(a: Authority, member: FleetMember, path: string, body: unknown = {}, method: 'GET' | 'POST' = 'POST'): Promise<unknown> {
   const layout = fleetLayout(a.paths.fleetDir)
   const client = certPaths(layout, 'node-client')
   const response = await a.system.fleetHttp({
@@ -273,11 +275,11 @@ export async function rolloutPeerCrl(a: Authority, state: VoterState, voters: re
   return { installed, skipped }
 }
 
-function rootIndex<T>(a: Authority, use: (admin: IndexAdmin) => Promise<T>, only?: string): Promise<T> {
+export function rootIndex<T>(a: Authority, use: (admin: IndexAdmin) => Promise<T>, only?: string): Promise<T> {
   return withAuthorityIndex(a.system, a.paths, a.meshIp, 'root', use, only)
 }
 
-function memberFor(members: readonly IndexMember[], meshIp: string): IndexMember | undefined {
+export function memberFor(members: readonly IndexMember[], meshIp: string): IndexMember | undefined {
   return members.find((m) => m.peerUrls.includes(peerUrl(meshIp)))
 }
 
@@ -296,7 +298,7 @@ function clusterFrom(members: readonly IndexMember[], document: FleetDocument): 
 }
 
 // Which non-voters may be promoted now, and why each other one may not.
-async function candidates(a: Authority, state: VoterState, document: FleetDocument): Promise<{ ready: FleetMember[]; direct: Map<string, Set<string>>; reasons: Record<string, string> }> {
+export async function candidates(a: Authority, state: VoterState, document: FleetDocument): Promise<{ ready: FleetMember[]; direct: Map<string, Set<string>>; reasons: Record<string, string> }> {
   const reasons: Record<string, string> = {}
   const noVote = new Set(readInvites(a.paths).filter((i) => i.noVote && i.claim !== undefined).map((i) => i.claim?.nodeId as string))
   const voters = document.members.filter(isVoter)
@@ -366,7 +368,7 @@ async function caughtUp(a: Authority, nodes: FleetMember[]): Promise<void> {
 
 // Adds `nodes` (one or two) as learners, waits until each has caught up,
 // then promotes them back to back. Throws after taking them out again.
-async function addVoters(a: Authority, state: VoterState, nodes: FleetMember[]): Promise<number | null> {
+export async function addVoters(a: Authority, state: VoterState, nodes: FleetMember[]): Promise<number | null> {
   state.change = { kind: 'add', nodes: nodes.map((n) => n.id), stage: 'learners', startedAt: new Date().toISOString() }
   saveVoterState(a.paths, state)
   const fleetCa = await loadAuthorityCa(a.paths, 'fleet')
@@ -449,7 +451,7 @@ async function promoteLearners(a: Authority, state: VoterState, nodes: FleetMemb
 // can vote"), then each node's etcd stopped and wiped, then its peer
 // certificates revoked and the list rolled out to the voters that remain,
 // then the document lists it as a non-voter.
-async function takeOut(a: Authority, state: VoterState, nodes: FleetMember[], why: string): Promise<string[]> {
+export async function takeOut(a: Authority, state: VoterState, nodes: FleetMember[], why: string): Promise<string[]> {
   const notes: string[] = [why]
   for (const node of nodes) {
     try {
@@ -490,7 +492,7 @@ async function takeOut(a: Authority, state: VoterState, nodes: FleetMember[], wh
 
 // A change an earlier pass left: finished or undone (F3 "When the step
 // fails").
-async function resumeChange(a: Authority, state: VoterState): Promise<string | null> {
+export async function resumeChange(a: Authority, state: VoterState): Promise<string | null> {
   const change = state.change
   if (change === undefined) return null
   const document = (await currentDocument(a)).document
@@ -506,7 +508,7 @@ async function resumeChange(a: Authority, state: VoterState): Promise<string | n
 // The F3 checks every voter change makes first: a finished authority whose
 // etcd reads etcd.env (so it applies the peer list) and whose server
 // certificate carries `hobby-etcd`.
-async function prepareAuthority(ctx: DaemonContext): Promise<Authority> {
+export async function prepareAuthority(ctx: DaemonContext): Promise<Authority> {
   const a = authorityOf(ctx)
   await migrateAuthorityEtcd(a.paths, a.system)
   return a
