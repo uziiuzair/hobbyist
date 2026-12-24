@@ -339,3 +339,36 @@ short:
 
 Covered by `packages/cli/test/restart-wait.test.ts`. Not run against real
 Docker.
+
+## Amendment, 2026-12-24: who answers "is this host port free"
+
+`hostPortProbe` (`packages/core/src/ports.ts`) is now the one place that
+decides, for allocation (`allocateHostPort` in pg, app, worker and the
+snapshot restore) and for the checks around a start (`hostPortHeldByAnother`
+and `stopAfterFailedStart`, `packages/pg/src/postgres.ts`). In order: an
+explicit `isHostPortFree` on the deps (`PgDeps`, `DaemonContext`), then the
+runtime's own `ComputeRuntime.isHostPortFree` when it defines one, then a real
+bind on loopback. The Docker adapter defines none, so production is
+unchanged. `createFakeRuntime` defines one that answers from
+`runtime._heldPorts`, empty by default, so nothing built on the fake binds or
+probes a real port.
+
+**Why.** A test in `packages/cli/test/branch-workflows.test.ts` failed once
+on `main` with `host port 15432 is held by another process`. The check from
+the 2026-12-09 amendment in `docs/proxy/CLAUDE.md` (#56) read the deps field
+only, allocation always bound a real socket, and no daemon-level test set
+either. `node --test` runs each file in its own process, each with a fresh
+in-memory store that hands out 15432 first, and each binds it for a moment to
+probe it. One process's probe landing inside another's start check read as
+held, and with the fake container not running that is a failed wake.
+Reproduced by a process that binds and releases 15432 to 15435 in a loop: 4
+runs of that file out of 5 failed before, 8 out of 8 passed after.
+
+**Not changed.** Two real daemons on one box (a scratch `HOBBY_HOME` beside
+the real one) can still collide the same way for the length of one bind,
+since each probes for real. `packages/cli/src/daemon/single-instance.ts`
+already refuses the second daemon, for this kind of reason. A fake-runtime test that sets no `probeFactory`
+still makes a real connection attempt to its host port (`pgProbe`).
+
+Tests: `packages/core/test/ports.test.ts`, `packages/pg/test/postgres.test.ts`.
+

@@ -2,6 +2,7 @@
 
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -534,6 +535,77 @@ test('startPostgres fails at once, before starting, when another process holds t
     assert.equal(probes, 0, 'no readiness wait at all')
     assert.equal((await runtime.inspect('hobby-blog-primary')).running, false, 'docker start was never called')
     assert.equal(store.getResource(resource.id)?.state, 'failed')
+  } finally {
+    store.close()
+  }
+})
+
+// The flaky branch-workflows test (2026-12). Nothing here injects an answer,
+// which is how every daemon-level test builds its context. The fake runtime
+// publishes nothing, so a port held on the real host (here by this test; in
+// CI by another test file's own probe of the same first port, 15432, at the
+// same instant) must not fail a fake start.
+// Held for the whole test, so before the fix this failed every time
+// rather than once in a while.
+test('with the fake runtime, a port really held on this host changes nothing: start never probes it', async () => {
+  const store = openStore(':memory:')
+  const taken = net.createServer()
+  const reallyHeld = await new Promise<number>((resolve, reject) => {
+    taken.once('error', reject)
+    taken.listen(0, '127.0.0.1', () => resolve((taken.address() as net.AddressInfo).port))
+  })
+  try {
+    const project = store.createProject({ name: 'blog', sleepAfterSeconds: 300 })
+    const resource = store.createResource({
+      projectId: project.id,
+      kind: 'postgres',
+      name: 'primary',
+      config: { ...sampleConfig(), containerName: 'hobby-blog-primary', hostPort: reallyHeld },
+    })
+    const runtime = createFakeRuntime()
+    const paths = resolvePaths({ HOBBY_HOME: join(tmpdir(), `hobby-pg-test-${randomUUID()}`) })
+    await runtime.ensureCreated({ name: 'hobby-blog-primary', image: 'postgres:18-alpine', env: {}, ports: [], binds: [] })
+
+    await startPostgres(
+      { store, runtime, paths, config: { ...testHobbyConfig(), wakeTimeoutMs: 1_000, readinessPollMs: 5 }, probeFactory: () => async () => true },
+      expectKind(resource, 'postgres')
+    )
+    assert.equal(store.getResource(resource.id)?.state, 'running')
+  } finally {
+    await new Promise<void>((resolve) => taken.close(() => resolve()))
+    store.close()
+  }
+})
+
+// The same check still fires for the fake, from the set a test controls.
+test('with the fake runtime, a port the fake holds fails the start at once', async () => {
+  const store = openStore(':memory:')
+  try {
+    const project = store.createProject({ name: 'blog', sleepAfterSeconds: 300 })
+    const resource = store.createResource({
+      projectId: project.id,
+      kind: 'postgres',
+      name: 'primary',
+      config: { ...sampleConfig(), containerName: 'hobby-blog-primary' },
+    })
+    const runtime = createFakeRuntime()
+    runtime._heldPorts.add(sampleConfig().hostPort)
+    const paths = resolvePaths({ HOBBY_HOME: join(tmpdir(), `hobby-pg-test-${randomUUID()}`) })
+    await runtime.ensureCreated({ name: 'hobby-blog-primary', image: 'postgres:18-alpine', env: {}, ports: [], binds: [] })
+
+    await assert.rejects(
+      () =>
+        startPostgres(
+          { store, runtime, paths, config: { ...testHobbyConfig(), wakeTimeoutMs: 1_000, readinessPollMs: 5 }, probeFactory: () => async () => true },
+          expectKind(resource, 'postgres')
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof HobbyError)
+        assert.equal(err.code, 'wake_failed')
+        assert.match(err.message, /is held by another process/)
+        return true
+      }
+    )
   } finally {
     store.close()
   }

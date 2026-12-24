@@ -26,6 +26,7 @@ import {
   type ResourceKind,
   type ResourceState,
   allocateHostPort,
+  hostPortProbe,
 } from '@hobby.sh/core'
 import { APP_PORT_RANGE } from '@hobby.sh/app'
 import { createPostgresFromClone } from '@hobby.sh/pg'
@@ -738,12 +739,12 @@ async function rewriteConfig(
   idMap: ReadonlyMap<string, string>
 ): Promise<ResourceConfig> {
   if ('queueToken' in config) {
-    const hostPort = await allocateHostPort(ctx.store, WORKER_PORT_RANGE.from, WORKER_PORT_RANGE.to)
+    const hostPort = await allocateHostPort(ctx.store, WORKER_PORT_RANGE.from, WORKER_PORT_RANGE.to, [], hostPortProbe(ctx))
     return {
       ...config,
       containerName: `hobby-${projectName}-${resourceName}`,
       hostPort,
-      controlPort: await allocateHostPort(ctx.store, WORKER_PORT_RANGE.from, WORKER_PORT_RANGE.to, [hostPort]),
+      controlPort: await allocateHostPort(ctx.store, WORKER_PORT_RANGE.from, WORKER_PORT_RANGE.to, [hostPort], hostPortProbe(ctx)),
       queueToken: randomUUID(),
       hostname: `${resourceName}.${projectName}.${ctx.config.domain}`,
       databaseResourceId: remapDatabase(config.databaseResourceId, idMap, resourceName),
@@ -754,7 +755,7 @@ async function rewriteConfig(
     return {
       ...config,
       containerName: `hobby-${projectName}-${resourceName}`,
-      hostPort: await allocateHostPort(ctx.store, APP_PORT_RANGE.from, APP_PORT_RANGE.to),
+      hostPort: await allocateHostPort(ctx.store, APP_PORT_RANGE.from, APP_PORT_RANGE.to, [], hostPortProbe(ctx)),
       hostname: `${resourceName}.${projectName}.${ctx.config.domain}`,
       databaseResourceId: remapDatabase(config.databaseResourceId, idMap, resourceName),
     }
