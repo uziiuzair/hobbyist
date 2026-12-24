@@ -618,6 +618,32 @@ export interface LeaveAnswer {
   notes: string[]
 }
 
+// The member a leave is taken from, or why not: said the same to the
+// request itself and to the question asked before it (leaveCheck).
+function mayLeave(document: FleetDocument, nodeId: string, dropIdentity: boolean): FleetMember {
+  const member = document.members.find((m) => m.id === nodeId)
+  if (member === undefined || member.role === 'authority') throw new HobbyError('conflict', `${nodeId} is not a data node of this fleet`)
+  if (document.identity !== null && document.identity.node === nodeId && !dropIdentity) {
+    throw new HobbyError(
+      'conflict',
+      `${member.label} is the fleet's identity node: every person's sign-in is checked by it`,
+      'run `hobby fleet leave --drop-identity` to leave anyway, which ends sign-in for the fleet until another box with an Organization joins'
+    )
+  }
+  return member
+}
+
+// `POST /v1/fleet/leave/check`: whether `POST /v1/fleet/leave` from this
+// node would be taken, by the authority's own document, changing nothing.
+// A node asks before it releases its names (leave.ts), which it cannot
+// take back if the authority then refuses.
+export async function leaveCheck(ctx: DaemonContext, nodeId: string, body: unknown): Promise<RouteResult> {
+  const dropIdentity = typeof body === 'object' && body !== null && (body as { dropIdentity?: unknown }).dropIdentity === true
+  const a = authorityOf(ctx)
+  mayLeave((await currentDocument(a)).document, nodeId, dropIdentity)
+  return { status: 200, body: { ok: true, node: nodeId } }
+}
+
 let afterLeave: ((ctx: DaemonContext) => void) | null = null
 
 // How the mesh step of a leave is started once its answer is on its way.
@@ -667,16 +693,21 @@ export async function leaveMember(ctx: DaemonContext, nodeId: string, body: unkn
       const before = [...readRemovals(a.paths)].reverse().find((r) => r.id === nodeId && r.done.includes('document'))
       if (before !== undefined) return answer(before, ['the authority had taken this box out already'])
     }
-    if (member === undefined || member.role === 'authority') throw new HobbyError('conflict', `${nodeId} is not a data node of this fleet`)
-    if (document.identity !== null && document.identity.node === nodeId && !dropIdentity) {
-      throw new HobbyError(
-        'conflict',
-        `${member.label} is the fleet's identity node: every person's sign-in is checked by it`,
-        'run `hobby fleet leave --drop-identity` to leave anyway, which ends sign-in for the fleet until another box with an Organization joins'
-      )
-    }
+    const leaving = mayLeave(document, nodeId, dropIdentity)
     let record = [...readRemovals(a.paths)].reverse().find((r) => r.finishedAt === undefined && r.id === nodeId)
-    if (record === undefined) record = newRecord(member, 'leave', dropIdentity)
+    if (record === undefined) {
+      record = newRecord(leaving, 'leave', dropIdentity)
+      // Which Headscale nodes are its own, asked now and not when the mesh
+      // step runs a grace later: Headscale may hand the address to the next
+      // box that joins in between, and that one is not this leave's to
+      // delete (item 67 says "when the removal began"). Headscale not
+      // answering does not stop a leave: the mesh step asks again.
+      try {
+        record.headscaleNodes = (await a.system.headscale.listNodes()).filter((n) => n.ipAddresses.includes(record?.meshAddress ?? '')).map((n) => n.id)
+      } catch {
+        record.headscaleNodes = null
+      }
+    }
     saveRecord(a.paths, record)
     const notes: string[] = []
     try {

@@ -58,7 +58,7 @@ import { migrateAuthorityEtcd, migrateVoterEtcd } from './etcd-member.js'
 import { tendIndexSpace } from './index-space.js'
 import { isJoined, readJoinRecord } from './join.js'
 import { acceptPushedDocument, nodeMeshPaths, prepareVoter, rollbackNodePeerCrl, setNodePeerCrl, startVoter, stopVoter } from './voter-node.js'
-import { finishRemovals, leaveMember } from './removal.js'
+import { finishRemovals, leaveCheck, leaveMember } from './removal.js'
 import { promoteVoters } from './voters.js'
 
 export { DEFAULT_FLEET_PORT }
@@ -204,6 +204,14 @@ export function authorityRoutes(ctx: DaemonContext): FleetRouteDef[] {
       pattern: 'v1/fleet/leave',
       access: 'member',
       handler: (fleet, body) => leaveMember(ctx, fleet.caller.node, body),
+    },
+    {
+      // Whether that request would be taken, changing nothing: asked before
+      // the node releases its names, which cannot be taken back.
+      method: 'POST',
+      pattern: 'v1/fleet/leave/check',
+      access: 'member',
+      handler: (fleet, body) => leaveCheck(ctx, fleet.caller.node, body),
     },
   ]
 }

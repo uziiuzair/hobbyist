@@ -599,3 +599,51 @@ test('M2: a box cannot join under the label of a removed node whose projects are
   })
 })
 
+// --- M4 ---------------------------------------------------------------------------
+
+test('M4: the authority is asked whether it will take the leave before anything is released', async () => {
+  await withFleet(async (f) => {
+    await join_(f, 'box-a', '100.64.0.2')
+    const b = await join_(f, 'box-b', '100.64.0.3')
+    await make(b, 'blog')
+    // The authority's document names box-b the identity node; the one
+    // box-b holds is older and does not.
+    await updateFleetDocument(f.fake.system, f.ctx.paths, AUTHORITY_IP, fleetIdOf(f.ctx), (draft) => {
+      draft.identity = { node: b.id, assertionKey: 'key-of-box-b' }
+    })
+    const etcd = f.fake.state.etcd
+    await assert.rejects(leaveFleet(b.ctx), (err: unknown) => err instanceof HobbyError && err.code === 'conflict' && /identity node/.test(err.message) && /nothing on this box or in the index was changed/.test(err.hint ?? ''))
+    assert.ok(!isLeaving(b.ctx.paths))
+    assert.ok(etcd.kv.has(nameKey('blog')), 'its names were released before the authority agreed')
+    assert.deepEqual(readRemovals(f.ctx.paths), [])
+    // An authority that does not know the question is asked nothing more.
+    const http = b.fake.system.fleetHttp
+    b.fake.system.fleetHttp = async (req) => (req.path === '/v1/fleet/leave/check' ? { status: 404, body: { error: { code: 'not_found', message: 'unknown route' } } } : http(req))
+    await leaveFleet(b.ctx, { dropIdentity: true })
+    assert.ok(!existsSync(b.ctx.paths.fleetDir))
+  })
+})
+
+// --- M7 ---------------------------------------------------------------------------
+
+test('M7: a leave deletes only the Headscale nodes that were the node\'s when it began', async () => {
+  await withFleet(async (f) => {
+    await join_(f, 'box-a', '100.64.0.2')
+    const b = await join_(f, 'box-b', '100.64.0.3')
+    f.fake.system.timing.leaveGraceMs = 30_000
+    await leaveFleet(b.ctx)
+    const own = f.fake.state.nodes.find((n) => n.ipAddresses.includes(b.ip))
+    assert.ok(own)
+    assert.deepEqual(readRemovals(f.ctx.paths)[0]?.headscaleNodes, [own.id])
+    // Within the grace the box logged out, Headscale dropped its node, and
+    // the next box to join was given the address. It is not a member yet.
+    const invite = await createInvite(f.ctx, {})
+    const key = f.fake.state.keys.find((k) => k.key === decodeJoinToken(invite.token).authKey)
+    f.fake.state.nodes = f.fake.state.nodes.filter((n) => n.id !== own.id)
+    f.fake.state.nodes.push({ id: '99', name: 'box-e', givenName: 'box-e', ipAddresses: [b.ip], user: 'fleet', preAuthKeyId: key?.id ?? null })
+    assert.deepEqual(await finishRemovals(f.ctx, later(31_000)), ['finished the leave of box-b'])
+    assert.ok(f.fake.state.nodes.some((n) => n.id === '99'), 'the joiner that got the address was deleted')
+    assert.ok(!f.fake.events.some((e) => e.startsWith('headscale.deleteNode')))
+  })
+})
+

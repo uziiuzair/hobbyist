@@ -208,11 +208,25 @@ async function runLeave(ctx: DaemonContext, system: FleetSystem, input: FleetLea
     } catch (err) {
       throw unreachable("the fleet's index", err)
     }
+    let verdict: FleetHttpResponse
     try {
       const health = await askAuthority('GET', '/v1/fleet/health')
       if (health.status !== 200) throw new Error(errorMessage(health))
+      // And whether it will take this leave, from its own document, which
+      // may be newer than the one here: step 2 cannot be taken back, so a
+      // leave the authority would refuse does not begin. An authority
+      // older than the question answers 404 and is asked at step 3.
+      verdict = await askAuthority('POST', '/v1/fleet/leave/check', { dropIdentity })
     } catch (err) {
       throw unreachable('the authority', err)
+    }
+    if (verdict.status !== 200 && verdict.status !== 404) {
+      const hint = (verdict.body as { error?: { hint?: unknown } } | null)?.error?.hint
+      throw new HobbyError(
+        verdict.status >= 500 ? 'runtime_unavailable' : 'conflict',
+        `the authority will not take this box out: ${errorMessage(verdict)}`,
+        `${typeof hint === 'string' ? `${hint}. ` : ''}nothing on this box or in the index was changed`
+      )
     }
     // Step 1.
     record = { version: 1, startedAt: new Date().toISOString(), nodeId: self.nodeId, label: self.label, dropIdentity, done: [], released: [] }
