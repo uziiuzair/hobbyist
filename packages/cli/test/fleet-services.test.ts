@@ -335,7 +335,10 @@ test('etcd.env: several members, an IPv6 mesh address, a learner joining an exis
   // The same values through sh, as the plist reads them.
   const shell = execFileSync('/bin/sh', ['-c', 'set -a; . "$0"; printf %s "$ETCD_INITIAL_CLUSTER"', writeTemp(text)], { encoding: 'utf8' })
   assert.equal(shell, vars.ETCD_INITIAL_CLUSTER)
-  assert.throws(() => renderEtcdEnv({ name: "it's", meshIp: '100.64.0.2', dataDir: '/d', clusterState: 'new', initialCluster: [], clusterToken: 't', serverCert: '', serverKey: '', peerCert: '', peerKey: '', fleetCa: '', peerCa: '', peerCrl: '' }), /quote/)
+  const odd = { name: 'n', meshIp: '100.64.0.2', dataDir: '/d', clusterState: 'new' as const, initialCluster: [], clusterToken: 't', serverCert: '', serverKey: '', peerCert: '', peerKey: '', fleetCa: '', peerCa: '', peerCrl: '' }
+  assert.throws(() => renderEtcdEnv({ ...odd, dataDir: "/it's" }), /quote/)
+  // A member name is held to plain characters before that (review M4).
+  assert.throws(() => renderEtcdEnv({ ...odd, name: "it's" }), /not one I put in a cluster list/)
 })
 
 function writeTemp(text: string): string {
