@@ -312,7 +312,20 @@ export interface FleetListenerOptions {
   document: () => Promise<VerifiedFleetDocument>
   selfId: string
   routes?: readonly FleetRouteDef[]
+  // How long a connection may say nothing, and how many are held at once
+  // (the review of 2026-12-24, M3). Defaults: IDLE_MS, MAX_CONNECTIONS.
+  idleMs?: number
+  maxConnections?: number
 }
+
+// Anything on the mesh can open a connection to this port, a container on a
+// member's box included, and before these two limits could hold as many as
+// it liked for as long as it liked, each costing the daemon three
+// descriptors. Idle: longer than the longest wait a caller of this listener
+// allows (60 seconds, voters.ts callNode). At once: a fleet has a handful of
+// members, each making one call at a time.
+export const IDLE_MS = 120_000
+export const MAX_CONNECTIONS = 256
 
 // What the outer TCP connection knows and the inner TLS server cannot: the
 // caller's address on the mesh.
@@ -473,8 +486,13 @@ export async function startFleetListener(opts: FleetListenerOptions): Promise<Fl
   const outer = net.createServer((socket) => {
     socket.on('error', () => {})
     track(socket)
+    // Nothing sent or received for the idle time, the handshake included:
+    // dropped, and the inner connections with it.
+    socket.setTimeout(opts.idleMs ?? IDLE_MS, () => socket.destroy())
     terminator.relay(socket, { remoteAddress: socket.remoteAddress ?? null })
   })
+  // node:net closes a connection past this at once.
+  outer.maxConnections = opts.maxConnections ?? MAX_CONNECTIONS
   try {
     await new Promise<void>((resolve, reject) => {
       outer.once('error', reject)

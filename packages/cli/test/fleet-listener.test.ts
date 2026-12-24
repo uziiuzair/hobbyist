@@ -24,7 +24,7 @@ import { caFiles } from '../src/daemon/fleet/ca-store.js'
 import { certificateToPem, createCa, generateLeafKeys, issueCertificate, parseCertificate, privateKeyToPem } from '../src/daemon/fleet/ca.js'
 import { certificateFingerprint, readLocalFleetDocument, type FleetDocument } from '../src/daemon/fleet/document.js'
 import { fleetLayout } from '../src/daemon/fleet/etcd-config.js'
-import { identifyCaller, rewriteRequestHead, startFleetListenerManager, type FleetListenerManager } from '../src/daemon/fleet/listener.js'
+import { identifyCaller, rewriteRequestHead, startFleetListener, startFleetListenerManager, type FleetListenerManager } from '../src/daemon/fleet/listener.js'
 import { isDueForRenewal, renewAuthorityCertificates } from '../src/daemon/fleet/renewal.js'
 import { fakeFleet, type FakeFleet } from './fleet-fakes.js'
 import { buildContext, withSocketDaemon } from './identity-helpers.js'
@@ -404,4 +404,50 @@ test('rewriteRequestHead: the token and connection: close go in, the client\'s o
   const out = rewriteRequestHead(head, 'tok')
   assert.equal(out?.toString('latin1'), 'POST /v1/fleet/join HTTP/1.1\r\nx-hobby-fleet-connection: tok\r\nconnection: close\r\nHost: 100.64.0.1:7438\r\nContent-Length: 2\r\n\r\n')
   assert.equal(rewriteRequestHead(Buffer.from('GET / HTTP/1.1\r\nA: b\r\n x-hobby-fleet-connection: c', 'latin1'), 'tok'), null)
+})
+
+// The review of 2026-12-24, M3.
+test('the listener drops a connection that says nothing, and takes no more than its limit at once', async () => {
+  await withAuthority(async (ctx) => {
+    const layout = fleetLayout(ctx.paths.fleetDir)
+    const cert = certPaths(layout, 'listener')
+    const document = await readLocalFleetDocument(layout.document, { fleetCa: fleetCaPem(ctx), fleetId: JSON.parse(readFileSync(layout.authorityRecord, 'utf8')).fleetId })
+    assert.ok(document)
+    const listener = await startFleetListener({
+      host: '127.0.0.1',
+      port: 0,
+      certFile: cert.cert,
+      keyFile: cert.key,
+      caFile: caFiles(ctx.paths.fleetCaDir, 'fleet').certificate,
+      document: async () => document,
+      selfId: 'authority',
+      idleMs: 150,
+      maxConnections: 2,
+    })
+    try {
+      const dial = (): Promise<{ socket: net.Socket; closedAfter: Promise<number> }> =>
+        new Promise((resolve, reject) => {
+          const started = Date.now()
+          const socket = net.connect({ host: '127.0.0.1', port: listener.port })
+          socket.on('error', () => {})
+          const closedAfter = new Promise<number>((done) => socket.once('close', () => done(Date.now() - started)))
+          socket.once('connect', () => resolve({ socket, closedAfter }))
+          socket.once('error', reject)
+        })
+      // Two idle connections are held, and a third is turned away at once.
+      const a = await dial()
+      const b = await dial()
+      const c = await dial()
+      const first = await Promise.race([c.closedAfter.then(() => 'the third'), a.closedAfter.then(() => 'the first')])
+      assert.equal(first, 'the third')
+      // The idle ones are dropped when the idle time is up, not held for good.
+      const waited = await Promise.race([Promise.all([a.closedAfter, b.closedAfter]), new Promise<null>((r) => setTimeout(() => r(null), 3000))])
+      assert.ok(waited !== null, 'the idle connections were closed')
+      // And a real caller is still answered.
+      const ok = await call(ctx, `https://127.0.0.1:${listener.port}`, files(ctx, 'node-client'))
+      assert.equal(ok.status, 200)
+    } finally {
+      await listener.close()
+    }
+  })
 })
