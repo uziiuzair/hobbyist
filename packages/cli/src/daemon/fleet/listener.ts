@@ -563,7 +563,12 @@ export function startFleetListenerManager(ctx: DaemonContext, opts: { port?: num
     }
     // S5: a fleet document this authority signed and etcd never got.
     try {
-      if ((await convergeFleetDocument(ctx.fleetSystem ?? defaultFleetSystem(), ctx.paths)) === 'written') console.error("fleet: wrote the fleet document to the index, which was behind this authority's own copy")
+      const converged = await convergeFleetDocument(ctx.fleetSystem ?? defaultFleetSystem(), ctx.paths)
+      if (converged === 'written') console.error("fleet: wrote the fleet document to the index, which was behind this authority's own copy")
+      // Never written over: only this authority signs documents, so a newer
+      // one in the index means this box's fleet folder was put back from an
+      // older copy.
+      if (converged === 'index-newer') console.error("fleet: the index holds a newer fleet document than this authority's own copy, and I leave it as it is. Was this box's fleet folder restored from an older backup?")
     } catch (err) {
       console.error(`fleet: the index does not have the newest fleet document yet, and I try again in a minute: ${err instanceof Error ? err.message : String(err)}`)
     }
