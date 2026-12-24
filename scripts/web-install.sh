@@ -81,6 +81,15 @@ command -v git >/dev/null 2>&1 || die "git is not installed." \
 # this minute: main moves with every merge, and this install ends up running
 # as root on somebody's box. HOBBY_REPO_REF=main still asks for main by name.
 # A repository with no release tags (a fork, a local mirror) falls back to it.
+#
+# An existing install that follows a branch keeps following it. Without this,
+# a box installed from main and updated by running this script again was
+# moved back to the last release, below a store its newer code had already
+# migrated. `hobby update` and a tag install both leave the checkout on no
+# branch at all, so being on one means somebody asked for it by name.
+if [ -z "$REPO_REF" ] && [ -d "$SRC_DIR/.git" ]; then
+  REPO_REF="$(git -C "$SRC_DIR" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+fi
 if [ -z "$REPO_REF" ]; then
   REPO_REF="$(git -c versionsort.suffix=- ls-remote --tags --refs --sort=v:refname "$REPO_URL" 'v*' 2>/dev/null \
     | tail -n 1 | sed 's|.*refs/tags/||')" || REPO_REF=""
@@ -114,12 +123,18 @@ if [ -d "$SRC_DIR/.git" ]; then
   # "ambiguous argument 'origin/v0.1.0'" (issue #135). Fetch tags too, then
   # reset to the tag if that is what the ref names.
   git -C "$SRC_DIR" fetch --quiet --tags origin "$REPO_REF" || die "could not fetch from $REPO_URL."
+  #
+  # A tag leaves the checkout on no branch and a branch leaves it on that
+  # branch, which is what the check above reads on the next run. A plain
+  # `reset --hard` to a tag kept the old branch name pointing at it, so an
+  # install pinned to a release looked like one following main. --force
+  # discards local edits to tracked files, as the reset did.
   if git -C "$SRC_DIR" rev-parse --quiet --verify "refs/tags/$REPO_REF^{commit}" >/dev/null 2>&1; then
-    TARGET="refs/tags/$REPO_REF"
+    git -C "$SRC_DIR" -c advice.detachedHead=false checkout --quiet --force --detach "refs/tags/$REPO_REF" \
+      || die "could not update $SRC_DIR."
   else
-    TARGET="origin/$REPO_REF"
+    git -C "$SRC_DIR" checkout --quiet --force -B "$REPO_REF" "origin/$REPO_REF" || die "could not update $SRC_DIR."
   fi
-  git -C "$SRC_DIR" -c advice.detachedHead=false reset --quiet --hard "$TARGET" || die "could not update $SRC_DIR."
 else
   [ -e "$SRC_DIR" ] && die "$SRC_DIR exists and is not a git checkout." \
     "Move it aside, or set HOBBY_SRC_DIR to install somewhere else."
