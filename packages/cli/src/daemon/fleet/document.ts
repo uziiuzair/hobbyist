@@ -298,14 +298,32 @@ export async function readLocalFleetDocument(path: string, opts: { fleetCa: X509
 // Keeps `jwt` as this node's document if it verifies and is newer than the
 // one held. Returns the verdict either way, so a caller can say why one was
 // ignored.
-export async function keepFleetDocument(path: string, jwt: string, opts: { fleetCa: X509 | string; fleetId: string }): Promise<FleetDocumentVerdict> {
-  const current = await readLocalFleetDocument(path, opts)
-  const verdict = await verifyFleetDocument(jwt, { ...opts, current: current?.document ?? null })
-  if (verdict.accepted) {
-    const stored: StoredDocument = { jwt, document: verdict.verified.document }
-    writeFileAtomic(path, `${JSON.stringify(stored, null, 2)}\n`, 0o600)
+//
+// One at a time for each file (the review of 2026-12-24, M1): the read, the
+// check and the write have awaits between them, and two documents arriving
+// together (two pushes, or a push and a read of the index) could both pass
+// "newer than the one held" and the older be written last. One daemon holds
+// a box's fleet folder (single-instance.ts), so a queue in this process is
+// the whole of it.
+const keeping = new Map<string, Promise<unknown>>()
+
+export function keepFleetDocument(path: string, jwt: string, opts: { fleetCa: X509 | string; fleetId: string }): Promise<FleetDocumentVerdict> {
+  const keep = async (): Promise<FleetDocumentVerdict> => {
+    const current = await readLocalFleetDocument(path, opts)
+    const verdict = await verifyFleetDocument(jwt, { ...opts, current: current?.document ?? null })
+    if (verdict.accepted) {
+      const stored: StoredDocument = { jwt, document: verdict.verified.document }
+      writeFileAtomic(path, `${JSON.stringify(stored, null, 2)}\n`, 0o600)
+    }
+    return verdict
   }
-  return verdict
+  const next = (keeping.get(path) ?? Promise.resolve()).then(keep, keep)
+  const settled = next.catch(() => {})
+  keeping.set(path, settled)
+  void settled.then(() => {
+    if (keeping.get(path) === settled) keeping.delete(path)
+  })
+  return next
 }
 
 // The next document: `change` applied to a copy of `current`, with the epoch
