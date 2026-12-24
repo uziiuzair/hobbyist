@@ -276,8 +276,16 @@ function normalizeAddress(address: string | null): string | null {
   return address.startsWith('::ffff:') ? address.slice('::ffff:'.length) : address
 }
 
+// The mark on an answer that says "this invite will never work": the one
+// thing that lets the joining node undo what it has done (join.ts
+// undoRefusedJoin). Every other failure, from this file or from anything
+// between the two boxes, carries no mark, and the node keeps its state for
+// `--resume` (the review of 2026-12-24, S8).
+export const INVITE_REFUSED = 'invite'
+
+// A refusal of the invite itself.
 function refusal(status: number, code: string, message: string, reasons?: string[], hint?: string): RouteResult {
-  return { status, body: { error: { code, message, ...(reasons !== undefined ? { reasons } : {}), ...(hint !== undefined ? { hint } : {}) } } }
+  return { status, body: { error: { code, message, refused: INVITE_REFUSED, ...(reasons !== undefined ? { reasons } : {}), ...(hint !== undefined ? { hint } : {}) } } }
 }
 
 async function currentDocument(paths: Paths, fleetId: string): Promise<VerifiedFleetDocument> {
@@ -454,7 +462,8 @@ export async function confirmJoin(ctx: DaemonContext, nodeId: string, now: Date 
   return withInviteLock(async () => {
     const invites = readInvites(ctx.paths)
     const invite = invites.find((i) => i.claim?.nodeId === nodeId)
-    if (invite === undefined) return refusal(404, 'not_found', `no invite was claimed by ${nodeId}`)
+    // Not a refusal of an invite: the confirmation of a join that is done.
+    if (invite === undefined) return { status: 404, body: { error: { code: 'not_found', message: `no invite was claimed by ${nodeId}` } } }
     if (invite.state === 'claimed') {
       invite.state = 'joined'
       invite.joinedAt = now.toISOString()

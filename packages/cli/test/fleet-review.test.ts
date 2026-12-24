@@ -421,3 +421,68 @@ test('S7: an etcd.env from before auto-compaction is moved over at daemon start,
     }
   })
 })
+
+// --- S8: only a typed "invite refused" answer undoes a join ------------------------------
+
+// A node about to join, with its calls to the authority passing through
+// `answer` first: a result from it is what the authority "said".
+async function joiningNode(f: Fleet, ip: string, answer: (path: string) => { status: number; body: unknown } | null): Promise<{ ctx: DaemonContext; fake: FakeFleet; token: string }> {
+  const { token } = await createInvite(f.ctx, {})
+  const fake = fakeFleet({ meshIp: ip, meshOf: f.fake, clusterOf: f.fake })
+  fake.state.installed.delete('headscale')
+  wireNode(f, fake)
+  const real = fake.system.fleetHttp
+  fake.system.fleetHttp = async (req) => answer(req.path) ?? real(req)
+  const ctx = buildContext(mkdtempSync(join(tmpdir(), 'hb-s8-')))
+  ctx.fleetSystem = fake.system
+  return { ctx, fake, token }
+}
+
+for (const [what, said] of [
+  ['a 400 from a request the authority could not read', { status: 400, body: { error: { code: 'usage', message: 'the join request has no label' } } }],
+  ['a 403 from the listener before the join endpoint ran', { status: 403, body: { error: { code: 'forbidden', message: 'this certificate is not a member\'s' } } }],
+  ['a 409 from an authority whose own fleet file is damaged', { status: 409, body: { error: { code: 'conflict', message: 'the fleet file invites.json on this box is damaged' } } }],
+  ['a 404 from a daemon older than the join endpoint', { status: 404, body: { error: { code: 'not_found', message: 'no such fleet route' } } }],
+  ['a 409 with no body from something in between', { status: 409, body: null }],
+] as const) {
+  test(`S8: ${what} leaves the join for --resume, and the resume finishes it`, async () => {
+    await withFleet(async (f) => {
+      let broken = true
+      const node = await joiningNode(f, '100.64.0.2', (path) => (broken && path === '/v1/fleet/join' ? said : null))
+      const err = (await joinFleet(node.ctx, { token: node.token, label: 'box-b' }).then(
+        () => null,
+        (e: unknown) => e
+      )) as HobbyError | null
+      assert.ok(err instanceof HobbyError)
+      assert.match(err.message, /fleet join stopped at claim/)
+      assert.match(err.hint ?? '', /hobby fleet join --resume/)
+      assert.equal(node.fake.events.includes('tailscale.logout'), false, 'the box stays on the mesh')
+      const layout = fleetLayout(node.ctx.paths.fleetDir)
+      assert.ok(fs.existsSync(layout.join), 'the join record is kept')
+      assert.ok(fs.existsSync(certPaths(layout, 'node-client').key), 'and the keys it made')
+      broken = false
+      const joined = await joinFleet(node.ctx, { resume: true })
+      assert.equal(joined.fleetDocument.epoch, 2)
+    })
+  })
+}
+
+test('S8: the authority marks each of its invite refusals, and only those; the marked one undoes the join', async () => {
+  await withFleet(async (f) => {
+    await join_(f, 'box-b', '100.64.0.2')
+    // A label a member has: refused by the join endpoint itself.
+    const node = await joiningNode(f, '100.64.0.3', () => null)
+    let seen: unknown = null
+    const real = node.fake.system.fleetHttp
+    node.fake.system.fleetHttp = async (req) => {
+      const res = await real(req)
+      if (req.path === '/v1/fleet/join') seen = res.body
+      return res
+    }
+    await assert.rejects(joinFleet(node.ctx, { token: node.token, label: 'box-b' }), /fleet join refused: the authority refused this join: the label box-b is used by a member already/)
+    assert.equal((seen as { error: { refused?: string } }).error.refused, 'invite')
+    assert.ok(node.fake.events.includes('tailscale.logout'))
+    assert.equal(fs.existsSync(node.ctx.paths.fleetDir), false)
+
+  })
+})

@@ -63,7 +63,7 @@ import { certificateFingerprint, keepFleetDocument, readLocalFleetDocument } fro
 import { fleetLayout, type FleetLayout } from './etcd-config.js'
 import type { FleetHttpResponse } from './fleet-client.js'
 import { readMeshIp, waitFor } from './init.js'
-import { labelProblem, type JoinAnswer } from './invites.js'
+import { INVITE_REFUSED, labelProblem, type JoinAnswer } from './invites.js'
 import { redactSecrets } from '../tailnet.js'
 import { defaultFleetSystem, type FleetSystem } from './system.js'
 import { decodeJoinToken, type JoinToken } from './token.js'
@@ -390,11 +390,23 @@ async function runJoin(ctx: DaemonContext, system: FleetSystem, input: FleetJoin
         assertionKey: null,
       },
     })
-    if (response.status >= 400 && response.status < 500) {
+    // Only the authority's own, marked "this invite is refused" undoes the
+    // join (the review of 2026-12-24, S8). Any other answer that is not a
+    // 200, a 4xx included, says nothing about the invite: a request this
+    // version got wrong, a listener that did not know the caller, an
+    // authority with a damaged file. The state stays for `--resume`.
+    if (isInviteRefusal(response)) {
       await undoRefusedJoin(system, paths)
       throw new JoinRefused(refusedError(response))
     }
-    if (response.status !== 200) throw new HobbyError('runtime_unavailable', `the authority could not finish the join: ${errorMessage(response)}`)
+    if (response.status >= 500) throw new HobbyError('runtime_unavailable', `the authority could not finish the join: ${errorMessage(response)}`)
+    if (response.status !== 200) {
+      throw new HobbyError(
+        'runtime_unavailable',
+        `the authority did not take the join (status ${response.status}): ${errorMessage(response)}`,
+        'nothing on this box was undone. `hobby fleet status` on the authority says whether it is well'
+      )
+    }
     const answer = response.body as JoinAnswer
     await acceptAnswer(layout, token, current, meshIp, requests, answer)
     current.nodeId = answer.nodeId
@@ -453,6 +465,13 @@ class JoinRefused extends Error {
 function errorMessage(response: FleetHttpResponse): string {
   const body = response.body as { error?: { message?: unknown } } | null
   return typeof body?.error?.message === 'string' ? body.error.message : `status ${response.status}`
+}
+
+// `error.refused: "invite"` on a 4xx, which invites.ts refusal() alone writes.
+function isInviteRefusal(response: FleetHttpResponse): boolean {
+  if (response.status < 400 || response.status >= 500) return false
+  const body = response.body as { error?: { refused?: unknown } } | null
+  return typeof body === 'object' && body !== null && typeof body.error === 'object' && body.error !== null && body.error.refused === INVITE_REFUSED
 }
 
 function refusedError(response: FleetHttpResponse): HobbyError {
