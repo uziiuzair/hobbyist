@@ -389,8 +389,10 @@ the last finished step.
    `tailscale up --login-server` would move the box off it and could cut the
    operator's own remote access. `--replace-tailnet` runs `tailscale logout`
    first and goes on.
-2. Runs `tailscale up --login-server https://<dns name> --authkey <key>
-   --hostname <label> --accept-dns=false --accept-routes=false`. Whether
+2. Runs `tailscale up --login-server https://<dns name>
+   --auth-key=file:<path> --hostname <label> --accept-dns=false
+   --accept-routes=false`, the key in a 0600 file that is removed when the
+   command ends, never an argument (item 53). Whether
    the step worked is decided by `tailscale status --json` reporting
    `BackendState: Running`, polled for up to 30 seconds, never by the exit
    code of `tailscale up`: in the local F0 run it once exited non-zero with a
@@ -813,7 +815,7 @@ the project records: for each name, the `ready` record with the lowest etcd
 create revision, on a node in the fleet document, wins. It prints every
 change before making it and asks for confirmation. This is the way out of
 any name conflict, including a name squatted or redirected by a compromised
-node.
+node. It is not a way out of a redirect that shows no conflict (item 55).
 
 ## F5. Acting on another node
 
@@ -1288,12 +1290,17 @@ format and index layout. Each node publishes the protocols it supports in its
   nothing it could not learn from the fleet document. It cannot claim
   another node's project, change membership, or gain a credential.
 - **A compromised voter** can additionally corrupt or freeze the index: any
-  project record, any name. That is a denial, not access. It cannot
-  redirect a project to itself on a node that has seen the real owner,
-  because owners are remembered per node (F4, "Finding a project's
-  owner"). A node that never saw the project, such as one that joined
-  meanwhile, could be redirected, and would send it a person's request,
-  body included, until the conflict is reported. It cannot forge the
+  project record, any name. That is a denial, not access, with one
+  exception that is open (item 55, corrected on 2026-12-24). Owners are
+  remembered per node by project id (F4, "Finding a project's owner"), so
+  a voter cannot take over a project under the id a node has seen: that
+  shows as a conflict. It can remove the owner's record and put the
+  project's name under a new id on itself, and then every node, the ones
+  that saw the real owner included, reads the name as the voter's, with no
+  conflict reported and nothing for `hobby fleet names repair` to change.
+  Today that misleads `hobby projects` and `hobby connect`, which name the
+  node; once F5 forwards requests it would send the voter a person's
+  request, body included. It cannot forge the
   fleet document, so it cannot add or un-revoke a node, mint certificates or
   impersonate the identity node.
 - **A compromised identity node controls the fleet.** It decides every
@@ -1801,6 +1808,159 @@ stay.
     now waits for the first to catch up before it adds the second
     (`voters.ts` `caughtUp`). They are still promoted back to back, so the
     two-voter window is the same.
+
+### After the F1 to F4 review, 2026-12-24
+
+An independent review of F1 to F4 (PR #236) found the following, and each
+was reproduced with a failing test before it was changed
+(`packages/cli/test/fleet-review.test.ts` unless another file is named). As
+above, each item says what changes; the accepted decisions stay.
+
+53. **The pre-auth key is never an argument or in an error.** F1 step 4 and
+    F2 step 2 ran `tailscale up --authkey <key>`, which put the key in the
+    process list and, when the command failed, in the error the CLI
+    printed. `tailnet.ts` `runTailscaleUp` now writes the key to a 0600
+    file in a new 0700 directory, passes `--auth-key=file:<path>` (the
+    pinned 1.104.7 reads it, checked with `tailscale up --help`), and
+    removes the directory when the command ends. A failed tailscale command
+    is described from its stderr and exit code, never from the command
+    line (`commandFailure`), and every error out of `join.ts` `joinFleet`
+    and the mesh step of `init.ts` `initFleet` goes through `redactSecrets`
+    with the key and the invite secret. Once a joining box is on the mesh
+    the spent key is blanked in `fleet/join.json`; the secret stays until
+    the confirmation, as F2 step 6 needs.
+54. **Who is calling the fleet listener is tied to the connection, not to a
+    port number.** The listener's inner HTTP server sits behind the proxy's
+    TLS terminator on loopback, and knew a caller by the remote port of
+    the plaintext hop. On Linux every 127.x.y.z is local, so a local
+    process that connected from another loopback address with a live
+    caller's port number was taken for that caller. `listener.ts`
+    `startFleetListener` now makes 32 random bytes for each verified
+    connection and writes them into the request's head itself
+    (`rewriteRequestHead`, which drops any such header the client sent and
+    sets `connection: close`, so one connection carries one request); a
+    request without a live token is nobody. `packages/proxy/src/tls.ts`
+    `startTlsTerminator` keys its contexts by address and port
+    (`endKey`), which leaves the Postgres path as strict as it was and
+    closes the same gap there. `packages/proxy/src/serverless.ts` keeps a
+    port-only lookup for its own relay and was not in this review.
+55. **Security overclaimed what a compromised voter cannot do.** The text
+    said a voter "cannot redirect a project to itself on a node that has
+    seen the real owner". The memory is keyed by project id
+    (`index-view.ts` `memoryOf`, `ownerOf`), so a name moved to a new
+    project id on the voter is compared with nothing. Security and
+    "Repairing names" now say so. The behaviour is not changed: the
+    proposal, that the authority countersigns project records, is with the
+    owner. `packages/cli/test/fleet-index-view.test.ts` holds the test
+    that must pass once it is decided, skipped with that reason.
+56. **A damaged fleet file never stops the daemon.** An empty or
+    half-written `fleet.json` or `join.json` made `server.ts`
+    `startDaemon` throw, so a box could not serve its own projects.
+    `ca-store.ts` `readFleetJson` now turns unreadable JSON, or JSON of
+    the wrong shape, into a `FleetStateFault`; the daemon starts, the
+    fleet part stays off, `hobby fleet status` says which file and exits
+    1 (`status.ts` `fleetFault`, a `fault` field in `--json`), and
+    `GET /v1/health` answers `degraded` with `fleet: "fault"`. Making and
+    deleting projects on that box are refused with the same reason until
+    the file is put back, since the index cannot be asked.
+    `writeFileAtomic` now syncs the file before the rename and the
+    directory after, so a power cut leaves the old file or the new one.
+57. **The fleet document always reaches etcd.** A document the authority
+    signed and saved, whose write to `/hobby/v1/fleet` failed, was never
+    sent again: a resumed join or the next promotion found "nothing to
+    change". `authority.ts` `convergeFleetDocument` writes the local
+    document when etcd's is missing or older and is run by the minute
+    sweep (`listener.ts`), and `updateFleetDocument` does the same when a
+    change turns out to be made already. etcd holding a newer one than the
+    authority is logged and left alone.
+58. **The recovery key is in use only once it was written or shown.** Init
+    marked its recovery-key step done before the CLI had printed the key,
+    so an interrupted `hobby fleet init` left an authority whose exports
+    nothing could open, with no way to make another key. With
+    `--recovery-key-out` the CLI writes and syncs the file before it asks
+    the daemon (`commands.ts` `cmdFleetInit`, `writeSynced`). Without it,
+    the first call leaves the key pending (`pendingRecoveryRecipient` in
+    `fleet.json`), the CLI prints it, and a second call with
+    `recoveryKeyShown: true` puts it in use; a run that stopped in
+    between makes a new pair the next time. `POST /v1/fleet/init` takes
+    `recoveryKeyShown`, and a caller that leaves it out gets the pending
+    answer.
+59. **`hobby fleet authority recovery-key [--out <file>] [--json]`**, new,
+    since the spec had no way to replace a recovery key that was lost or
+    seen by someone else. It makes a new pair in the CLI, and
+    `POST /v1/fleet/authority/recovery-key`, socket-only
+    (`authority.ts` `replaceRecoveryRecipient`), changes
+    `recoveryRecipient`. Exports made from then on open with the new key
+    only; older exports still open with the old key, so they are to be
+    made again and the old copies destroyed if the old key leaked. With
+    `--out` the file is written before the daemon is asked. Without it the
+    key is printed after, and a run cut short there is repaired by running
+    the command again. No MCP tool, like the other verbs that hand out a
+    secret.
+60. **etcd compacts itself, and the authority clears a full index.** etcd
+    ran with a 256 MiB quota and no compaction, so history only grew, and
+    one member rewriting one key could fill the backend, after which etcd
+    raises NOSPACE and the whole cluster refuses writes until someone
+    disarms it by hand (`scripts/fleet-f0/47-etcd-nospace.sh`, against
+    v3.6.17: 153 writes of 100 kB to one key filled a 16 MiB quota).
+    `etcd-config.ts` `renderEtcdEnv` now sets
+    `ETCD_AUTO_COMPACTION_MODE=revision` and
+    `ETCD_AUTO_COMPACTION_RETENTION=1000`. By revision and not by time
+    because nothing in the fleet reads an old revision, and a count bounds
+    what is kept whatever the write rate, where an hour of history is as
+    large as the hour was busy; etcd runs it every five minutes. An
+    existing fleet's `etcd.env` gets the two lines and one restart of etcd
+    at daemon start, on the authority (`etcd-member.ts`
+    `migrateAuthorityEtcd`) and on each data voter (`migrateVoterEtcd`).
+    Every minute the authority reads the alarms and each member's backend
+    size (`index-space.ts` `tendIndexSpace`), and when NOSPACE is raised or
+    a file is past half the quota it compacts to the current revision,
+    defragments each member in turn with the leader last, and disarms
+    NOSPACE if every member is then under 80% of the quota. It holds back
+    during a voter change, while a learner is joining, and unless every
+    member answers; a CORRUPT alarm is reported and never disarmed.
+    `hobby fleet status` prints the alarms (`etcd.alarms` in `--json`).
+    This bounds the denial to a minute or so at a time. It does not remove
+    the member that causes it: that is F6.
+61. **Only a marked refusal undoes a join.** Any 4xx from the authority
+    made the joining box log out of the mesh and delete `fleet/`, so a
+    malformed request, a listener that did not know the caller or an
+    authority with a damaged file cost the operator a spent invite. The
+    authority now marks the answers that mean "this invite will never
+    work" with `error.refused: "invite"` (`invites.ts` `refusal`: no such
+    invite, used already, refused before, refused now), and `join.ts`
+    `isInviteRefusal` undoes the join on that mark alone. Everything else
+    stops at the claim step with the state kept for `--resume`. A box
+    running this code against an authority from before it keeps its state
+    after a real refusal too, and says so; `hobby fleet join` with a new
+    invite then needs `fleet/` removed by hand.
+62. **Smaller changes from the same review.**
+    `document.ts` `keepFleetDocument` keeps one document at a time for a
+    file, so the older of two that arrive together is never written last.
+    The listeners key their copy of the document by inode, size and
+    modification time (`ca-store.ts` `fileStamp`). The listener drops a
+    connection idle for 120 s and holds at most 256 (`listener.ts`
+    `IDLE_MS`, `MAX_CONNECTIONS`). An etcd member name that could not
+    stand in `ETCD_INITIAL_CLUSTER` is refused by `renderEtcdEnv`, and
+    `voters.ts` `clusterFrom` lists such a member under its node id; that
+    substitution rests on etcd matching the list by peer URL and has been
+    run against fakes only. `voter-node.ts` `nodeMeshPaths` pings IP
+    addresses only, at most 64. `etcd-member.ts` `installPeerCrl` refuses a
+    list with a lower CRL number than the one held. `index-node.ts`
+    `confirm` keeps a project whose work outlived its reservation when
+    reconcile registered it meanwhile. `index-view.ts` `buildView` does
+    not read a name or id with a control character in it, so none reaches
+    a terminal. `invites.ts` `requestKey` refuses a signing request whose
+    key is not P-256 before the invite is claimed.
+63. **Left as they are, from the same review.** A demoted voter's etcd
+    server certificate is not revoked: clients check the fleet CA and the
+    shared name and read no revocation list, so this needs F6's
+    revocation, and the certificate is of no use without also receiving
+    traffic for a voter's mesh address. `fleet_owners` grows with every
+    owner a member invents; it is pruned with removal, F6. etcd and the
+    authority's daemon run as root with no sandboxing in their units
+    (`service-files.ts`): hardening the units needs a run on a real
+    systemd, which Docker does not give.
 
 ## Open questions
 

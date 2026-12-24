@@ -120,6 +120,30 @@
   2026-12-23), with real daemons, mesh and etcd and, there being no Docker
   inside, projects that hold a queue and no Postgres.
 
+- **After the review** (2026-12-24): an independent review of F1 to F4, each
+  finding reproduced by a failing test first
+  (`packages/cli/test/fleet-review.test.ts`). The pre-auth key goes to
+  `tailscale up` as `--auth-key=file:<path>` and no error carries it
+  (`tailnet.ts` `runTailscaleUp`, `redactSecrets`). The fleet listener knows
+  its caller by a random token it writes into each request itself, not by a
+  loopback port (`listener.ts` `rewriteRequestHead`). A damaged fleet file
+  leaves the daemon running with the fleet part off and the fault in
+  `hobby fleet status` and `/v1/health` (`ca-store.ts` `readFleetJson`,
+  `status.ts` `fleetFault`), and `writeFileAtomic` syncs the file and its
+  directory. The minute sweep writes the fleet document to etcd again when
+  etcd is behind (`authority.ts` `convergeFleetDocument`). Init puts the
+  recovery key in use only once the CLI has written or shown it, and
+  `hobby fleet authority recovery-key` makes a new one
+  (`replaceRecoveryRecipient`). etcd auto-compacts by revision, an existing
+  `etcd.env` is moved over at daemon start, and the authority compacts,
+  defragments and disarms a full index (`index-space.ts` `tendIndexSpace`).
+  A join is undone only by an answer the authority marked as an invite
+  refusal (`invites.ts` `INVITE_REFUSED`). Still open, by decision: a voter
+  can put a project's name under a new project id on itself with no
+  conflict shown (the skipped test in
+  `packages/cli/test/fleet-index-view.test.ts`), waiting on whether the
+  authority countersigns project records.
+
 Not built: restore and `fetch-export`, the hourly export and its push to
 data nodes, renewal for any node but the authority (`POST
 /v1/fleet/certificates/renew`), a data node's fleet listener beyond F3's
@@ -142,7 +166,8 @@ and checked, the catch-up rule, the node routes, the pushed document, the
 voter verbs, AuthStatus on a learner, the measured window and more) in its
 "Building F3" items, and what building F4 found (the settlement, the paths that
 create, stamping an older node, what a conflict holds back and more) in its
-"Building F4" items.
+"Building F4" items, and what the review of 2026-12-24 changed, left and
+corrected (items 53 to 63) in "After the F1 to F4 review".
 
 ADR 0024
 (`docs/decisions/0024-a-fleet-of-whole-boxes-joined-by-a-mesh-and-a-shared-index.md`)

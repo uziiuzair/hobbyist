@@ -90,8 +90,8 @@ paths:
                   status: { enum: [ok, degraded] }
                   proxy: { enum: [up, recovering, failed] }
                   fleet:
-                    enum: [stamp-mismatch]
-                    description: "Only when this box's data folder does not belong to the fleet node its files say it is (packages/cli/src/daemon/fleet/join.ts `stampState`), which makes `status` `degraded`. `hobby fleet status` has the detail."
+                    enum: [stamp-mismatch, fault]
+                    description: "`stamp-mismatch`: this box's data folder does not belong to the fleet node its files say it is (packages/cli/src/daemon/fleet/join.ts `stampState`). `fault`: one of this box's fleet files cannot be read, so the fleet part is off while its own projects keep running (packages/cli/src/daemon/fleet/status.ts `fleetFault`). Either makes `status` `degraded`. `hobby fleet status` has the detail."
 
   /v1/version:
     get:

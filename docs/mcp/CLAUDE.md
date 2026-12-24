@@ -141,7 +141,8 @@ node and its address with a null string (`packages/mcp/src/tools.ts`
 `listTool`, `newTool`, `connectionStringTool`). This is the Surface table of
 `docs/fleet/specs/2026-11-23-mesh-and-membership-design.md`.
 
-The other fleet verbs (`init`, `invite`, `join`, `authority export`, `voters`,
-`reconcile`, `names repair`) have no tool, on purpose: they hand out secrets,
+The other fleet verbs (`init`, `invite`, `join`, `authority export`,
+`authority recovery-key` (added 2026-12-24), `voters`, `reconcile`,
+`names repair`) have no tool, on purpose: they hand out secrets,
 change who is in the fleet or rewrite who owns a name, and are for a person at
 the box.
