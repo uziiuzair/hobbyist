@@ -241,8 +241,15 @@ bullet of #114 (a manual sleep clearing a wake refusal) is in PR #213's
   sides. The rebuild runs `install.sh` with `HOBBY_INSTALL_QUIET=1`, which
   skips the first-install welcome text.
 - **The web installer handles a tag ref (#135).** `scripts/web-install.sh`
-  fetches tags and resets to `refs/tags/<ref>` when the ref names one, and
+  fetches tags and checks out `refs/tags/<ref>` when the ref names one, and
   clones with `advice.detachedHead=false`.
+- **Running the web installer again keeps a branch install on its branch.**
+  With `HOBBY_REPO_REF` unset, `scripts/web-install.sh` reads the existing
+  checkout: on a branch it follows that branch, on no branch (a tag install,
+  or after `hobby update`) it moves to the latest release tag. A tag is
+  checked out detached and a branch with `checkout -B`, so the next run reads
+  the same thing. Before this, a box installed from `main` was moved back to
+  the last release.
 - **First-run papercuts (#138).** `ensureCreated` (`packages/core/src/docker.ts`)
   pulls a missing image explicitly with a log line and a bounded error;
   `install.sh` checks for curl and mentions psql and the systemd unit;
