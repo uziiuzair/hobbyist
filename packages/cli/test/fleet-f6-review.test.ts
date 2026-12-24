@@ -461,5 +461,97 @@ test('S8: "already out" is read from what the listener says of the certificate, 
   })
 })
 
+// --- S9 ---------------------------------------------------------------------------
+
+const majorityStop = (err: unknown): boolean => err instanceof HobbyError && (/do not hold a majority/.test(err.message) || /hobby fleet recover/.test(err.hint ?? ''))
+
+test('S9: a label that reads like an etcd error does not turn a failed member remove into "no majority"', async () => {
+  await withFleet(async (f) => {
+    await join_(f, 'box-a', '100.64.0.2')
+    const b = await join_(f, 'connection-1', '100.64.0.3')
+    await promoteVoters(f.ctx)
+    const member = f.fake.state.cluster.members.find((m) => m.peerUrl.includes(b.ip))
+    f.fake.failAt.add(`index.removeMember:${member?.id ?? ''}`)
+    const err = await removeNode(f.ctx, 'connection-1').then(
+      () => null,
+      (e: unknown) => e
+    )
+    assert.ok(err instanceof HobbyError)
+    assert.ok(!majorityStop(err), `${err.message} / ${err.hint ?? ''}`)
+    assert.match(err.message, /removing connection-1 failed/)
+  })
+})
+
+test('S9: a member remove that times out while the other voters answer is not "no majority", and nothing says to recover', async () => {
+  await withFleet(async (f) => {
+    await join_(f, 'box-a', '100.64.0.2')
+    await join_(f, 'box-b', '100.64.0.3')
+    await promoteVoters(f.ctx)
+    f.fake.system.timing.membershipRetryMs = 0
+    // What a leader that drops its own removal looks like from outside.
+    const open = f.fake.system.openIndex
+    f.fake.system.openIndex = (conn) => ({
+      ...open(conn),
+      removeMember: async () => {
+        throw new Error('etcdserver: request timed out')
+      },
+    })
+    const err = await removeNode(f.ctx, 'box-b').then(
+      () => null,
+      (e: unknown) => e
+    )
+    assert.ok(err instanceof HobbyError)
+    assert.ok(!majorityStop(err), `${err.message} / ${err.hint ?? ''}`)
+    assert.match(err.message, /request timed out/)
+    assert.match(readRemovals(f.ctx.paths)[0]?.waiting ?? '', /^member: /)
+    f.fake.system.openIndex = open
+    assert.equal((await removeNode(f.ctx, 'box-b')).finished, true)
+  })
+})
+
+test('S9: the authority\'s own etcd being down is said as that, not as "no majority"', async () => {
+  await withFleet(async (f) => {
+    await join_(f, 'box-a', '100.64.0.2')
+    await join_(f, 'box-b', '100.64.0.3')
+    await promoteVoters(f.ctx)
+    f.fake.state.running.delete('etcd')
+    const err = await removeNode(f.ctx, 'box-b').then(
+      () => null,
+      (e: unknown) => e
+    )
+    assert.ok(err instanceof HobbyError)
+    assert.ok(!majorityStop(err), `${err.message} / ${err.hint ?? ''}`)
+    assert.match(err.message, /this authority's own etcd does not answer/)
+    f.fake.state.running.add('etcd')
+    assert.equal((await removeNode(f.ctx, 'box-b')).finished, true)
+  })
+})
+
+test('S9: with the other voters really silent it is "no majority", and the message counts who answered', async () => {
+  await withFleet(async (f) => {
+    const a = await join_(f, 'box-a', '100.64.0.2')
+    await join_(f, 'box-b', '100.64.0.3')
+    await promoteVoters(f.ctx)
+    f.fake.system.timing.membershipRetryMs = 0
+    const member = f.fake.state.cluster.members.find((m) => m.peerUrl.includes(a.ip))
+    assert.ok(member)
+    member.started = false
+    const open = f.fake.system.openIndex
+    f.fake.system.openIndex = (conn) => ({
+      ...open(conn),
+      removeMember: async () => {
+        throw new Error('etcdserver: request timed out')
+      },
+    })
+    const err = await removeNode(f.ctx, 'box-b').then(
+      () => null,
+      (e: unknown) => e
+    )
+    assert.ok(err instanceof HobbyError)
+    assert.ok(majorityStop(err))
+    assert.match(err.message, /1 of the 3 voters answers/)
+    assert.match(err.message, /box-a/)
+  })
+})
 
 void hobby

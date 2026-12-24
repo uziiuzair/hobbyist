@@ -180,7 +180,54 @@ function majorityStop(record: RemovalRecord, why: string): HobbyError {
   )
 }
 
-const NO_MAJORITY = /not enough started members|unhealthy cluster|no leader|UNAVAILABLE|deadline|timed out|connection|refused/i
+// etcd's own refusal of a membership change for want of a quorum
+// (`ErrNotEnoughStartedMembers`, `ErrUnhealthy`), tested on etcd's words
+// alone, never on text that holds a node's label.
+const ETCD_WANTS_QUORUM = /not enough started members|unhealthy cluster/i
+
+// Why the member step could not read or change etcd's members, decided from
+// who answers and not from the words of the failure (the F6 review, S9):
+// every voting member but the node being removed is asked for its status by
+// itself. "No majority", and with it `hobby fleet recover`, is said only
+// when fewer than a majority answer with a leader, or etcd itself refused
+// the change for want of a quorum. This authority's own etcd being down is
+// said as that. Anything else (a leader that drops its own removal until
+// the others elect one ends in a timeout) is passed on as it is, and the
+// sweep tries again.
+async function memberFailure(a: Authority, record: RemovalRecord, document: FleetDocument, members: readonly IndexMember[] | null, raw: string, err: unknown): Promise<unknown> {
+  const labelAt = (ip: string): string => document.members.find((m) => m.meshAddress === ip)?.label ?? ip
+  const ips =
+    members !== null
+      ? members.filter((m) => !m.isLearner).map((m) => /^https:\/\/\[?([^\]]+?)\]?:\d+$/.exec(m.peerUrls[0] ?? '')?.[1] ?? '')
+      : document.members.filter(isVoter).map((m) => m.meshAddress)
+  const silent: string[] = []
+  let own: string | null = null
+  let answered = 0
+  for (const ip of ips) {
+    // Cut off already, by this removal's first step.
+    if (ip === record.meshAddress && record.done.includes('mesh')) continue
+    try {
+      const status = await rootIndex(a, (admin) => admin.status(), ip)
+      if (status.leader === '' || status.leader === '0') throw new Error('it has no leader')
+      answered++
+    } catch (why) {
+      if (ip === a.meshIp) own = reason(why)
+      else silent.push(`${labelAt(ip)} did not (${reason(why)})`)
+    }
+  }
+  if (own !== null) {
+    return new HobbyError(
+      'runtime_unavailable',
+      `${record.done.includes('mesh') ? `${record.label} is off the mesh, and ` : ''}I could not take it out of etcd, because this authority's own etcd does not answer: ${own}`,
+      `nothing in the index was changed. \`journalctl -u hobby-etcd\` on this box says why it is down. Once it is up, run \`hobby fleet remove ${record.label}\` again, or leave it to the next minute's sweep`
+    )
+  }
+  if (answered < Math.floor(ips.length / 2) + 1) {
+    return majorityStop(record, `${answered} of the ${ips.length} voters ${answered === 1 ? 'answers' : 'answer'}${silent.length > 0 ? `: ${silent.join(', ')}` : ''}`)
+  }
+  if (ETCD_WANTS_QUORUM.test(raw)) return majorityStop(record, `etcd refused the change: ${raw}`)
+  return err
+}
 
 // The expiry of a revoked client certificate, which the document keeps the
 // fingerprint until. From the certificate the invite kept, or, for one the
@@ -257,13 +304,14 @@ const STEPS: Record<RemovalStep, (run: Run) => Promise<void>> = {
     }
     state.held = state.held.filter((id) => id !== record.id)
     saveVoterState(a.paths, state)
-    let members
+    const document = (await currentDocument(a)).document
+    let members: IndexMember[]
     try {
       members = await rootIndex(a, (admin) => admin.memberList())
     } catch (err) {
-      throw majorityStop(record, reason(err))
+      const unread = new HobbyError('runtime_unavailable', `I could not read etcd's member list: ${reason(err)}`, '`journalctl -u hobby-etcd` on the voters says why. Nothing in the index was changed, and the next minute\'s sweep tries again')
+      throw await memberFailure(a, record, document, null, reason(err), unread)
     }
-    const document = (await currentDocument(a)).document
     const member = memberFor(members, record.meshAddress)
     // What etcd and the document say now, not what the document said when
     // the removal began: a promotion finished since made it a voter.
@@ -272,11 +320,17 @@ const STEPS: Record<RemovalStep, (run: Run) => Promise<void>> = {
     // stands between the two.
     const extra = await secondVoterOut(a, record, state, document, members)
     const out = async (label: string, id: string): Promise<void> => {
+      // etcd's own words, before `retryMembership` puts the label in front.
+      let raw = ''
       try {
-        await retryMembership(a.system, `removing ${label}`, () => rootIndex(a, (admin) => admin.removeMember(id)))
+        await retryMembership(a.system, `removing ${label}`, () =>
+          rootIndex(a, (admin) => admin.removeMember(id)).catch((err: unknown) => {
+            raw = reason(err)
+            throw err
+          })
+        )
       } catch (err) {
-        if (NO_MAJORITY.test(reason(err))) throw majorityStop(record, reason(err))
-        throw err
+        throw await memberFailure(a, record, document, members, raw, err)
       }
     }
     if (member !== undefined) await out(record.label, member.id)

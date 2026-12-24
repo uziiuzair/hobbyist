@@ -536,12 +536,18 @@ test('removing one of three voters with no one to take its place: the other data
 
 test('no majority: the removal stops after the mesh step, points at hobby fleet recover, and running it again carries on', async () => {
   await withFleet(async (f) => {
-    await join_(f, 'box-a', '100.64.0.2')
+    const a = await join_(f, 'box-a', '100.64.0.2')
     const b = await join_(f, 'box-b', '100.64.0.3')
     await promoteVoters(f.ctx)
     const before = (await authorityDocument(f.ctx)).jwt
-    // The other voters do not answer: the member list cannot be read.
+    // The other voters do not answer: the member list cannot be read, and
+    // box-a's etcd, asked by itself, is silent (the F6 review, S9: "no
+    // majority" is decided by who answers, so the test has to take a voter
+    // away and not only fail the call).
     f.fake.failAt.add('index.memberList')
+    const silent = f.fake.state.cluster.members.find((m) => m.peerUrl.includes(a.ip))
+    assert.ok(silent)
+    silent.started = false
     const stopped = (err: unknown): boolean =>
       err instanceof HobbyError && err.code === 'runtime_unavailable' && /box-b is off the mesh, and I could not take it out of etcd, because the voters that are left do not hold a majority/.test(err.message) && /hobby fleet recover/.test(err.hint ?? '') && /hobby fleet remove box-b` again/.test(err.hint ?? '')
     await assert.rejects(removeNode(f.ctx, b.id), stopped)
@@ -559,6 +565,7 @@ test('no majority: the removal stops after the mesh step, points at hobby fleet 
 
     // etcd refusing the change itself is the same stop.
     f.fake.failAt.delete('index.memberList')
+    silent.started = true
     f.fake.system.timing.membershipRetryMs = 0
     f.fake.state.cluster.unhealthy.remove = 1
     await assert.rejects(removeNode(f.ctx, 'box-b'), stopped)
