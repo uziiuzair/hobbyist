@@ -11,6 +11,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { hostname } from 'node:os'
 import { closeSync, existsSync, fsyncSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from 'node:fs'
 import { generateRecoveryKey, recoveryKeyFile } from '../daemon/fleet/recovery.js'
+import { REMOVED_BY_MESH } from '../daemon/fleet/removed-sign.js'
 import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { basename, dirname, join as joinPath, resolve as resolvePath } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -3760,8 +3761,15 @@ export async function cmdFleetStatus(io: Io, paths: Paths, positionals: string[]
   if (typeof status.removed === 'string') {
     // F6 "removed from fleet": said first, and plainly, since nothing below
     // can be asked of a fleet that no longer knows this box.
-    io.err(`This box was removed from the fleet ${status.fleet?.name ?? ''}: ${status.removed}.`)
-    io.err('Its own projects keep running, as on a single box. `hobby fleet leave --force` makes it one again. To bring it back, the fleet owner runs `hobby fleet forget-projects` for it on the authority, and it joins with a new invite.')
+    if (status.removed === REMOVED_BY_MESH) {
+      // Only the mesh says so, and tailscaled is logged out by other things
+      // than a removal: not a reason to tell anyone to leave unasked.
+      io.err(`This box was removed from the fleet ${status.fleet?.name ?? ''}, or its tailscaled was logged out of the fleet's mesh some other way: ${status.removed}.`)
+      io.err('Its own projects keep running, as on a single box. `tailscale status` here says whether tailscaled is logged out, and `hobby fleet status` on the authority says whether it still lists this box. If it was removed, `hobby fleet leave --force` makes this a single box again; to bring it back, the fleet owner runs `hobby fleet forget-projects` for it on the authority, and it joins with a new invite.')
+    } else {
+      io.err(`This box was removed from the fleet ${status.fleet?.name ?? ''}: ${status.removed}.`)
+      io.err('Its own projects keep running, as on a single box. `hobby fleet leave --force` makes it one again. To bring it back, the fleet owner runs `hobby fleet forget-projects` for it on the authority, and it joins with a new invite.')
+    }
   }
   if (status.leaving !== null && status.leaving !== undefined) io.err('This box began leaving the fleet and has not finished. Run `hobby fleet leave` again to carry on.')
   io.out(`The fleet ${status.fleet?.name ?? ''} (${status.fleet?.host ?? ''}), document epoch ${status.epoch ?? 'unknown'}. This box is ${status.node?.label ?? ''}, ${status.role === 'authority' ? 'the authority' : status.role === 'voter' ? 'a voter' : 'not a voter'}.`)

@@ -624,6 +624,27 @@ test('M4: the authority is asked whether it will take the leave before anything 
   })
 })
 
+// --- M5 ---------------------------------------------------------------------------
+
+test('M5: a logged-out tailscaled is said as "removed, or logged out some other way", with what to check first', async () => {
+  await withFleet(async (f) => {
+    await join_(f, 'box-a', '100.64.0.2')
+    const b = await join_(f, 'box-b', '100.64.0.3')
+    // Logged out by something other than a removal: the authority lists it still.
+    b.fake.state.backend = 'NeedsLogin'
+    const mesh = await on(b, (_api, env) => hobby(['fleet', 'status'], env))
+    assert.match(mesh.err.join('\n'), /This box was removed from the fleet acme, or its tailscaled was logged out of the fleet's mesh some other way/)
+    assert.match(mesh.err.join('\n'), /`hobby fleet status` on the authority says whether it still lists this box/)
+    // Shown the document that no longer lists it, there is no "or".
+    await removeNode(f.ctx, 'box-b')
+    const { acceptPushedDocument } = await import('../src/daemon/fleet/voter-node.js')
+    await acceptPushedDocument(b.ctx.paths, { document: (await authorityDocument(f.ctx)).jwt })
+    const sure = await on(b, (_api, env) => hobby(['fleet', 'status'], env))
+    assert.match(sure.err.join('\n'), /This box was removed from the fleet acme: the fleet document no longer lists this box\./)
+    assert.doesNotMatch(sure.err.join('\n'), /some other way/)
+  })
+})
+
 // --- M6 ---------------------------------------------------------------------------
 
 test('M6: the member step does not take out an etcd member whose address another member holds now', async () => {

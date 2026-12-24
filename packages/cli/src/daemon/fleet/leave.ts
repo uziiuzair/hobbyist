@@ -37,6 +37,7 @@ import { INDEX_PREFIX } from './index-client.js'
 import { fleetSelf, readIndex, withIndex, type FleetSelf } from './index-node.js'
 import { isJoined, noteStuckTailnet, readJoinRecord, tailnetLogin, type JoinRecord } from './join.js'
 import { deleteEntries, keysOf, type LeaveAnswer } from './removal.js'
+import { REMOVED_BY_MESH } from './removed-sign.js'
 import { defaultFleetSystem, type FleetSystem } from './system.js'
 
 export const LEAVE_STEPS = ['release', 'removed'] as const
@@ -409,7 +410,7 @@ export async function removedFromFleet(system: FleetSystem, self: Pick<FleetSelf
   if (self.removed) return 'the fleet document no longer lists this box'
   try {
     const state = (JSON.parse(await system.tailscale.status()) as { BackendState?: unknown }).BackendState
-    if (state === 'NeedsLogin') return "the fleet's mesh no longer knows this box, as after `hobby fleet remove` on the authority"
+    if (state === 'NeedsLogin') return REMOVED_BY_MESH
   } catch {
     // tailscaled is not answering: not known either way.
   }
