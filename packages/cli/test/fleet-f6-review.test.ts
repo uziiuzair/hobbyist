@@ -17,12 +17,14 @@ import type { Api } from '../src/cli/client.js'
 import type { DaemonContext } from '../src/daemon/context.js'
 import { updateFleetDocument } from '../src/daemon/fleet/authority.js'
 import { readPeerRevocationList } from '../src/daemon/fleet/ca-store.js'
-import type { FleetDocument } from '../src/daemon/fleet/document.js'
+import { readLocalFleetDocument, type FleetDocument } from '../src/daemon/fleet/document.js'
 import { fleetLayout } from '../src/daemon/fleet/etcd-config.js'
+import { reconcileIndex, refreshDocumentFromVoters } from '../src/daemon/fleet/index-loop.js'
+import { fleetSelf } from '../src/daemon/fleet/index-node.js'
 import { nameKey, nameValue } from '../src/daemon/fleet/index-view.js'
 import { claimJoin, createInvite, sweepMeshNodes } from '../src/daemon/fleet/invites.js'
 import { joinFleet } from '../src/daemon/fleet/join.js'
-import { leaveFleet } from '../src/daemon/fleet/leave.js'
+import { isLeaving, leaveFleet } from '../src/daemon/fleet/leave.js'
 import { FLEET_ROUTES, authorityRoutes, dispatchFleetCall } from '../src/daemon/fleet/listener.js'
 import { repairNames } from '../src/daemon/fleet/names-repair.js'
 import { finishRemovals, forgetProjects, leaveMember, leaveMeshDue, readRemovals, removeNode, setAfterLeave, type RemovalRecord } from '../src/daemon/fleet/removal.js'
@@ -554,4 +556,32 @@ test('S9: with the other voters really silent it is "no majority", and the messa
   })
 })
 
-void hobby
+// --- M1 ---------------------------------------------------------------------------
+
+test('M1: forget-projects still takes a node off the removed list when the index holds nothing of it any more', async () => {
+  await withFleet(async (f) => {
+    await join_(f, 'box-a', '100.64.0.2')
+    const b = await join_(f, 'box-b', '100.64.0.3')
+    await make(b, 'blog')
+    await removeNode(f.ctx, 'box-b')
+    // Its keys went some other way: a run that stopped between deleting
+    // them and the document, or another node deleting its names.
+    const etcd = f.fake.state.etcd
+    for (const key of [...etcd.kv.keys()]) if (key.includes(b.id) || key === nameKey('blog')) etcd.kv.delete(key)
+    assert.deepEqual((await authorityDocument(f.ctx)).document.removed.map((r) => r.label), ['box-b'])
+    const plan = await forgetProjects(f.ctx, 'box-b')
+    assert.deepEqual([plan.keys, plan.listed], [0, true])
+    // Asked, not waved through as "nothing to do".
+    const unsure = await hobby(['fleet', 'forget-projects', 'box-b'], f.env)
+    assert.equal(unsure.code, 1, unsure.out.join('\n'))
+    assert.match(unsure.out.join('\n'), /The index holds nothing of box-b any more, and the fleet document still lists it as removed/)
+    const yes = await hobby(['fleet', 'forget-projects', 'box-b', '--yes'], f.env)
+    assert.equal(yes.code, 0, yes.err.join('\n'))
+    assert.deepEqual((await authorityDocument(f.ctx)).document.removed, [])
+    // And with nothing listed and nothing held, nothing is asked.
+    const nothing = await hobby(['fleet', 'forget-projects', b.id], f.env)
+    assert.equal(nothing.code, 0)
+    assert.match(nothing.out.join('\n'), /I changed nothing/)
+  })
+})
+

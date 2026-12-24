@@ -732,6 +732,9 @@ export interface ForgetPlan {
   projects: string[]
   names: string[]
   keys: number
+  // The fleet document still lists it as removed, which forgetting ends
+  // even when the index holds nothing of it any more.
+  listed: boolean
 }
 
 export interface ForgetResult extends ForgetPlan {
@@ -758,9 +761,10 @@ function forgettable(document: FleetDocument, ref: string): { id: string; label:
   throw new HobbyError('not_found', `no removed node of this fleet is called ${ref}`, '`hobby fleet status` lists the removed nodes whose projects are still in the index')
 }
 
-function planOf(node: { id: string; label: string }, keys: NodeKeys): ForgetPlan {
+function planOf(node: { id: string; label: string }, keys: NodeKeys, listed: boolean): ForgetPlan {
   return {
     node,
+    listed,
     projects: keys.records.flatMap((r) => recordName(r) ?? []).sort(),
     names: keys.names.map((n) => n.key.slice(NAMES.length)).sort(),
     keys: keys.records.length + keys.names.length + keys.other.length + (keys.live === null ? 0 : 1),
@@ -773,10 +777,11 @@ function planOf(node: { id: string; label: string }, keys: NodeKeys): ForgetPlan
 export async function forgetProjects(ctx: DaemonContext, ref: string, confirmed?: unknown): Promise<ForgetResult> {
   return withVoterLock(async () => {
     const a = authorityOf(ctx)
-    const node = forgettable((await currentDocument(a)).document, ref)
+    const held = (await currentDocument(a)).document
+    const node = forgettable(held, ref)
     return authorityIndex(a, async (admin) => {
       const keys = keysOf((await admin.readPrefix(INDEX_PREFIX)).entries, node.id)
-      const plan = planOf(node, keys)
+      const plan = planOf(node, keys, held.removed.some((r) => r.id === node.id))
       if (confirmed === undefined) return { ...plan, applied: false }
       const seen = confirmed as Partial<ForgetPlan> | null
       if (!isDeepStrictEqual({ projects: seen?.projects, names: seen?.names, keys: seen?.keys, id: seen?.node?.id }, { projects: plan.projects, names: plan.names, keys: plan.keys, id: plan.node.id })) {

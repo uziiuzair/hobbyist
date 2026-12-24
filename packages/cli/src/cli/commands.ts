@@ -3993,11 +3993,16 @@ export async function cmdFleetForgetProjects(io: Io, paths: Paths, positionals: 
   if (node === undefined || extra.length > 0) throw new UsageError('usage: hobby fleet forget-projects <node> [--yes] [--json]')
   const json = flags.json === true
   const plan = await fleetForgetProjectsOverSocket(paths.socketPath, node, {})
-  if (plan.keys === 0 && flags.yes !== true) {
+  // Nothing to delete and nothing to take off the document's removed list.
+  // A node still on that list is forgotten all the same, or it would stay
+  // listed for ever (the F6 review, M1).
+  if (plan.keys === 0 && !plan.listed && flags.yes !== true) {
     io.out(json ? JSON.stringify(plan) : `The index holds nothing of ${plan.node.label}. I changed nothing.`)
     return 0
   }
-  if (!json) {
+  if (!json && plan.keys === 0) {
+    io.out(`The index holds nothing of ${plan.node.label} any more, and the fleet document still lists it as removed. I would take it off that list.`)
+  } else if (!json) {
     io.out(`I would delete what ${plan.node.label} left in the index:`)
     if (plan.projects.length > 0) io.out(`  project records: ${plan.projects.join(', ')}`)
     if (plan.names.length > 0) io.out(`  names, free for any node after: ${plan.names.join(', ')}`)
