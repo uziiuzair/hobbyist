@@ -22,6 +22,7 @@ import {
 import { ETCD_CLIENT_PORT, fleetLayout, type FleetLayout } from './etcd-config.js'
 import type { IndexAdmin, IndexConnection } from './index-client.js'
 import { checkRecoveryRecipient } from './recovery.js'
+import { readRemovals } from './removal-records.js'
 import type { FleetSystem } from './system.js'
 
 // The fleet listener's port on the mesh address (F5, HOBBY_FLEET_PORT).
@@ -112,12 +113,22 @@ export function certPaths(layout: FleetLayout, file: string): { cert: string; ke
 
 // The mesh IPs of every voter the authority's own document lists, the
 // authority first. Read from the file this daemon wrote after verifying it;
-// the authority alone when there is none yet.
+// the authority alone when there is none yet. Not a voter that a removal
+// has taken off the mesh and not yet out of the document: an address
+// Headscale has deleted is a black hole, not a refusal, and a call that
+// dials it first spends its whole deadline there (seen in
+// 95-leave-in-docker.sh).
 export function authorityVoterIps(paths: Paths, meshIp: string): string[] {
   const ips = [meshIp]
   try {
-    const stored = JSON.parse(readFileSync(fleetLayout(paths.fleetDir).document, 'utf8')) as { document?: { members?: Array<{ role?: string; meshAddress?: string }> } }
+    const stored = JSON.parse(readFileSync(fleetLayout(paths.fleetDir).document, 'utf8')) as { document?: { members?: Array<{ id?: string; role?: string; meshAddress?: string }> } }
+    const cutOff = new Set(
+      readRemovals(paths)
+        .filter((r) => r.finishedAt === undefined && r.done.includes('mesh'))
+        .map((r) => r.id)
+    )
     for (const m of stored.document?.members ?? []) {
+      if (m.id !== undefined && cutOff.has(m.id)) continue
       if (m.role === 'voter' && typeof m.meshAddress === 'string' && !ips.includes(m.meshAddress)) ips.push(m.meshAddress)
     }
   } catch {

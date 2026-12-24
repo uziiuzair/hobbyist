@@ -114,6 +114,32 @@ for (const how of ['remove', 'leave'] as const) {
   })
 }
 
+test('S1: five voters become three the same way, and the one that goes with it is the last data voter', async () => {
+  await withFleet(async (f) => {
+    const a = await join_(f, 'box-a', '100.64.0.2')
+    const b = await join_(f, 'box-b', '100.64.0.3')
+    const c = await join_(f, 'box-c', '100.64.0.4')
+    const d = await join_(f, 'box-d', '100.64.0.5')
+    await promoteVoters(f.ctx)
+    await promoteVoters(f.ctx)
+    assert.equal(etcdMembers(f).filter((m) => m.endsWith(':voter')).length, 5)
+    const log = watch(f)
+    const from = log.length
+    const result = await removeNode(f.ctx, 'box-b')
+    assert.deepEqual(result.alsoDemoted, [d.id])
+    assert.deepEqual(etcdMembers(f), ['100.64.0.1:voter', '100.64.0.2:voter', '100.64.0.4:voter'])
+    assert.deepEqual(roles((await authorityDocument(f.ctx)).document), ['authority:authority', 'box-a:voter', 'box-c:voter', 'box-d:nonvoter'])
+    const did = log.slice(from)
+    const removes = did.flatMap((e, i) => (e.startsWith('index.removeMember:') ? [i] : []))
+    assert.equal(removes.length, 2)
+    assert.deepEqual(did.slice((removes[0] as number) + 1, removes[1]).filter((e) => e !== 'index.open' && e !== 'index.close'), [])
+    // The peer list reached the voters that are left, and not the node cut off.
+    assert.ok(did.includes(`http:${a.ip}:7438/v1/fleet/voter/peer-crl`) && did.includes(`http:${c.ip}:7438/v1/fleet/voter/peer-crl`))
+    assert.ok(!did.includes(`http:${b.ip}:7438/v1/fleet/voter/peer-crl`) && !did.includes(`http:${b.ip}:7438/v1/fleet/voter/stop`))
+    assert.equal(readPeerRevocationList(f.ctx.paths).entries.length, 2)
+  })
+})
+
 // --- S2 ---------------------------------------------------------------------------
 
 test('S2: removing a node whose promotion was committed in etcd and not yet in the document does not end with two voters', async () => {
@@ -737,5 +763,36 @@ test('M9: a node asks its voters for the fleet document at the same time, and st
     assert.equal(held?.jwt, newer.jwt)
     void a
     void b
+  })
+})
+
+// --- D1 ---------------------------------------------------------------------------
+// Found by scripts/fleet-f0/95-leave-in-docker.sh once the second voter went
+// out in the member step: an address Headscale has deleted is a black hole,
+// not a refusal, and an etcd call that dials it first spends its whole
+// deadline there.
+
+test('D1: after the mesh step the authority dials no etcd at the address it has just cut off', async () => {
+  await withFleet(async (f) => {
+    await join_(f, 'box-a', '100.64.0.2')
+    const b = await join_(f, 'box-b', '100.64.0.3')
+    await promoteVoters(f.ctx)
+    const open = f.fake.system.openIndex
+    let cut = false
+    const dialled: string[] = []
+    f.fake.system.openIndex = (conn) => {
+      if (cut) dialled.push(...conn.endpoints)
+      return open(conn)
+    }
+    const remove = f.fake.system.headscale.deleteNode
+    f.fake.system.headscale.deleteNode = async (id) => {
+      await remove(id)
+      cut = true
+    }
+    await removeNode(f.ctx, 'box-b')
+    assert.ok(dialled.length > 0)
+    assert.deepEqual(dialled.filter((e) => e.includes(b.ip)), [])
+    // And with the removal finished, nothing is held back.
+    assert.deepEqual(readRemovals(f.ctx.paths).filter((r) => r.finishedAt === undefined), [])
   })
 })
