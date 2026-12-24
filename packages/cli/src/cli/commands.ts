@@ -3650,6 +3650,11 @@ export async function cmdFleetStatus(io: Io, paths: Paths, positionals: string[]
     io.out(JSON.stringify(status))
     return 0
   }
+  if (typeof status.fault === 'string') {
+    io.err(`The fleet part of this box is off: ${status.fault}.`)
+    io.err("Its own projects keep running. Put the file back from a backup of this box's fleet folder, then restart the daemon.")
+    return 1
+  }
   if (!status.member) {
     io.out('This box is not in a fleet.')
     return 0

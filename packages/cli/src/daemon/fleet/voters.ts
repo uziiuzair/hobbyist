@@ -46,7 +46,7 @@ import { readFileSync, existsSync } from 'node:fs'
 import { HobbyError, type Paths } from '@hobby.sh/core'
 import type { DaemonContext } from '../context.js'
 import { DEFAULT_FLEET_PORT, certPaths, requireFinishedAuthority, updateFleetDocument, withAuthorityIndex } from './authority.js'
-import { caFiles, loadAuthorityCa, peerRevocationListPath, revokePeerSerials, writeFileAtomic } from './ca-store.js'
+import { caFiles, isJsonObject, loadAuthorityCa, peerRevocationListPath, readFleetJson, revokePeerSerials, writeFileAtomic } from './ca-store.js'
 import { AUTHORITY_NODE_ID, PEER_COMMON_NAME, certificateToPem, signRequest } from './ca.js'
 import { readLocalFleetDocument, type FleetDocument, type FleetMember, type VerifiedFleetDocument } from './document.js'
 import { authorityClusterToken, installPeerCrl, migrateAuthorityEtcd, restorePeerCrl } from './etcd-member.js'
@@ -94,9 +94,8 @@ export interface VoterState {
 }
 
 export function readVoterState(paths: Paths): VoterState {
-  const file = fleetLayout(paths.fleetDir).voters
-  if (!existsSync(file)) return { version: 1, held: [], issued: {}, crlBehind: [], windows: [] }
-  const state = JSON.parse(readFileSync(file, 'utf8')) as VoterState
+  const state = readFleetJson<VoterState>(fleetLayout(paths.fleetDir).voters, isJsonObject)
+  if (state === null) return { version: 1, held: [], issued: {}, crlBehind: [], windows: [] }
   return { version: 1, held: state.held ?? [], issued: state.issued ?? {}, crlBehind: state.crlBehind ?? [], windows: state.windows ?? [], ...(state.change !== undefined ? { change: state.change } : {}), ...(state.lastPass !== undefined ? { lastPass: state.lastPass } : {}) }
 }
 

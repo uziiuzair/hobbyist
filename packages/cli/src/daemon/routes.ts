@@ -47,7 +47,7 @@ import { exportAuthority } from './fleet/export.js'
 import { initFleet } from './fleet/init.js'
 import { createInvite } from './fleet/invites.js'
 import { isFleetMember, joinFleet } from './fleet/join.js'
-import { fleetStatus } from './fleet/status.js'
+import { fleetFault, fleetStatus } from './fleet/status.js'
 import { reconcileIndex } from './fleet/index-loop.js'
 import { conflictRefusal, createInFleet, listFleet, refusalElsewhere, releaseAfterDelete, requireDeletable, requirePlacementHere, thisNode } from './fleet/index-node.js'
 import type { NameChange } from './fleet/index-view.js'
@@ -3338,12 +3338,16 @@ export const ROUTES: readonly RouteDef[] = [
       // A fleet node whose data folder is another box's (ADR 0024 F4, "The
       // fleet stamp"). Absent otherwise, and on every box in no fleet.
       const stamp = ctx.fleetIndex?.state().stamp ?? 'ok'
+      // A fleet file this box cannot read (fleet/status.ts fleetFault): the
+      // fleet part is off and the projects are served. The word only, as
+      // above; `hobby fleet status` names the file.
+      const fault = fleetFault(ctx.paths) !== null
       return {
         status: 200,
         body: {
-          status: proxy === 'failed' || stamp !== 'ok' ? 'degraded' : 'ok',
+          status: proxy === 'failed' || stamp !== 'ok' || fault ? 'degraded' : 'ok',
           ...(proxy === undefined ? {} : { proxy }),
-          ...(stamp === 'ok' ? {} : { fleet: 'stamp-mismatch' }),
+          ...(fault ? { fleet: 'fault' } : stamp === 'ok' ? {} : { fleet: 'stamp-mismatch' }),
         },
       }
     },

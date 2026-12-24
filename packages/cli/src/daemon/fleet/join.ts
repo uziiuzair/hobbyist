@@ -57,7 +57,7 @@ import { HobbyError, type Paths, type Store } from '@hobby.sh/core'
 import { getOrg } from '@hobby.sh/identity'
 import type { DaemonContext } from '../context.js'
 import { certPaths, readAuthorityRecord } from './authority.js'
-import { writeFileAtomic } from './ca-store.js'
+import { readFleetJson, writeFileAtomic } from './ca-store.js'
 import { createSigningRequest, generateLeafKeys, parseCertificate, privateKeyToPem } from './ca.js'
 import { certificateFingerprint, keepFleetDocument, readLocalFleetDocument } from './document.js'
 import { fleetLayout, type FleetLayout } from './etcd-config.js'
@@ -120,9 +120,17 @@ export const JOIN_NOT_BUILT: readonly string[] = [
   "this node's own fleet listener beyond what F3 asks of it (F5)",
 ]
 
+// Null when this box never started a join. A file that is there and is not
+// a join record is a FleetStateFault, never a crash (the review of
+// 2026-12-24, S4).
 export function readJoinRecord(layout: FleetLayout): JoinRecord | null {
-  if (!existsSync(layout.join)) return null
-  return JSON.parse(readFileSync(layout.join, 'utf8')) as JoinRecord
+  return readFleetJson<JoinRecord>(layout.join, (value) => {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) return 'it is not a join record'
+    const record = value as Partial<JoinRecord>
+    if (!Array.isArray(record.done) || !record.done.every((s) => typeof s === 'string')) return 'it has no list of finished steps'
+    if (typeof record.label !== 'string' || typeof record.fleet !== 'object' || record.fleet === null) return 'it names no label or no fleet'
+    return null
+  })
 }
 
 function saveJoinRecord(layout: FleetLayout, record: JoinRecord): void {

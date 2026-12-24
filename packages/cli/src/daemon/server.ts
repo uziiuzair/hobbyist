@@ -42,6 +42,7 @@ import { openIdentityIfPresent } from './identity.js'
 import { startFleetListenerManager, startNodeListenerManager } from './fleet/listener.js'
 import { startFleetIndex } from './fleet/index-loop.js'
 import { STAMP_MISMATCH } from './fleet/index-node.js'
+import { fleetFault } from './fleet/status.js'
 import { resolveProxyHosts } from './proxy-hosts.js'
 
 const execFileAsync = promisify(execFile)
@@ -532,7 +533,11 @@ export async function startDaemon(
   const fleetListener = authority ? startFleetListenerManager(ctx) : startNodeListenerManager(ctx)
   ctx.fleetListener = fleetListener
   {
-    const state = await fleetListener.refresh()
+    // A fault in the fleet part never stops the daemon: its projects are
+    // already being served above (the review of 2026-12-24, S4).
+    const state = await fleetListener.refresh().catch((err: unknown) => ({ running: false, url: null, reason: err instanceof Error ? err.message : String(err) }))
+    const fault = state.running ? null : fleetFault(ctx.paths)
+    if (fault !== null) console.error(`daemon: ${fault}. Nothing else on this box depends on it`)
     if (authority) {
       console.error(
         state.running

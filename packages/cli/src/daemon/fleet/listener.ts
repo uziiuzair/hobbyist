@@ -624,6 +624,10 @@ export function startFleetListenerManager(ctx: DaemonContext, opts: { port?: num
       if (listener !== null || closed) return state
       if (starting === null) {
         starting = start()
+          // Never a rejection: a fleet file that cannot be read, or anything
+          // else wrong with the fleet part, is this state's reason, and the
+          // daemon goes on serving the box's own projects (S4).
+          .catch((err: unknown): FleetListenerState => ({ running: false, url: null, reason: `the fleet part of this box is off: ${err instanceof Error ? err.message : String(err)}` }))
           .then((next) => {
             state = next
             return next
@@ -711,6 +715,10 @@ export function startNodeListenerManager(ctx: DaemonContext, opts: { port?: numb
       if (listener !== null || closed) return state
       if (starting === null) {
         starting = start()
+          // Never a rejection: a fleet file that cannot be read, or anything
+          // else wrong with the fleet part, is this state's reason, and the
+          // daemon goes on serving the box's own projects (S4).
+          .catch((err: unknown): FleetListenerState => ({ running: false, url: null, reason: `the fleet part of this box is off: ${err instanceof Error ? err.message : String(err)}` }))
           .then((next) => {
             state = next
             return next

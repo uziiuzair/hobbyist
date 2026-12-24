@@ -17,7 +17,7 @@
 // each new peer connection, and a torn list would cut the whole member off.
 
 import { createPublicKey } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, existsSync, fchmodSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { HobbyError, type Paths } from '@hobby.sh/core'
 import {
@@ -53,18 +53,85 @@ export function peerRevocationListPath(dir: string): string {
 }
 
 // Writes to `<path>.tmp` and renames over `path`. The mode is set explicitly
-// because writeFileSync's `mode` is ignored for a file that already exists.
+// because a mode given at open is ignored for a file that already exists.
+// The file is synced before the rename and the directory after it, so a
+// power loss leaves the old file or the whole new one: without the first
+// sync some filesystems keep the rename and lose the data, which is an
+// empty join.json at the next boot (the review of 2026-12-24, S4).
 export function writeFileAtomic(path: string, data: string | Uint8Array, mode: number): void {
-  mkdirSync(dirname(path), { recursive: true, mode: DIR_MODE })
+  const dir = dirname(path)
+  mkdirSync(dir, { recursive: true, mode: DIR_MODE })
   const tmp = `${path}.tmp`
   try {
-    writeFileSync(tmp, data, { mode })
-    chmodSync(tmp, mode)
+    const fd = openSync(tmp, 'w', mode)
+    try {
+      const bytes = typeof data === 'string' ? Buffer.from(data, 'utf8') : data
+      let written = 0
+      while (written < bytes.length) written += writeSync(fd, bytes, written, bytes.length - written)
+      fchmodSync(fd, mode)
+      fsyncSync(fd)
+    } finally {
+      closeSync(fd)
+    }
     renameSync(tmp, path)
   } catch (err) {
     rmSync(tmp, { force: true })
     throw err
   }
+  syncDirectory(dir)
+}
+
+// Makes a rename in `dir` last through a power loss. The file is in place
+// either way, so a platform that cannot sync a directory is not an error.
+function syncDirectory(dir: string): void {
+  let fd: number
+  try {
+    fd = openSync(dir, 'r')
+  } catch {
+    return
+  }
+  try {
+    fsyncSync(fd)
+  } catch {
+    // Not every filesystem takes a sync on a directory.
+  } finally {
+    closeSync(fd)
+  }
+}
+
+// A file of this box's fleet state that cannot be used: cut short, not
+// JSON, or not the shape its reader wrote. Thrown by the readers of
+// fleet.json, join.json and document.json, and caught wherever a fleet
+// fault must not stop anything else: the daemon's start (listener.ts),
+// `hobby fleet status` and `/v1/health` (status.ts fleetFault). The box's
+// own projects never read these files to serve.
+export class FleetStateFault extends HobbyError {
+  constructor(
+    readonly path: string,
+    why: string
+  ) {
+    super('conflict', `the fleet file ${path} cannot be used: ${why}`, "this box's own projects keep running. The fleet part of the daemon stays off until the file is put back from a backup of this box's fleet folder, and the daemon restarted")
+  }
+}
+
+// The least a fleet file must be: a JSON object.
+export function isJsonObject(value: unknown): string | null {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? null : 'it is not a JSON object'
+}
+
+// One of the fleet's JSON files, or null when it is not there. `shape` says
+// what is wrong with the parsed value, or null.
+export function readFleetJson<T>(path: string, shape: (value: unknown) => string | null): T | null {
+  if (!existsSync(path)) return null
+  let value: unknown
+  try {
+    value = JSON.parse(readFileSync(path, 'utf8'))
+  } catch {
+    throw new FleetStateFault(path, 'it is not whole JSON, as after a crash or a full disk while it was written')
+  }
+  const wrong = shape(value)
+  if (wrong !== null) throw new FleetStateFault(path, wrong)
+  return value as T
 }
 
 export interface CreatedCas {

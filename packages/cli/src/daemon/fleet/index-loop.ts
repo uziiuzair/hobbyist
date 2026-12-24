@@ -54,7 +54,14 @@ function recreatedFile(paths: Paths): string {
 
 export function readRecreated(paths: Paths): RecreatedName[] {
   const file = recreatedFile(paths)
-  return existsSync(file) ? (JSON.parse(readFileSync(file, 'utf8')) as RecreatedName[]) : []
+  if (!existsSync(file)) return []
+  // A log for people: one that cannot be read is started again.
+  try {
+    const kept = JSON.parse(readFileSync(file, 'utf8')) as unknown
+    return Array.isArray(kept) ? (kept as RecreatedName[]) : []
+  } catch {
+    return []
+  }
 }
 
 let queue: Promise<unknown> = Promise.resolve()

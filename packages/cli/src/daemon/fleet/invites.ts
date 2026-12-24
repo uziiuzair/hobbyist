@@ -46,12 +46,12 @@
 import 'reflect-metadata'
 import * as x509 from '@peculiar/x509'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { HobbyError, validateName, type Paths } from '@hobby.sh/core'
 import type { DaemonContext } from '../context.js'
 import type { RouteResult } from '../route-table.js'
 import { DEFAULT_FLEET_PORT, requireFinishedAuthority, updateFleetDocument, withAuthorityIndex } from './authority.js'
-import { caFiles, loadAuthorityCa, writeFileAtomic } from './ca-store.js'
+import { caFiles, isJsonObject, loadAuthorityCa, readFleetJson, writeFileAtomic } from './ca-store.js'
 import { AUTHORITY_NODE_ID, ROOT_COMMON_NAME, certificateToPem, signRequest } from './ca.js'
 import { certificateFingerprint, readLocalFleetDocument, type FleetDocument, type VerifiedFleetDocument } from './document.js'
 import { fleetLayout } from './etcd-config.js'
@@ -117,10 +117,8 @@ export function withInviteLock<T>(body: () => Promise<T>): Promise<T> {
 }
 
 export function readInvites(paths: Paths): InviteRecord[] {
-  const file = fleetLayout(paths.fleetDir).invites
-  if (!existsSync(file)) return []
-  const parsed = JSON.parse(readFileSync(file, 'utf8')) as InviteFile
-  return Array.isArray(parsed.invites) ? parsed.invites : []
+  const parsed = readFleetJson<InviteFile>(fleetLayout(paths.fleetDir).invites, isJsonObject)
+  return parsed !== null && Array.isArray(parsed.invites) ? parsed.invites : []
 }
 
 function saveInvites(paths: Paths, invites: InviteRecord[]): void {

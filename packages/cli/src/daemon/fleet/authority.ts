@@ -4,10 +4,10 @@
 // certificates it holds for itself, its connection to etcd, and writing a
 // new fleet document.
 
-import { existsSync, readFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { HobbyError, type Paths } from '@hobby.sh/core'
-import { caFiles, loadAuthorityCa, writeFileAtomic } from './ca-store.js'
+import { caFiles, loadAuthorityCa, readFleetJson, writeFileAtomic } from './ca-store.js'
 import { AUTHORITY_NODE_ID, ETCD_SERVER_NAME, type LeafProfile } from './ca.js'
 import {
   FLEET_DOCUMENT_KEY,
@@ -51,9 +51,17 @@ export interface AuthorityRecord {
   recoveryRecipient?: string
 }
 
+// Null on a box that is no authority. A file that is there and is not an
+// authority's record is a FleetStateFault, never a crash (the review of
+// 2026-12-24, S4).
 export function readAuthorityRecord(layout: FleetLayout): AuthorityRecord | null {
-  if (!existsSync(layout.authorityRecord)) return null
-  return JSON.parse(readFileSync(layout.authorityRecord, 'utf8')) as AuthorityRecord
+  return readFleetJson<AuthorityRecord>(layout.authorityRecord, (value) => {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) return 'it is not an authority record'
+    const record = value as Partial<AuthorityRecord>
+    if (typeof record.name !== 'string' || typeof record.host !== 'string' || typeof record.createdAt !== 'string') return 'it names no fleet, host or date'
+    if (record.done !== undefined && (!Array.isArray(record.done) || !record.done.every((s) => typeof s === 'string'))) return 'its list of finished steps is not a list'
+    return null
+  })
 }
 
 export function saveAuthorityRecord(layout: FleetLayout, record: AuthorityRecord): void {

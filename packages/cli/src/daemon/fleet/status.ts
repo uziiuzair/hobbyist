@@ -14,7 +14,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import type { Paths } from '@hobby.sh/core'
 import type { DaemonContext } from '../context.js'
 import { authorityIndexConnection, certPaths, readAuthorityRecord, isFinished } from './authority.js'
-import { caFiles, readPeerRevocationList } from './ca-store.js'
+import { FleetStateFault, caFiles, isJsonObject, readFleetJson, readPeerRevocationList } from './ca-store.js'
 import { parseCertificate } from './ca.js'
 import { readLocalFleetDocument, type FleetDocument } from './document.js'
 import { fleetLayout } from './etcd-config.js'
@@ -90,6 +90,31 @@ export interface FleetStatus {
   certificates: CertificateStatus[]
   // Null on a box in no fleet.
   index: IndexStatusReport | null
+  // A file of this box's fleet state that cannot be read (FleetStateFault):
+  // the fleet part of the daemon is off, and nothing else above is known.
+  // The box's own projects are not affected. Null otherwise.
+  fault: string | null
+}
+
+// What is wrong with this box's fleet files, or null: fleet.json, join.json
+// and document.json each read as its own reader reads it, short of checking
+// the document's signature. Cheap enough for /v1/health, and nothing at all
+// on a box with no fleet folder.
+export function fleetFault(paths: Paths): string | null {
+  if (!existsSync(paths.fleetDir)) return null
+  const layout = fleetLayout(paths.fleetDir)
+  try {
+    readAuthorityRecord(layout)
+    readJoinRecord(layout)
+    readFleetJson(layout.document, (value) => (typeof value === 'object' && value !== null && typeof (value as { jwt?: unknown }).jwt === 'string' ? null : 'it holds no signed document'))
+    // The authority's own two.
+    readFleetJson(layout.invites, isJsonObject)
+    readFleetJson(layout.voters, isJsonObject)
+    return null
+  } catch (err) {
+    if (err instanceof FleetStateFault) return err.message
+    return reason(err)
+  }
 }
 
 function reason(err: unknown): string {
@@ -172,6 +197,27 @@ async function indexStatus(ctx: DaemonContext, stamp: StampState, members: Membe
 }
 
 export async function fleetStatus(ctx: DaemonContext, now: Date = new Date()): Promise<FleetStatus> {
+  try {
+    return await readFleetStatus(ctx, now)
+  } catch (err) {
+    if (!(err instanceof FleetStateFault)) throw err
+    return {
+      member: false,
+      role: null,
+      fleet: null,
+      node: null,
+      epoch: null,
+      members: [],
+      etcd: { reachable: false, error: null, clusterId: null, voters: 0, learners: 0 },
+      voters: null,
+      certificates: [],
+      index: null,
+      fault: err.message,
+    }
+  }
+}
+
+async function readFleetStatus(ctx: DaemonContext, now: Date): Promise<FleetStatus> {
   const paths = ctx.paths
   const system = ctx.fleetSystem ?? defaultFleetSystem()
   const layout = fleetLayout(paths.fleetDir)
@@ -186,6 +232,7 @@ export async function fleetStatus(ctx: DaemonContext, now: Date = new Date()): P
     voters: null,
     certificates: [],
     index: null,
+    fault: null,
   }
   const authority = readAuthorityRecord(layout)
   if (authority !== null) {
@@ -240,6 +287,7 @@ export async function fleetStatus(ctx: DaemonContext, now: Date = new Date()): P
       },
       certificates: certificatesOf(paths, ['node-client', 'listener', 'etcd-server', 'etcd-peer', 'root'], now),
       index: await indexStatus(ctx, 'ok', members),
+      fault: null,
     }
   }
 
@@ -289,5 +337,6 @@ export async function fleetStatus(ctx: DaemonContext, now: Date = new Date()): P
     voters: null,
     certificates: certificatesOf(paths, ['node-client', 'listener', 'etcd-server', 'etcd-peer'], now),
     index: await indexStatus(ctx, stampState(ctx.store, record), members),
+    fault: null,
   }
 }

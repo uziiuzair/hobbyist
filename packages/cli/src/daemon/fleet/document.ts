@@ -23,7 +23,7 @@ import { isIP } from 'node:net'
 import { SignJWT, decodeProtectedHeader, errors as joseErrors, jwtVerify } from 'jose'
 import { HobbyError } from '@hobby.sh/core'
 import { CA_KEY_ALGORITHM, parseCertificate, type CertificateAuthority } from './ca.js'
-import { writeFileAtomic } from './ca-store.js'
+import { FleetStateFault, writeFileAtomic } from './ca-store.js'
 import { INDEX_PREFIX } from './index-client.js'
 
 type X509 = ReturnType<typeof parseCertificate>
@@ -286,7 +286,7 @@ export async function readLocalFleetDocument(path: string, opts: { fleetCa: X509
   try {
     stored = JSON.parse(readFileSync(path, 'utf8')) as StoredDocument
   } catch {
-    throw new HobbyError('conflict', `${path} is not valid JSON`)
+    throw new FleetStateFault(path, 'it is not whole JSON, as after a crash or a full disk while it was written')
   }
   const verdict = await verifyFleetDocument(String(stored.jwt), { fleetCa: opts.fleetCa, fleetId: opts.fleetId })
   if (!verdict.accepted) {
