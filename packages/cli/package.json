@@ -17,12 +17,19 @@
   "dependencies": {
     "@hobby.sh/app": "*",
     "@hobby.sh/core": "*",
+    "@hobby.sh/do": "*",
+    "@hobby.sh/identity": "*",
     "@hobby.sh/pg": "*",
     "@hobby.sh/proxy": "*",
     "@hobby.sh/queue": "*",
     "@hobby.sh/worker": "*",
+    "@peculiar/asn1-schema": "3.1.0",
+    "@peculiar/asn1-x509": "3.1.0",
+    "@peculiar/x509": "3.1.0",
+    "age-encryption": "0.3.1",
     "argon2": "^0.45.1",
-    "@hobby.sh/do": "*",
-    "@hobby.sh/identity": "*"
+    "etcd3": "1.1.2",
+    "jose": "6.2.8",
+    "reflect-metadata": "0.2.2"
   }
 }

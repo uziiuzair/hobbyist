@@ -50,8 +50,9 @@ There is nothing secret in it: access is whoever can open the daemon's socket.
 
 | Tool | Mirrors |
 |---|---|
-| `hobby_list` | `hobby ls` |
-| `hobby_new` | `hobby new` |
+| `hobby_list` | `hobby ls`, and in a fleet `hobby projects` |
+| `hobby_fleet_status` | `hobby fleet status` |
+| `hobby_new` | `hobby new`, with `on` for `--on` |
 | `hobby_branch` | `hobby branch`, with `expires` for `--expires` |
 | `hobby_reset` | `hobby reset` |
 | `hobby_expire` | `hobby expire`, `expires: null` for `--never` |

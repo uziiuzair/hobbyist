@@ -47,6 +47,9 @@ import {
 import type { ProxyHealth } from './proxy-supervisor.js'
 import { allowlistOf, resolveProxyTarget } from './proxy-resolve.js'
 import { createTailnetDetector } from './tailnet.js'
+import type { FleetSystem } from './fleet/system.js'
+import type { FleetListenerControl } from './fleet/authority.js'
+import type { FleetIndexControl } from './fleet/index-loop.js'
 import { formatRetryDelay, redactWakeError, wakeRetryDelayMs } from './wake-backoff.js'
 
 // Every kind this daemon knows how to run. One list, built here, read by
@@ -74,6 +77,11 @@ export interface DaemonContext {
   // listening. reconcile.ts reads the same field for its own readiness
   // probe. Production never sets it and gets pgProbe, a real connection.
   probeFactory?: (config: PostgresConfig) => () => Promise<ProbeOutcome>
+  // The same kind of seam for PgDeps.isHostPortFree: a daemon-level test
+  // whose stand-in Postgres already listens on the host port before the
+  // fake container starts would otherwise read as "another process holds
+  // the port" (issue #56). Production never sets it.
+  isHostPortFree?: (port: number) => Promise<boolean>
   // Set by startDaemon once the queue endpoint is listening, so that creating
   // a project can bind that project's bridge gateway immediately rather than
   // leaving it until the next daemon restart. Optional because a test builds a
@@ -89,6 +97,20 @@ export interface DaemonContext {
   // deterministic null with no binary executed, or set a fake. Returns the
   // box's MagicDNS name when a tailnet is up, null otherwise.
   detectTailnet?: () => Promise<string | null>
+  // What `hobby fleet init` drives outside the daemon: the service manager,
+  // Headscale's CLI, `tailscale up` and status, and the etcd client
+  // (fleet/system.ts). Production leaves it unset and gets
+  // defaultFleetSystem, the real ones; a test sets fakes, so the whole flow
+  // runs with no root and no binaries.
+  fleetSystem?: FleetSystem
+  // The fleet listener, in authority mode only (HOBBY_FLEET_ROLE=authority,
+  // fleet/listener.ts). Set by startDaemon; `hobby fleet init` asks it to
+  // start once the fleet exists.
+  fleetListener?: FleetListenerControl
+  // This node's liveness key and its minute's reconcile with the project
+  // index (ADR 0024 F4, fleet/index-loop.ts). Set by startDaemon, and idle
+  // on a box in no fleet.
+  fleetIndex?: FleetIndexControl
   // Accounts, sessions and the org (ADR 0026), when this box has them.
   // Undefined on every box that never created an admin, which is every
   // install before Phase B and stays the default: such a box behaves exactly

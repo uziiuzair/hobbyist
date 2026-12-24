@@ -32,6 +32,7 @@ import { createPostgresFromClone } from '@hobby.sh/pg'
 import { WORKER_PORT_RANGE } from '@hobby.sh/worker'
 import { basebackupPostgres, type UnpackOptions } from './basebackup.js'
 import { holdProjectAsleep, holdProjectExclusive, type DaemonContext, type ReleaseHold } from './context.js'
+import { createInFleet } from './fleet/index-node.js'
 import { treeOpsFor } from './tree-ops.js'
 
 // Sortable, and lowercase because restore builds project names out of this and
@@ -687,6 +688,10 @@ export interface RestoreOptions {
   // In-place only, and for the same test seam takeSnapshot's own `quiesce`
   // option exists for: a restore over a running project stops it first.
   quiesce?: QuiesceOptions
+  // Removes the new project when a fleet node could not keep its name (ADR
+  // 0024 F4). routes.ts passes undoCreate; a parameter so this file does not
+  // import the route module, as in expiry.ts.
+  remove?: (ctx: DaemonContext, name: string) => Promise<void>
 }
 
 export interface RestoreResult {
@@ -998,12 +1003,23 @@ export async function restoreSnapshot(
     )
   }
 
+  return createInFleet(ctx, target, {
+    make: (projectId) => restoreAs(ctx, found, target, targetDir, projectId),
+    async undo() {
+      if (opts.remove === undefined) throw new Error(`nothing was given to remove ${target} with`)
+      await opts.remove(ctx, target)
+    },
+  })
+}
+
+async function restoreAs(ctx: DaemonContext, found: FoundSnapshot, target: string, targetDir: string, projectId: string | undefined): Promise<RestoreResult> {
   // Through tree-ops.ts so a PGDATA keeps its container owner and mode.
   await treeOpsFor(ctx, found.manifest.resources).clone(join(found.dir, 'data'), targetDir)
 
   const project = ctx.store.createProject({
     name: target,
     sleepAfterSeconds: found.manifest.project.sleepAfterSeconds,
+    ...(projectId === undefined ? {} : { id: projectId }),
   })
   // The same data as the project it came from, so the same IP allowlist
   // (the 2026-11-17 allowlist amendment in docs/proxy/CLAUDE.md), copied from

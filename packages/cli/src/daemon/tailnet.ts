@@ -6,6 +6,9 @@
 // tailscaled, it only notices one.
 
 import { execFile } from 'node:child_process'
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 // `tailscale status --json` prints BackendState and Self.DNSName. DNSName
 // arrives with a trailing dot (a DNS FQDN, `box.tail1234.ts.net.`), which
@@ -71,11 +74,32 @@ export type TailscaleExec = (
   file: string,
   args: string[],
   opts: { timeout: number },
-  done: (err: Error | null, stdout: string) => void
+  done: (err: Error | null, stdout: string, stderr?: string) => void
 ) => void
 
 const realExec: TailscaleExec = (file, args, opts, done) => {
-  execFile(file, args, opts, (err, stdout) => done(err, stdout))
+  execFile(file, args, opts, (err, stdout, stderr) => done(err, stdout, stderr))
+}
+
+// Every occurrence of each secret in `text`, replaced. For anything that
+// may reach a person or a log beside a secret this process holds.
+export function redactSecrets(text: string, secrets: readonly string[]): string {
+  let out = text
+  for (const secret of secrets) {
+    if (secret.length > 0) out = out.split(secret).join('[redacted]')
+  }
+  return out
+}
+
+// Why a tailscale command failed, from what it wrote to stderr and how it
+// ended. Never from the error execFile gives: its message and its `cmd` are
+// the whole command line, arguments included, and an argument may be a
+// secret or the path of one (the review of 2026-12-24, S1).
+function commandFailure(args: readonly string[], err: Error, stderr: string | undefined): Error {
+  const e = err as NodeJS.ErrnoException & { killed?: boolean; signal?: string | null }
+  const said = (stderr ?? '').trim()
+  const ended = e.killed === true ? 'it was stopped after its time ran out' : typeof e.code === 'number' ? `exit code ${e.code}` : typeof e.signal === 'string' ? `signal ${e.signal}` : typeof e.code === 'string' ? e.code : 'it failed'
+  return new Error(`tailscale ${args[0] ?? ''} failed: ${said.length > 0 ? said : ended}`)
 }
 
 export function runTailscaleStatus(exec: TailscaleExec = realExec): Promise<string> {
@@ -93,6 +117,52 @@ export function runTailscaleStatus(exec: TailscaleExec = realExec): Promise<stri
     })
   }
   return new Promise(tryNext)
+}
+
+// Runs any `tailscale` subcommand through the same candidates as
+// runTailscaleStatus, for the one place the daemon drives tailscaled rather
+// than noticing it: a fleet node's `tailscale up` (docs/fleet/specs/2026-11-23-mesh-and-membership-design.md,
+// F1 step 4 and F2 step 2). Unlike the status probe it moves to the next
+// candidate only when a binary is missing: a `tailscale up` that ran and
+// failed is an answer, and trying it again elsewhere would hide it.
+export function runTailscale(args: string[], opts: { exec?: TailscaleExec; timeout?: number } = {}): Promise<string> {
+  const exec = opts.exec ?? realExec
+  const timeout = opts.timeout ?? 2000
+  let attempt = 0
+  const tryNext = (resolve: (v: string) => void, reject: (e: Error) => void): void => {
+    const candidate = TAILSCALE_CANDIDATES[attempt]
+    if (candidate === undefined) {
+      reject(new Error('no tailscale binary found'))
+      return
+    }
+    attempt++
+    exec(candidate, args, { timeout }, (err, stdout, stderr) => {
+      if (err === null) resolve(stdout)
+      else if ((err as NodeJS.ErrnoException).code === 'ENOENT') tryNext(resolve, reject)
+      else reject(commandFailure(args, err, stderr))
+    })
+  }
+  return new Promise(tryNext)
+}
+
+// `tailscale up` with a pre-auth key that is never an argument, so it is in
+// no process list and no error. The key goes into a 0600 file in a new 0700
+// directory, the CLI is given `--auth-key=file:<path>` (its own flag: "if it
+// begins with "file:", then it's a path to a file containing the authkey",
+// checked against the pinned 1.104.7), and the file is removed whatever
+// happens. What tailscale says on failure is scrubbed of the key as well.
+export async function runTailscaleUp(args: string[], authKey: string, opts: { exec?: TailscaleExec; timeout?: number; tmpDir?: string } = {}): Promise<string> {
+  const dir = mkdtempSync(join(opts.tmpDir ?? tmpdir(), 'hobby-authkey-'))
+  const file = join(dir, 'key')
+  try {
+    chmodSync(dir, 0o700)
+    writeFileSync(file, `${authKey}\n`, { mode: 0o600, flag: 'wx' })
+    return await runTailscale(['up', ...args, `--auth-key=file:${file}`], opts)
+  } catch (err) {
+    throw new Error(redactSecrets(err instanceof Error ? err.message : String(err), [authKey]))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 }
 
 // Cached because the caller is a daemon route: a Studio page or an MCP

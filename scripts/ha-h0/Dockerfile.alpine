@@ -1,0 +1,7 @@
+# Test image for scripts/ha-h0/patroni-local.sh (ADR 0023, H0). Not the shipped image.
+FROM postgres:18.7-alpine
+RUN apk add --no-cache python3 procps \
+ && python3 -m venv /opt/patroni \
+ && /opt/patroni/bin/pip install -q --no-cache-dir 'patroni[etcd3]==4.1.5' 'psycopg[binary]==3.3.10' \
+ && /opt/patroni/bin/patroni --version && /opt/patroni/bin/python -c "import patroni.dcs.etcd3, psycopg"
+RUN install -d -o postgres -g postgres -m 0700 /var/lib/hobby-pgconf

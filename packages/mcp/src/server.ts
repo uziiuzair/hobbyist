@@ -27,6 +27,7 @@ import {
   envUnsetTool,
   expireTool,
   importTool,
+  fleetStatusTool,
   listTool,
   logsTool,
   newTool,
@@ -72,10 +73,23 @@ export function createServer(api: Api): McpServer {
     {
       description:
         'list every hobby project and its resources, with current sleep/running state. ' +
-        'mirrors `hobby ls`. takes no arguments.',
+        'mirrors `hobby ls`. takes no arguments. in a fleet, each project gains its node, and `elsewhere` ' +
+        'names the projects on other nodes, which can only be worked on there.',
       inputSchema: {},
     },
     async () => listTool(api)
+  )
+
+  server.registerTool(
+    'hobby_fleet_status',
+    {
+      description:
+        "the fleet this box is in: its members, who votes, which nodes answer, and which node has each project. " +
+        'mirrors `hobby fleet status`. read only and takes no arguments. `member: false` on a box in no fleet. ' +
+        'the other fleet commands are not tools on purpose: they hand out secrets or can break the fleet.',
+      inputSchema: {},
+    },
+    async () => fleetStatusTool(api)
   )
 
   server.registerTool(
@@ -98,6 +112,11 @@ export function createServer(api: Api): McpServer {
             'server settings from hobby\'s allowlist, for example {"shared_buffers": "256MB"}. mirrors --setting. ' +
               'pg_stat_statements needs {"shared_preload_libraries": "pg_stat_statements"} here'
           ),
+        on: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('in a fleet: the node to make it on, by label or id. refused unless it is the node this server runs on. mirrors --on'),
       },
     },
     async (args) => newTool(api, args)
@@ -284,7 +303,8 @@ export function createServer(api: Api): McpServer {
       description:
         'get the postgres connection string for a resource, including its superuser password in ' +
         'cleartext. mirrors the data path of `hobby connect <target>`. this is the only tool that ' +
-        'returns a working password; treat the result as a secret.',
+        'returns a working password; treat the result as a secret. in a fleet, a project on another node gives ' +
+        'that node and its address with a null connectionString: the password is only read on its own node.',
       inputSchema: {
         target: z.string().min(1).describe(TARGET_DESCRIPTION),
       },

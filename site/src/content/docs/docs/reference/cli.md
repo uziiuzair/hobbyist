@@ -169,7 +169,7 @@ Takes no flags.
 
 ## Projects and resources
 
-### `hobby new <name> [--empty] [--pin] [--extension <ext>...] [--setting <name=value>...]`
+### `hobby new <name> [--empty] [--pin] [--on <node>] [--extension <ext>...] [--setting <name=value>...]`
 
 Creates a project, puts a `postgres` resource named `primary` in it, boots that
 database once so it is initialised, and prints a connection string. The new
@@ -178,6 +178,10 @@ first real start out of crash recovery (`createPostgres`,
 `packages/pg/src/postgres.ts`). The first connection wakes it.
 
 `--empty` creates the project with nothing in it.
+
+`--on <node>` is for a box in a [fleet](#fleets): the node to make it on, by
+label or id. Only the box you are on works for now; naming another is refused
+(exit `4`), telling you to run it there. `hobby create project` takes it too.
 
 `--pin` creates the project pinned, so it never auto-sleeps, the same state
 `hobby pin` puts an existing project in. Without it the project takes the
@@ -247,10 +251,10 @@ not exist yet.
 
 Accepts `--json`.
 
-### `hobby create project <name> [--empty] [--pin] [--extension <ext>...] [--setting <name=value>...]`
+### `hobby create project <name> [--empty] [--pin] [--on <node>] [--extension <ext>...] [--setting <name=value>...]`
 
 The same command as `hobby new <name>`, under the name the newer commands
-use. Same flags (`--empty`, `--pin`, `--extension`, `--setting`), same output,
+use. Same flags (`--empty`, `--pin`, `--on`, `--extension`, `--setting`), same output,
 same exit codes. `project` has to be the first word after `create`.
 
 Accepts `--json`.
@@ -552,6 +556,15 @@ read.
 
 ## Lifecycle
 
+### `hobby projects`
+
+Project names, one per line. On a box in a [fleet](#fleets) it lists every
+project in the fleet with the node it is on, says when that node is not
+answering, and names any whose ownership is in conflict. If the fleet's index
+cannot be read, it lists this box's own projects, says why, and exits `1`.
+Signed in to a box as a person, a fleet-wide list is refused. `hobby ls`
+stays about this box, with resources and sleep states. Accepts `--json`.
+
 ### `hobby connect <target>`
 
 Opens `psql` against a Postgres resource. The connection string never becomes an
@@ -565,6 +578,10 @@ If `psql` is not on `PATH`, the connection string is printed instead, with a
 hint on installing it (`brew install libpq` and link or add it to `PATH` on
 macOS, `apt install postgresql-client` on Debian and Ubuntu), and the exit
 code is 1.
+
+In a [fleet](#fleets), a project on another node is not opened: you get the
+node and its address, never a password, and exit code 1. Run the command on
+that node.
 
 ### `hobby sleep <target> [--force]`
 
@@ -1050,6 +1067,162 @@ built. Exits `0`. Accepts `--json`, which prints `{ planned, built }`.
 exits `7`. On a box with no Organization it says that first, and points at
 `hobby create org`, still with exit `7`. Any other name is a usage error,
 exit `2`.
+
+## Fleets
+
+Several boxes joined into one fleet (ADR 0024) are being built. Making the
+fleet's authority, inviting a box, joining it, and making joined boxes voters
+in the fleet's index are built, and so is the index of which box has each
+project, so a project name is unique across the fleet. Commands are not passed
+on to another box yet, a joined box's certificates are not renewed yet, and a
+box cannot leave or be removed yet: those come in later phases.
+
+On a joined box, making or deleting a project needs the fleet's index: while
+it is out of reach both are refused, and everything already running carries
+on. A command for a project on another box is refused, saying which box has
+it.
+
+### `hobby fleet init --name <fleet> --host <dns name>`
+
+Run on the box that will be the fleet's authority, a Linux box installed
+with `./install.sh --fleet-authority` (as root), which puts Headscale, etcd
+and tailscale on it as system services and runs the daemon in authority
+mode. It refuses a box that is not Linux, is missing those services (exit
+`2`), or already has a project, an Organization or a fleet (exit `4`).
+
+It checks that `<dns name>` resolves, and warns, without stopping, when it
+cannot confirm the name points at this box (behind a provider's NAT it
+often cannot tell). It makes the fleet's two certificate authorities under
+`$HOBBY_HOME/fleet/authority/ca/`, writes Headscale's config and restarts
+it, brings the box onto the fleet's mesh, starts etcd as the fleet's only
+voter with authentication on, and publishes the first fleet document,
+signed by the fleet's certificate authority, with this box as its only
+member. It prints the fingerprints, the mesh address, etcd's address and
+the fleet listener's address (`https://<mesh address>:7438`).
+
+Last it prints the fleet's **recovery key**, once. It is kept nowhere: not on
+this box, not on any other. Write it down somewhere safe. Without it the
+fleet's exports cannot be opened, and a lost authority cannot be rebuilt.
+With `--recovery-key-out <file>` the key is written to that new file (mode
+`0600`, in the format the `age` command reads) instead of the terminal.
+
+Headscale gets its certificate from its built-in ACME, which needs
+`<dns name>` to point at this box and port 443 open to the internet. With
+`--tls-cert <file> --tls-key <file>` it uses that certificate and key
+instead, which must name `<dns name>`.
+
+If a step fails, it says which and exits non-zero. Running it again with the
+same `--name` and `--host` carries on from that step, and a recovery key
+already made is not made again. Another name or host, or a fleet whose steps
+are all done, is refused (exit `4`). Works on the box itself only, like
+`hobby create org`. Accepts `--json`, which needs `--recovery-key-out`, since
+the key never goes into JSON.
+
+### `hobby fleet invite [--expires 1h] [--no-vote] [--identity]`
+
+Run on the fleet's authority. Makes an invite for one box and prints its
+**join token** once. The token works once, and only until it expires: an
+hour by default, or what `--expires` says (minutes, hours or days, such as
+`30m` or `2d`, from 5 minutes to 7 days). The authority keeps only a hash of
+its secret, so a lost token is replaced by a new invite, never shown again.
+With `--out <file>` the token is written to that new file (mode `0600`)
+instead of the terminal. Move it to the new box as a file, never through a
+chat. `--no-vote` records that the box should never vote in the fleet's
+index (voting is not built yet). `--identity` lets a box that has an
+Organization join as the fleet's identity node; without it such a box is
+refused, and joining with an Organization needs a later identity phase, so
+it is refused for now either way. Works on the authority itself only.
+Accepts `--json`, which needs `--out`, since the token never goes into JSON.
+
+### `hobby fleet join --token-file <file> [--name <label>]`
+
+Run on a box installed with `./install.sh --fleet`, which puts tailscale and
+etcd on it. It brings the box onto the fleet's private network with the
+token, checks that the authority it reaches is the one the token names (its
+certificate must come from the fleet's certificate authority in the token),
+and gets the box's own certificates and the fleet's signed member list.
+`--name` is the label people see for the box; it defaults to the box's host
+name and must be unique in the fleet. It refuses a box that is already in a
+fleet, is a fleet's authority, or has an Organization (exit `4`). If the
+box's tailscale is logged in to another network, it refuses (exit `4`)
+rather than move it off; `--replace-tailnet` logs it out first.
+
+If the authority refuses the join (the label or a project name is taken,
+the invite expired or was used, among others), it lists every reason, takes
+the box off the network and undoes what the join wrote, and the invite is
+spent: ask for a new one. If a step fails for any other reason, it says which
+and exits non-zero, and `hobby fleet join --resume` carries on from that
+step with the same invite. After joining, `hobby create org` is refused on
+the box. Works on the box itself only. Accepts `--json`.
+
+### `hobby fleet status`
+
+Shows the fleet this box is in: each member, its role in the fleet document,
+whether its etcd is a voter, a learner or not running, whether it is healthy,
+and why a node that could vote does not (it joined with `--no-vote`, it has no
+direct path to a voter, it was demoted, or it waits for a second node). On the
+authority it also shows a voter change left half done, the voters that have
+not got the latest peer revocation list, the last two-voter windows, and when
+each of the box's fleet certificates expires. From the index it adds how many
+projects each node has, nodes not heard from lately, names in conflict, names
+that went missing and were put back, records this box has no project for, and
+whether the data folder belongs to this node. Works on the box itself only.
+Accepts `--json`.
+
+### `hobby fleet reconcile [--apply]`
+
+Compares this box's projects with the fleet's index now, which the box also
+does by itself at start and once a minute: missing records and names are put
+back, and records with no project here are removed. If there is
+more than one such record, and they are over half of the box's records or the
+box has no projects at all, it lists them and leaves them, since that usually
+means the box is looking at the wrong data; `--apply` removes them. Refused when the
+data folder does not belong to this node. Works on the box itself only.
+Accepts `--json`.
+
+### `hobby fleet names repair [--yes]`
+
+Run on the fleet's authority. Points every project name at the node that has
+the project, and settles names in conflict. It prints every change first and
+asks you to type `repair`; anything else changes nothing and exits `1`.
+`--yes` skips the question. It does only what it printed: if the index changed
+in between, it stops. With `--json` and no `--yes` it prints the plan and
+changes nothing. Works on the box itself only.
+
+### `hobby fleet voters promote`
+
+Run on the fleet's authority. The authority does this by itself once a
+minute; this runs it now. Voters are added two at a time, so the count stays
+odd (one, three, five at most): both nodes start etcd as learners, and once
+both have caught up they are promoted one after the other. If either does not
+catch up or a promotion fails, both are taken out again. Prints the nodes
+promoted and how long the fleet had two voters, or why no node qualifies.
+Works on the box itself only. Accepts `--json`.
+
+### `hobby fleet voters demote <node>`
+
+Run on the fleet's authority. Stops `<node>` (a label or node id) voting.
+To keep the count odd it first promotes a node that qualifies in its place,
+or, with none, demotes a second voter too. etcd's `member remove` comes first,
+then the node's etcd is stopped and its data removed, then its peer
+certificate is revoked and the list sent to every voter. The node stays out of
+voting until `hobby fleet voters allow <node>`. The authority is always a
+voter. Works on the box itself only. Accepts `--json`.
+
+### `hobby fleet voters allow <node>`
+
+Run on the fleet's authority. Lets a demoted node vote again; the next
+promotion pass may pick it. Works on the box itself only. Accepts `--json`.
+
+### `hobby fleet authority export --out <file>`
+
+Writes everything the authority holds to `<file>`, which must be a new file
+given as an absolute path: both certificate authorities and their keys, the
+authority's certificates, the fleet document, a copy of Headscale's database
+and its keys, the box's Tailscale state and a snapshot of etcd, in one tar
+encrypted to the fleet's recovery key (mode `0600`). Open it with
+`age -d -i <recovery key file> <file> | tar -x`. Restoring an authority from
+it is not built. Works on the authority itself only. Accepts `--json`.
 
 ## Exit codes
 

@@ -9,7 +9,8 @@
 
 import { spawn, spawnSync } from 'node:child_process'
 import { hostname } from 'node:os'
-import { existsSync } from 'node:fs'
+import { closeSync, existsSync, fsyncSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from 'node:fs'
+import { generateRecoveryKey, recoveryKeyFile } from '../daemon/fleet/recovery.js'
 import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { basename, dirname, join as joinPath, resolve as resolvePath } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -49,6 +50,22 @@ import {
   type RawResponse,
   createAdminOverSocket,
   createOrgOverSocket,
+  fleetExportOverSocket,
+  fleetRecoveryKeyOverSocket,
+  fleetInitOverSocket,
+  fleetInviteOverSocket,
+  fleetJoinOverSocket,
+  fleetStatusOverSocket,
+  type FleetListing,
+  type FleetStatusResponse,
+  fleetNamesRepairOverSocket,
+  fleetLeaveOverSocket,
+  fleetRemoveOverSocket,
+  fleetForgetProjectsOverSocket,
+  fleetReconcileOverSocket,
+  fleetVoterAllowOverSocket,
+  fleetVoterDemoteOverSocket,
+  fleetVotersPromoteOverSocket,
   orgStateOverSocket,
   setAdminPasswordOverSocket,
   setAdminRoleOverSocket,
@@ -392,7 +409,10 @@ export async function cmdDaemon(io: Io, paths: Paths, config: HobbyConfig): Prom
 
   const ctx = createDaemonContext({ paths, config })
   try {
-    await reconcile(ctx)
+    // Authority mode (HOBBY_FLEET_ROLE=authority) holds no projects and runs
+    // no Docker, so there is nothing to reconcile, and asking Docker would
+    // fail on a box that has none.
+    if (config.fleetRole !== 'authority') await reconcile(ctx)
     // The proxy runs as its own process and outlives a restart
     // (docs/proxy/specs/2026-11-18-proxy-outlives-the-daemon.md), unless
     // HOBBY_PROXY_MODE=in-process asks for the old single-process shape.
@@ -1268,14 +1288,14 @@ export async function cmdCron(c: Ctx, positionals: string[], flags: Flags): Prom
 export async function cmdNew(c: Ctx, positionals: string[], flags: Flags): Promise<number> {
   const name = positionals[0]
   if (name === undefined) {
-    throw new UsageError('usage: hobby new <name> [--empty] [--pin] [--extension <ext>...] [--setting <name=value>...]')
+    throw new UsageError('usage: hobby new <name> [--empty] [--pin] [--on <node>] [--extension <ext>...] [--setting <name=value>...]')
   }
 
   // `--pin`: born pinned awake, for the project that must never cold-start
   // (a production database on a box whose other projects all sleep).
   // Omitting the field, not sending a number, keeps the daemon's config
   // default in charge of the unpinned case.
-  const { project } = await c.api.createProject(name, flags.pin === true ? null : undefined)
+  const { project } = await c.api.createProject(name, flags.pin === true ? null : undefined, flagString(flags, 'on'))
 
   // `--empty`: a project and nothing else. A project is a namespace holding
   // typed resources (root CLAUDE.md's Scope section), not a database with a
@@ -1973,10 +1993,30 @@ function currentRemote(c: Ctx): { url: string } | null {
   }
 }
 
+async function projectElsewhere(c: Ctx, target: string): Promise<FleetListing['projects'][number] | null> {
+  const name = parseTarget(target).project
+  const { fleet } = await c.api.listProjects({ fleet: true })
+  return fleet?.projects.find((p) => p.name === name && p.node.id !== fleet.node.id) ?? null
+}
+
 export async function cmdConnect(c: Ctx, positionals: string[], flags: Flags): Promise<number> {
   const target = targetOrLinked(c, positionals, 'usage: hobby connect <target>')
-  const { resource } = await resolveTarget(c.api, target, c.config.project)
-  const { connectionString, tailnetConnectionString, publicConnectionString } = await c.api.getConnection(resource.id)
+  let resource: WireResource
+  try {
+    ;({ resource } = await resolveTarget(c.api, target, c.config.project))
+  } catch (err) {
+    // On a fleet node, a project on another node: where it is, and no
+    // password (ADR 0024 F5 "Reading a connection string").
+    const there = err instanceof HobbyError && err.code === 'conflict' ? await projectElsewhere(c, target) : null
+    if (there === null) throw err
+    if (flags.json) c.io.out(JSON.stringify({ connectionString: null, node: there.node }))
+    else {
+      c.io.out(`${there.name} is on ${there.node.label}, at ${there.node.address}.`)
+      c.io.err(`Run \`hobby connect ${target}\` on ${there.node.label} for its connection string: a password never leaves the node its database is on.`)
+    }
+    return 1
+  }
+  const { connectionString, tailnetConnectionString, publicConnectionString, node } = await c.api.getConnection(resource.id)
 
   // A remote daemon with the default proxyHost hands back 127.0.0.1, which
   // from this machine points at this machine (issue #113). Say so rather
@@ -1995,6 +2035,7 @@ export async function cmdConnect(c: Ctx, positionals: string[], flags: Flags): P
         connectionString,
         tailnetConnectionString: tailnetConnectionString ?? null,
         publicConnectionString: publicConnectionString ?? null,
+        ...(node === undefined ? {} : { node }),
       })
     )
     return 0
@@ -3353,6 +3394,677 @@ export async function cmdCreateOrg(io: Io, paths: Paths, positionals: string[], 
   }
   io.out('Sign in to Studio as an admin to add people.')
   return 0
+}
+
+// `hobby fleet init --name <fleet> --host <dns name> [--tls-cert <file>
+// --tls-key <file>] [--recovery-key-out <file>]`: make this box the authority
+// of a new fleet (ADR 0024; F1 of
+// docs/fleet/specs/2026-11-23-mesh-and-membership-design.md). Run on the box
+// itself, over the unix socket. The daemon makes the CAs, starts Headscale,
+// brings the box onto the mesh, starts etcd as the only voter and writes the
+// first fleet document. Run again with the same name and host after a
+// failure, it carries on from the step that failed.
+//
+// The recovery key (F1 step 6) is made here, in the CLI, and only its public
+// half goes to the daemon. The private half is written to
+// --recovery-key-out, created 0600 before anything else happens so a bad
+// path fails first and filled in before the daemon is asked, or printed
+// once, after which the daemon is told it was shown. --json never carries it: a JSON body is
+// what scripts log, so --json needs --recovery-key-out.
+export async function cmdFleetInit(io: Io, paths: Paths, positionals: string[], flags: Flags): Promise<number> {
+  const usage = 'usage: hobby fleet init --name <fleet> --host <dns name> [--tls-cert <file> --tls-key <file>] [--recovery-key-out <file>]'
+  const name = flags.name
+  const host = flags.host
+  const tlsCert = flags['tls-cert']
+  const tlsKey = flags['tls-key']
+  const keyOut = flags['recovery-key-out']
+  if (
+    positionals.length > 0 ||
+    typeof name !== 'string' ||
+    typeof host !== 'string' ||
+    (tlsCert !== undefined && typeof tlsCert !== 'string') ||
+    (tlsKey !== undefined && typeof tlsKey !== 'string') ||
+    (keyOut !== undefined && typeof keyOut !== 'string')
+  ) {
+    throw new UsageError(usage)
+  }
+  const json = flags.json === true
+  if (json && typeof keyOut !== 'string') {
+    throw new HobbyError('usage', 'with --json, give --recovery-key-out <file>', 'I never put the recovery key into JSON output, which scripts tend to log')
+  }
+  let keyFile: string | null = null
+  if (typeof keyOut === 'string') {
+    keyFile = resolvePath(io.cwd, keyOut)
+    try {
+      closeSync(openSync(keyFile, 'wx', 0o600))
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      throw new HobbyError(
+        'usage',
+        code === 'EEXIST' ? `${keyFile} already exists, and I will not write a recovery key over it` : `I cannot write the recovery key to ${keyFile}: ${String(code ?? err)}`,
+        'give --recovery-key-out a new file'
+      )
+    }
+  }
+  const key = await generateRecoveryKey()
+  const request = {
+    name,
+    host,
+    // The daemon reads the TLS files, from its own working directory.
+    ...(typeof tlsCert === 'string' ? { tlsCert: resolvePath(io.cwd, tlsCert) } : {}),
+    ...(typeof tlsKey === 'string' ? { tlsKey: resolvePath(io.cwd, tlsKey) } : {}),
+    recoveryRecipient: key.recipient,
+  }
+  // The private half is somewhere a person can get it before the daemon
+  // puts the public half to use, so stopping this command at any point
+  // loses no key (the review of 2026-12-24, S6). With a file that is now:
+  // it is whole and synced before the daemon hears of it. With none, the
+  // daemon first holds the recipient as pending, I print the key, and only
+  // then tell it the key was shown.
+  let result: Awaited<ReturnType<typeof fleetInitOverSocket>>
+  if (keyFile !== null) {
+    writeSynced(keyFile, recoveryKeyFile(key, name), 'w')
+    try {
+      result = await fleetInitOverSocket(paths.socketPath, { ...request, recoveryKeyShown: true })
+    } catch (err) {
+      rmSync(keyFile, { force: true })
+      throw err
+    }
+    // An earlier run made the key: this one's was not used.
+    if (!result.recoveryKey.made) rmSync(keyFile, { force: true })
+  } else {
+    result = await fleetInitOverSocket(paths.socketPath, request)
+  }
+  if (result.dns.warning !== null) io.err(`warning: ${result.dns.warning}`)
+  if (json) {
+    io.out(JSON.stringify({ ...result, recoveryKey: { ...result.recoveryKey, file: result.recoveryKey.made ? keyFile : null } }))
+    return 0
+  }
+  io.out(
+    result.resumed
+      ? `I carried on making the fleet ${result.fleet.name} from where it stopped.`
+      : `I made the two certificate authorities for the fleet ${result.fleet.name}, in ${result.ca.dir}.`
+  )
+  io.out(`  fleet CA  sha256 ${result.ca.fleet.sha256}  valid until ${result.ca.fleet.notAfter.slice(0, 10)}`)
+  io.out(`  peer CA   sha256 ${result.ca.peer.sha256}  valid until ${result.ca.peer.notAfter.slice(0, 10)}`)
+  io.out('Their keys never leave this box. Keep it safe: every node of the fleet will trust them.')
+  if (result.dns.verdict === 'here') {
+    io.out(`${result.fleet.host} points at this box (${result.dns.confirmedBy?.address}).`)
+  }
+  io.out(
+    `Headscale answers at ${result.headscale.serverUrl}, with ${result.headscale.tls === 'acme' ? 'a certificate from its built-in ACME' : 'the certificate you gave me'}.`
+  )
+  io.out(`This box is on the mesh as ${result.mesh.hostname}, at ${result.mesh.ip}.`)
+  io.out(`etcd ${result.etcd.version} is running as the only voter at ${result.etcd.endpoint}, with authentication on.`)
+  io.out(`The fleet document is at epoch ${result.fleetDocument.epoch}, signed by the fleet CA, with this box its only member.`)
+  io.out('')
+  if (!result.recoveryKey.made) {
+    io.out(`The recovery key was made on an earlier run and shown then. I keep only its public half, ${result.recoveryKey.recipient}.`)
+  } else if (keyFile !== null) {
+    io.out(`I wrote the fleet's recovery key to ${keyFile}, readable by you only.`)
+    io.out('Move it off this box now and keep it with your other recovery codes, off every box in the fleet.')
+    io.out('It is the only thing that opens the authority\'s exports, so without it a lost authority cannot be replaced.')
+  } else {
+    if (result.recoveryKey.replacedUnconfirmed) {
+      io.out('An earlier run stopped before it could show its recovery key. That key was never used; this one replaces it.')
+    }
+    io.out('This is the fleet\'s recovery key. I show it once and keep it nowhere:')
+    io.out('')
+    io.out(`  ${key.identity}`)
+    io.out('')
+    io.out('Write it down now and keep it with your other recovery codes, off every box in the fleet.')
+    io.out('It is the only thing that opens the authority\'s exports, so without it a lost authority cannot be replaced.')
+    // Shown: now the daemon may use it, and the fleet is finished.
+    try {
+      result = await fleetInitOverSocket(paths.socketPath, { ...request, recoveryKeyShown: true })
+    } catch (err) {
+      io.err('I could not tell the daemon the recovery key was shown, so the key above is not in use and the fleet is not finished.')
+      io.err('Run the same command again: I will make a new key and show it.')
+      throw err
+    }
+    io.out('')
+  }
+  io.out(
+    result.listener.running
+      ? `The fleet listener answers at ${result.listener.url}, to fleet certificates only.`
+      : `The fleet listener is not running: ${result.listener.reason ?? 'unknown'}.`
+  )
+  return 0
+}
+
+// A 0600 file that is on disk, not only in the page cache, when this
+// returns: what is written is a key the daemon is about to rely on.
+function writeSynced(path: string, text: string, flag: 'w' | 'wx'): void {
+  const fd = openSync(path, flag, 0o600)
+  try {
+    writeSync(fd, text)
+    fsyncSync(fd)
+  } finally {
+    closeSync(fd)
+  }
+}
+
+// `hobby fleet authority recovery-key [--out <file>]`: a new recovery key
+// for this authority (the spec's amendment of 2026-12-24). The pair is made
+// here and only the public half goes to the daemon, as at init. Every export
+// from now on is encrypted to the new key; the old key still opens the
+// exports made before, and nothing else. For a key that was lost, or one
+// that may have been seen.
+export async function cmdFleetAuthorityRecoveryKey(io: Io, paths: Paths, positionals: string[], flags: Flags): Promise<number> {
+  const out = flags.out
+  if (positionals.length > 0 || (out !== undefined && typeof out !== 'string')) {
+    throw new UsageError('usage: hobby fleet authority recovery-key [--out <file>]')
+  }
+  const json = flags.json === true
+  if (json && typeof out !== 'string') {
+    throw new HobbyError('usage', 'with --json, give --out <file>', 'I never put the recovery key into JSON output, which scripts tend to log')
+  }
+  const key = await generateRecoveryKey()
+  let keyFile: string | null = null
+  if (typeof out === 'string') {
+    keyFile = resolvePath(io.cwd, out)
+    // Whole and synced before the daemon hears of it.
+    try {
+      writeSynced(keyFile, recoveryKeyFile(key, 'this authority'), 'wx')
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      throw new HobbyError(
+        'usage',
+        code === 'EEXIST' ? `${keyFile} already exists, and I will not write a recovery key over it` : `I cannot write the recovery key to ${keyFile}: ${String(code ?? err)}`,
+        'give --out a new file'
+      )
+    }
+  }
+  let result: Awaited<ReturnType<typeof fleetRecoveryKeyOverSocket>>
+  try {
+    result = await fleetRecoveryKeyOverSocket(paths.socketPath, { recoveryRecipient: key.recipient })
+  } catch (err) {
+    if (keyFile !== null) rmSync(keyFile, { force: true })
+    throw err
+  }
+  if (json) {
+    io.out(JSON.stringify({ ...result, file: keyFile }))
+    return 0
+  }
+  io.out(`This authority now encrypts its exports to a new recovery key, ${result.recipient}.`)
+  io.out(`The old key, ${result.previous}, opens the exports made before now and nothing after.`)
+  if (keyFile !== null) {
+    io.out(`I wrote the new key to ${keyFile}, readable by you only.`)
+    io.out('Move it off this box now and keep it with your other recovery codes, off every box in the fleet.')
+  } else {
+    io.out('This is the new recovery key. I show it once and keep it nowhere:')
+    io.out('')
+    io.out(`  ${key.identity}`)
+    io.out('')
+    io.out('Write it down now and keep it with your other recovery codes, off every box in the fleet.')
+    io.out('If you lose it before then, run this command again.')
+  }
+  io.out('Make an export with it now: `hobby fleet authority export --out <file>`.')
+  return 0
+}
+
+// `hobby fleet authority export --out <file>`: the authority's state as one
+// tar encrypted to the recovery key (F7 "Losing the authority",
+// fleet/export.ts). The daemon writes the file, 0600, and refuses one that
+// exists. Only the recovery key opens it, and no box holds that.
+export async function cmdFleetAuthorityExport(io: Io, paths: Paths, positionals: string[], flags: Flags): Promise<number> {
+  const out = flags.out
+  if (positionals.length > 0 || typeof out !== 'string') {
+    throw new UsageError('usage: hobby fleet authority export --out <file>')
+  }
+  const result = await fleetExportOverSocket(paths.socketPath, { out: resolvePath(io.cwd, out) })
+  if (flags.json === true) {
+    io.out(JSON.stringify(result))
+    return 0
+  }
+  io.out(`I wrote the authority of ${result.fleet.name} to ${result.out}, ${result.bytes} bytes, encrypted to the recovery key ${result.recipient}.`)
+  io.out(`It holds the CAs, this box's certificates, the fleet document at epoch ${result.epoch}, Headscale's database and keys, tailscaled's state and an etcd snapshot.`)
+  io.out('Only the recovery key opens it. Keep a copy off this box.')
+  return 0
+}
+
+// `hobby fleet invite [--expires 1h] [--no-vote] [--identity] [--out <file>]`,
+// on the authority (F2 "Inviting", fleet/invites.ts). The token is shown
+// once, or written to a new 0600 file with --out and not shown at all. It
+// is never logged, so --json, which scripts log, needs --out and never
+// carries it.
+export async function cmdFleetInvite(io: Io, paths: Paths, positionals: string[], flags: Flags): Promise<number> {
+  const usage = 'usage: hobby fleet invite [--expires 1h] [--no-vote] [--identity] [--out <file>]'
+  const expires = flags.expires
+  const out = flags.out
+  if (positionals.length > 0 || (expires !== undefined && typeof expires !== 'string') || (out !== undefined && typeof out !== 'string')) {
+    throw new UsageError(usage)
+  }
+  const json = flags.json === true
+  if (json && typeof out !== 'string') {
+    throw new HobbyError('usage', 'with --json, give --out <file>', 'I never put a join token into JSON output, which scripts tend to log')
+  }
+  let outFile: string | null = null
+  if (typeof out === 'string') {
+    outFile = resolvePath(io.cwd, out)
+    try {
+      closeSync(openSync(outFile, 'wx', 0o600))
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      throw new HobbyError(
+        'usage',
+        code === 'EEXIST' ? `${outFile} already exists, and I will not write a join token over it` : `I cannot write the join token to ${outFile}: ${String(code ?? err)}`,
+        'give --out a new file'
+      )
+    }
+  }
+  let result: Awaited<ReturnType<typeof fleetInviteOverSocket>>
+  try {
+    result = await fleetInviteOverSocket(paths.socketPath, {
+      ...(typeof expires === 'string' ? { expires } : {}),
+      ...(flags['no-vote'] === true ? { noVote: true } : {}),
+      ...(flags.identity === true ? { identity: true } : {}),
+    })
+  } catch (err) {
+    if (outFile !== null) rmSync(outFile, { force: true })
+    throw err
+  }
+  if (outFile !== null) writeFileSync(outFile, `${result.token}\n`, { mode: 0o600 })
+  if (json) {
+    io.out(JSON.stringify({ invite: result.invite, fleet: result.fleet, tokenFile: outFile }))
+    return 0
+  }
+  const until = result.invite.expiresAt.replace('T', ' ').slice(0, 16)
+  if (outFile !== null) {
+    io.out(`I wrote an invite to the fleet ${result.fleet.name} to ${outFile}, readable by you only. It works once, until ${until} UTC.`)
+  } else {
+    io.out(`This is an invite to the fleet ${result.fleet.name}. It works once, until ${until} UTC, and I show it only now:`)
+    io.out('')
+    io.out(`  ${result.token}`)
+    io.out('')
+  }
+  io.out('Move it to the new box as a file, never through a chat, and run there:')
+  io.out('  hobby fleet join --token-file <file> [--name <label>]')
+  if (result.invite.identity) io.out('It lets a box that has an Organization join as the fleet\'s identity node.')
+  return 0
+}
+
+// `hobby fleet join --token-file <file> [--name <label>] [--replace-tailnet]`,
+// or `hobby fleet join --resume`, on a data node installed with
+// `install.sh --fleet` (F2 "Joining", fleet/join.ts). The CLI reads the
+// token file; the daemon does the rest.
+export async function cmdFleetJoin(io: Io, paths: Paths, positionals: string[], flags: Flags): Promise<number> {
+  const usage = 'usage: hobby fleet join --token-file <file> [--name <label>] [--replace-tailnet]\n       hobby fleet join --resume'
+  const tokenFile = flags['token-file']
+  const label = flags.name
+  const resume = flags.resume === true
+  if (
+    positionals.length > 0 ||
+    (tokenFile !== undefined && typeof tokenFile !== 'string') ||
+    (label !== undefined && typeof label !== 'string') ||
+    resume === (typeof tokenFile === 'string') ||
+    (resume && label !== undefined)
+  ) {
+    throw new UsageError(usage)
+  }
+  const replaceTailnet = flags['replace-tailnet'] === true
+  let input: Parameters<typeof fleetJoinOverSocket>[1]
+  if (typeof tokenFile === 'string') {
+    let token: string
+    try {
+      token = readFileSync(resolvePath(io.cwd, tokenFile), 'utf8').trim()
+    } catch (err) {
+      throw new HobbyError('usage', `I cannot read the join token from ${tokenFile}: ${(err as NodeJS.ErrnoException).code ?? String(err)}`)
+    }
+    input = { token, ...(typeof label === 'string' ? { label } : {}), ...(replaceTailnet ? { replaceTailnet } : {}) }
+  } else {
+    input = { resume: true, ...(replaceTailnet ? { replaceTailnet } : {}) }
+  }
+  const result = await fleetJoinOverSocket(paths.socketPath, input)
+  if (flags.json === true) {
+    io.out(JSON.stringify(result))
+    return 0
+  }
+  io.out(
+    result.resumed
+      ? `I carried on and finished joining this box to the fleet ${result.fleet.name}.`
+      : `This box is now a member of the fleet ${result.fleet.name}, as ${result.node.label}.`
+  )
+  io.out(`  node id    ${result.node.id}`)
+  io.out(`  mesh       ${result.node.meshIp}`)
+  io.out(`  authority  ${result.authority.listener}`)
+  io.out(`The fleet document is at epoch ${result.fleetDocument.epoch}, with ${result.fleetDocument.members.length} members. This box holds its own certificates from the fleet's CA.`)
+  io.out('The authority makes it a voter in the index if it qualifies; `hobby fleet status` says.')
+  if (result.index !== null) {
+    if (result.index.registered.length > 0) io.out(`Its projects are in the fleet's index: ${result.index.registered.join(', ')}.`)
+    for (const n of result.index.nameless) io.err(`${n.name} keeps running here, but ${n.node} already has that name in the fleet.`)
+    if (result.index.error !== null) io.err(`I could not put its projects in the index yet (${result.index.error}). I try again every minute.`)
+  }
+  return 0
+}
+
+// `hobby fleet status [--json]`, on the authority or a node (Surface,
+// fleet/status.ts): the members, who votes, etcd's health as this box sees
+// it, and why a node does not vote.
+export async function cmdFleetStatus(io: Io, paths: Paths, positionals: string[], flags: Flags): Promise<number> {
+  if (positionals.length > 0) throw new UsageError('usage: hobby fleet status [--json]')
+  const status = await fleetStatusOverSocket(paths.socketPath)
+  if (flags.json === true) {
+    io.out(JSON.stringify(status))
+    return 0
+  }
+  if (typeof status.fault === 'string') {
+    io.err(`The fleet part of this box is off: ${status.fault}.`)
+    io.err("Its own projects keep running. Put the file back from a backup of this box's fleet folder, then restart the daemon.")
+    return 1
+  }
+  if (!status.member) {
+    io.out('This box is not in a fleet.')
+    return 0
+  }
+  if (typeof status.removed === 'string') {
+    // F6 "removed from fleet": said first, and plainly, since nothing below
+    // can be asked of a fleet that no longer knows this box.
+    io.err(`This box was removed from the fleet ${status.fleet?.name ?? ''}: ${status.removed}.`)
+    io.err('Its own projects keep running, as on a single box. `hobby fleet leave --force` makes it one again. To bring it back, the fleet owner runs `hobby fleet forget-projects` for it on the authority, and it joins with a new invite.')
+  }
+  if (status.leaving !== null && status.leaving !== undefined) io.err('This box began leaving the fleet and has not finished. Run `hobby fleet leave` again to carry on.')
+  io.out(`The fleet ${status.fleet?.name ?? ''} (${status.fleet?.host ?? ''}), document epoch ${status.epoch ?? 'unknown'}. This box is ${status.node?.label ?? ''}, ${status.role === 'authority' ? 'the authority' : status.role === 'voter' ? 'a voter' : 'not a voter'}.`)
+  io.out(
+    status.etcd.reachable
+      ? `etcd has ${status.etcd.voters} voting member${status.etcd.voters === 1 ? '' : 's'}${status.etcd.learners > 0 ? ` and ${status.etcd.learners} learner${status.etcd.learners === 1 ? '' : 's'}` : ''}.`
+      : `I could not reach etcd: ${status.etcd.error ?? 'no voter is listed'}.`
+  )
+  for (const alarm of status.etcd.alarms ?? []) {
+    if (alarm.startsWith('NOSPACE')) io.err(`etcd has raised ${alarm}: the index is full and takes no writes. The authority compacts and defragments it every minute, and says in its log when it cannot.`)
+    else io.err(`etcd has raised ${alarm}: that member's data failed etcd's own check, and I leave it for you to look at.`)
+  }
+  for (const m of status.members) {
+    const health = m.health === null ? '' : m.health.ok ? `  healthy, ${m.health.ms} ms` : `  not answering: ${m.health.error ?? ''}`
+    io.out(`  ${m.label.padEnd(16)} ${m.role.padEnd(9)} ${m.meshAddress.padEnd(16)} etcd ${m.etcd}${health}`)
+    if (m.why !== null) io.out(`    not a voter: ${m.why}`)
+  }
+  if (status.voters !== null) {
+    if (status.voters.change !== null) io.out(`A voter change is unfinished (${status.voters.change}); the next pass finishes or undoes it.`)
+    if (status.voters.crlBehind.length > 0) io.out(`These voters wait for the newest peer revocation list: ${status.voters.crlBehind.join(', ')}.`)
+    const last = status.voters.windows[status.voters.windows.length - 1]
+    if (last !== undefined) io.out(`The last promotion of two had the fleet at two voters for ${last.ms} ms.`)
+  }
+  for (const r of status.removals ?? []) {
+    io.err(`${r.kind === 'leave' ? `${r.label} is leaving` : `Removing ${r.label}`} is not finished${r.waiting === null ? '' : ` (${r.waiting})`}. I try again every minute${r.kind === 'remove' ? `, and so does \`hobby fleet remove ${r.label}\`` : ''}.`)
+  }
+  if (status.index !== null) printIndexStatus(io, status)
+  for (const c of status.certificates) {
+    if (c.level === 'error') io.err(`The ${c.file} certificate expires on ${c.notAfter.slice(0, 10)}, in under 14 days, and has not been renewed.`)
+    else if (c.level === 'warning') io.out(`The ${c.file} certificate expires on ${c.notAfter.slice(0, 10)}; it renews once the authority answers.`)
+  }
+  return 0
+}
+
+// The project index part of `hobby fleet status` (F4).
+function printIndexStatus(io: Io, status: FleetStatusResponse): void {
+  const index = status.index
+  if (index === null) return
+  if (index.stamp !== 'ok') {
+    io.err("This box's data folder does not belong to the fleet node it is set up as, so I write nothing to the fleet's index.")
+    io.err('Its projects here keep running. If you moved or restored HOBBY_HOME, put back the state.db that belongs to this node and restart the daemon.')
+  }
+  if (index.error !== null) {
+    io.err(`I could not read the project index: ${index.error}. Projects keep running; making and deleting them waits.`)
+  } else {
+    const away = status.members.filter((m) => m.live === false).map((m) => m.label)
+    if (away.length > 0) io.out(`Not heard from lately: ${away.join(', ')}.`)
+    io.out(index.projects.length === 0 ? 'No projects in the fleet yet.' : 'Projects:')
+    for (const p of index.projects) io.out(`  ${p.name.padEnd(24)} ${p.node.label}${p.node.live ? '' : '  (that node is not answering)'}`)
+    for (const p of index.ownerGone) io.out(`  ${p.name.padEnd(24)} ${p.node.label}  ownerGone`)
+    if (index.ownerGone.length > 0) {
+      const gone = [...new Set(index.ownerGone.map((p) => p.node.label))]
+      io.out(`ownerGone: that node was removed, and the project is on its disk, not in the fleet. \`hobby fleet forget-projects ${gone.length === 1 ? gone[0] : '<node>'}\` on the authority frees the names.`)
+    }
+  }
+  if (index.conflicts.length > 0) {
+    io.err('Ownership in conflict, so changes to these wait. `hobby fleet names repair` on the authority settles it:')
+    for (const c of index.conflicts) io.err(`  ${c.name}: ${c.reason}`)
+  }
+  for (const n of index.nameless) io.err(`${n.name} keeps running here without a name in the fleet: ${n.node} has it. Move its data to a new name and delete this one when you are ready.`)
+  if (index.recreated.length > 0) {
+    io.out('Names I found missing from the index and put back (an interrupted delete, or another node removing names):')
+    for (const r of index.recreated) io.out(`  ${r.name}  ${r.at}`)
+  }
+  if (index.candidates.length > 0) {
+    io.out(`In the index for this node, with no project here: ${index.candidates.map((c) => c.name).join(', ')}.`)
+    io.out(index.held ? 'That is a lot at once, so I left them. If they really are gone, `hobby fleet reconcile --apply` removes them.' : 'The next pass removes them.')
+  }
+  if (index.reconcileError !== null) io.err(`The last pass over the index did not finish: ${index.reconcileError}`)
+}
+
+// `hobby projects`: every project in the fleet and the node it is on, from
+// any node (F5 "Before Phase E"). On a box in no fleet, its own projects.
+export async function cmdProjects(c: Ctx, positionals: string[], flags: Flags): Promise<number> {
+  if (positionals.length > 0) throw new UsageError('usage: hobby projects [--json]')
+  const { projects, fleet } = await c.api.listProjects({ fleet: true })
+  if (flags.json === true) {
+    c.io.out(JSON.stringify({ projects, fleet: fleet ?? null }))
+    return 0
+  }
+  if (fleet === undefined || fleet === null) {
+    if (projects.length === 0) c.io.out('no projects yet. `hobby new <name>` makes one')
+    for (const p of projects) c.io.out(p.name)
+    return 0
+  }
+  if (fleet.error !== null) {
+    for (const p of projects) c.io.out(`${p.name.padEnd(24)} ${fleet.node.label}`)
+    c.io.err(`These are the projects on ${fleet.node.label} only. I could not read the fleet's index: ${fleet.error}`)
+    return 1
+  }
+  if (fleet.projects.length === 0) c.io.out('No projects in the fleet yet. `hobby new <name>` makes one.')
+  for (const p of fleet.projects) c.io.out(`${p.name.padEnd(24)} ${p.node.label}${p.node.live ? '' : '  (that node is not answering)'}`)
+  for (const p of fleet.ownerGone) c.io.out(`${p.name.padEnd(24)} ${p.node.label}  (ownerGone: that node was removed, and the project is on its disk)`)
+  const listed = new Set([...fleet.projects.map((p) => p.id)])
+  const disputed = new Set(fleet.conflicts.map((x) => x.name))
+  for (const p of projects) if (!listed.has(p.id) && !disputed.has(p.name)) c.io.out(`${p.name.padEnd(24)} ${fleet.node.label}  (here, not in the index)`)
+  for (const x of fleet.conflicts) c.io.err(`ownership of ${x.name} is in conflict, see "hobby fleet status"`)
+  return 0
+}
+
+// `hobby fleet reconcile [--apply]`: this node's pass over the index, now.
+export async function cmdFleetReconcile(io: Io, paths: Paths, positionals: string[], flags: Flags): Promise<number> {
+  if (positionals.length > 0) throw new UsageError('usage: hobby fleet reconcile [--apply] [--json]')
+  const result = await fleetReconcileOverSocket(paths.socketPath, { apply: flags.apply === true })
+  if (flags.json === true) {
+    io.out(JSON.stringify(result))
+    return 0
+  }
+  if (result.registered.length > 0) io.out(`I put these in the index: ${result.registered.join(', ')}.`)
+  if (result.recreated.length > 0) io.out(`I put back missing names: ${result.recreated.join(', ')}.`)
+  if (result.removed.length > 0) io.out(`I removed records with no project here: ${result.removed.join(', ')}.`)
+  if (result.candidates.length > 0) {
+    io.out(`These are in the index for this node, and I have no project for them: ${result.candidates.map((c) => c.name).join(', ')}.`)
+    io.out('That is a lot at once, so I left them. If they really are gone, run `hobby fleet reconcile --apply`.')
+  }
+  for (const c of result.conflicts) io.err(`${c.name} is in conflict: ${c.reason}. \`hobby fleet names repair\` on the authority settles it.`)
+  for (const n of result.nameless) io.err(`${n.name} keeps running here without a name in the fleet: ${n.node} has it.`)
+  if (Object.values(result).every((list) => list.length === 0)) io.out('The index matches the projects on this box.')
+  return 0
+}
+
+// `hobby fleet names repair [--yes]`, on the authority: every change printed
+// first, then done once confirmed, and only if the index still says the same.
+export async function cmdFleetNamesRepair(io: Io, paths: Paths, positionals: string[], flags: Flags): Promise<number> {
+  if (positionals.length > 0) throw new UsageError('usage: hobby fleet names repair [--yes] [--json]')
+  const plan = await fleetNamesRepairOverSocket(paths.socketPath, {})
+  const json = flags.json === true
+  if (plan.changes.length === 0 && plan.conflicts.length === 0) {
+    io.out(json ? JSON.stringify(plan) : 'Every name already points at its project, and nothing is in conflict. I changed nothing.')
+    return 0
+  }
+  if (!json) {
+    io.out(plan.changes.length === 0 ? 'No name needs to change. Repairing records these owners as settled, which ends the conflicts below.' : 'I would change these names:')
+    for (const c of plan.changes) {
+      const from = c.fromLabel === null ? 'nothing' : c.fromLabel
+      io.out(c.toLabel === null ? `  ${c.name}: remove it (it points at ${from}, and no node has the project)` : `  ${c.name}: from ${from} to ${c.toLabel}`)
+      if (c.lastSeenLabel !== null) io.err(`    careful: I last confirmed this project on ${c.lastSeenLabel}, not ${c.toLabel ?? ''}. If you did not expect that, stop and find out why.`)
+    }
+    if (plan.conflicts.length > 0) io.out('In conflict now:')
+    for (const c of plan.conflicts) io.out(`  ${c.name}: ${c.reason}`)
+  }
+  if (flags.yes !== true) {
+    if (json) {
+      io.out(JSON.stringify(plan))
+      return 0
+    }
+    io.out('type "repair" to do this:')
+    if ((await io.readLine()).trim() !== 'repair') {
+      io.err('confirmation did not match, so I changed nothing')
+      return 1
+    }
+  }
+  const done = await fleetNamesRepairOverSocket(paths.socketPath, { changes: plan.changes })
+  if (json) io.out(JSON.stringify(done))
+  else if (done.applied) io.out('Done. Every node follows within a minute.')
+  if (done.skipped.length > 0) io.err(`These changed while I worked, so I left them and settled nothing: ${done.skipped.join(', ')}. Run it again.`)
+  else for (const c of done.conflicts) io.err(`Still in conflict: ${c.name}: ${c.reason}`)
+  return done.applied && done.conflicts.length === 0 ? 0 : 1
+}
+
+// `hobby fleet leave [--force] [--drop-identity]`, on a data node (F6,
+// fleet/leave.ts). Every project on the box keeps running.
+export async function cmdFleetLeave(io: Io, paths: Paths, positionals: string[], flags: Flags): Promise<number> {
+  if (positionals.length > 0) throw new UsageError('usage: hobby fleet leave [--force] [--drop-identity] [--json]')
+  const result = await fleetLeaveOverSocket(paths.socketPath, { force: flags.force === true, dropIdentity: flags['drop-identity'] === true })
+  if (flags.json === true) {
+    io.out(JSON.stringify(result))
+    return 0
+  }
+  const fleet = result.fleet === null ? 'its fleet' : `the fleet ${result.fleet}`
+  if (result.forced) {
+    io.out(`This box is out of ${fleet} on its own side: I stopped its etcd, logged it out of the mesh, and removed its fleet keys and settings.`)
+    if (result.removeCommand !== null) {
+      io.err(`The fleet may still list this box, since I did not ask it. On the authority, run:`)
+      io.err(`  ${result.removeCommand}`)
+      io.err('Until then its place in the fleet, and in etcd if it voted, is still held.')
+    }
+  } else {
+    io.out(`This box has left ${fleet}. The authority took it out, and I stopped its etcd, logged it out of the mesh, and removed its fleet keys and settings.`)
+    if (result.released.length > 0) io.out(`These names are free in the fleet again: ${result.released.join(', ')}.`)
+    if (result.replacedBy !== null) io.out(`${result.replacedBy} was made a voter in its place.`)
+    if (result.alsoDemoted.length > 0) io.out(`${result.alsoDemoted.join(' and ')} stopped voting too, so the fleet keeps an odd number of voters.`)
+  }
+  for (const note of result.notes) io.out(`  ${note}`)
+  io.out(result.projects === 0 ? 'It is a single box again.' : `Its ${result.projects === 1 ? 'project keeps' : `${result.projects} projects keep`} running, and it is a single box again.`)
+  return 0
+}
+
+// `hobby fleet remove <node> [--yes]`, on the authority (F6,
+// fleet/removal.ts), for a node that is gone or must be cut off.
+export async function cmdFleetRemove(io: Io, paths: Paths, positionals: string[], flags: Flags): Promise<number> {
+  const [node, ...extra] = positionals
+  if (node === undefined || extra.length > 0) throw new UsageError('usage: hobby fleet remove <node> [--yes] [--json]')
+  const json = flags.json === true
+  if (flags.yes !== true) {
+    if (json) throw new UsageError('hobby fleet remove --json needs --yes: it cannot ask')
+    io.out(`Removing ${node} cuts it off the fleet for good: off the mesh, out of etcd, its certificates revoked. Its projects stay on its own disk, and the fleet keeps their names until you forget them.`)
+    io.out(`type "${node}" to remove it:`)
+    if ((await io.readLine()).trim() !== node) {
+      io.err('confirmation did not match, so I removed nothing')
+      return 1
+    }
+  }
+  const result = await fleetRemoveOverSocket(paths.socketPath, node)
+  if (json) {
+    io.out(JSON.stringify(result))
+    return 0
+  }
+  if (result.already) {
+    io.out(`${result.node.label} was removed from the fleet already. I changed nothing.`)
+    return 0
+  }
+  io.out(`${result.node.label} is out of the fleet: off the mesh first, ${result.wasVoter ? 'then out of etcd, ' : ''}then out of the fleet document with its certificates revoked and its etcd user deleted.`)
+  if (result.replacedBy !== null) io.out(`${result.replacedBy} was made a voter in its place.`)
+  if (result.alsoDemoted.length > 0) io.out(`${result.alsoDemoted.join(' and ')} stopped voting too, so the fleet keeps an odd number of voters.`)
+  for (const note of result.notes) io.out(`  ${note}`)
+  if (result.wasVoter) io.out(`The voters are ${result.voters.join(', ')}.`)
+  if (result.ownerGone.length > 0) {
+    io.out(`Its projects are still on its disk, and their names stay taken, marked ownerGone: ${result.ownerGone.join(', ')}.`)
+    io.out(`\`hobby fleet forget-projects ${result.node.label}\` deletes those records and frees the names. I cannot bring the projects back on another node.`)
+  }
+  return 0
+}
+
+// `hobby fleet forget-projects <node> [--yes]`, on the authority (F6):
+// what it would delete is printed first, then done once confirmed.
+export async function cmdFleetForgetProjects(io: Io, paths: Paths, positionals: string[], flags: Flags): Promise<number> {
+  const [node, ...extra] = positionals
+  if (node === undefined || extra.length > 0) throw new UsageError('usage: hobby fleet forget-projects <node> [--yes] [--json]')
+  const json = flags.json === true
+  const plan = await fleetForgetProjectsOverSocket(paths.socketPath, node, {})
+  if (plan.keys === 0 && flags.yes !== true) {
+    io.out(json ? JSON.stringify(plan) : `The index holds nothing of ${plan.node.label}. I changed nothing.`)
+    return 0
+  }
+  if (!json) {
+    io.out(`I would delete what ${plan.node.label} left in the index:`)
+    if (plan.projects.length > 0) io.out(`  project records: ${plan.projects.join(', ')}`)
+    if (plan.names.length > 0) io.out(`  names, free for any node after: ${plan.names.join(', ')}`)
+    io.out("The data itself is on that box's disk and is not touched. The fleet forgets it had these projects.")
+  }
+  if (flags.yes !== true) {
+    if (json) {
+      io.out(JSON.stringify(plan))
+      return 0
+    }
+    io.out('type "forget" to do this:')
+    if ((await io.readLine()).trim() !== 'forget') {
+      io.err('confirmation did not match, so I deleted nothing')
+      return 1
+    }
+  }
+  const done = await fleetForgetProjectsOverSocket(paths.socketPath, node, { confirm: plan })
+  if (json) io.out(JSON.stringify(done))
+  else io.out(`Done. The fleet no longer lists ${done.node.label}'s projects${done.names.length > 0 ? `, and ${done.names.join(', ')} can be used again` : ''}.`)
+  return 0
+}
+
+// `hobby fleet voters promote | demote <node> | allow <node>`, on the
+// authority (F3, fleet/voters.ts). Promotion also runs by itself every
+// minute; this runs a pass now.
+export async function cmdFleetVoters(io: Io, paths: Paths, positionals: string[], flags: Flags): Promise<number> {
+  const usage = 'usage: hobby fleet voters promote\n       hobby fleet voters demote <node>\n       hobby fleet voters allow <node>'
+  const [verb, node, ...extra] = positionals
+  if (extra.length > 0 || (verb === 'promote' && node !== undefined) || ((verb === 'demote' || verb === 'allow') && node === undefined)) throw new UsageError(usage)
+  if (verb === 'promote') {
+    const result = await fleetVotersPromoteOverSocket(paths.socketPath)
+    if (flags.json === true) {
+      io.out(JSON.stringify(result))
+      return 0
+    }
+    if (result.resumed !== null) io.out(`I ${result.resumed.charAt(0).toLowerCase()}${result.resumed.slice(1)}.`)
+    if (result.promoted.length > 0) {
+      io.out(`I promoted ${result.promoted.join(' and ')} to voters${result.windowMs !== null ? `. The fleet had two voters for ${result.windowMs} ms` : ''}.`)
+    } else {
+      io.out('No node was promoted.')
+    }
+    io.out(`The voters are ${result.voters.join(', ')}.`)
+    for (const [id, why] of Object.entries(result.reasons)) io.out(`  ${id}: ${why}`)
+    return 0
+  }
+  if (verb === 'demote') {
+    const result = await fleetVoterDemoteOverSocket(paths.socketPath, node as string)
+    if (flags.json === true) {
+      io.out(JSON.stringify(result))
+      return 0
+    }
+    io.out(result.demoted.length > 0 ? `${result.demoted.join(' and ')} no longer ${result.demoted.length === 1 ? 'votes' : 'vote'}: taken out of etcd, then their peer certificates revoked.` : 'No voter was demoted.')
+    if (result.replacedBy !== null) io.out(`${result.replacedBy} was promoted first, so the fleet kept its number of voters.`)
+    for (const note of result.notes) io.out(`  ${note}`)
+    io.out(`The voters are ${result.voters.join(', ')}. ${node as string} stays out of voting until \`hobby fleet voters allow ${node as string}\`.`)
+    return 0
+  }
+  if (verb === 'allow') {
+    const result = await fleetVoterAllowOverSocket(paths.socketPath, node as string)
+    if (flags.json === true) {
+      io.out(JSON.stringify(result))
+      return 0
+    }
+    io.out(`${result.node} may vote again; the next pass promotes it if it qualifies.`)
+    return 0
+  }
+  throw new UsageError(usage)
 }
 
 // What `hobby add` will one day offer. Capabilities, not software: a person

@@ -65,6 +65,7 @@ export interface NewArgs {
   name: string
   extensions?: string[]
   settings?: Record<string, string>
+  on?: string
 }
 
 export interface PgConfigSetArgs {
@@ -191,10 +192,22 @@ export interface QueueSetRetentionArgs {
 // wire response no longer has).
 export async function listTool(api: Api): Promise<ToolResult> {
   return run(async () => {
-    const { projects } = await api.listProjects()
+    // On a fleet node every project gains its node, and the ones on other
+    // nodes are listed by name and node only: their state is read there
+    // (ADR 0024 F5).
+    const { projects, fleet } = await api.listProjects({ fleet: true })
     const details = await Promise.all(projects.map((project) => api.getProject(project.name)))
+    if (fleet === undefined || fleet === null) {
+      return { projects: details.map(({ project, resources }) => ({ project, resources })) }
+    }
     return {
-      projects: details.map(({ project, resources }) => ({ project, resources })),
+      projects: details.map(({ project, resources }) => ({ project, resources, node: fleet.node })),
+      elsewhere: fleet.projects.filter((p) => p.node.id !== fleet.node.id),
+      conflicts: fleet.conflicts,
+      // Projects of nodes that were removed: the data is on that box's
+      // disk, and nothing can be asked of them here (ADR 0024 F6).
+      ...(fleet.ownerGone.length === 0 ? {} : { ownerGone: fleet.ownerGone }),
+      ...(fleet.error === null ? {} : { fleetIndexError: fleet.error }),
     }
   })
 }
@@ -210,7 +223,7 @@ export async function listTool(api: Api): Promise<ToolResult> {
 // tool that actually carries the credential.
 export async function newTool(api: Api, args: NewArgs): Promise<ToolResult> {
   return run(async () => {
-    const { project } = await api.createProject(args.name)
+    const { project } = await (args.on === undefined ? api.createProject(args.name) : api.createProject(args.name, undefined, args.on))
     const { resource } = await api.createResource(project.name, {
       kind: 'postgres',
       name: 'primary',
@@ -292,9 +305,26 @@ export async function diffTool(api: Api, args: DiffArgs): Promise<ToolResult> {
 // reimplemented.
 export async function connectionStringTool(api: Api, args: TargetArgs): Promise<ToolResult> {
   return run(async () => {
-    const { resource } = await resolveTarget(api, args.target)
-    return await api.getConnection(resource.id)
+    try {
+      const { resource } = await resolveTarget(api, args.target)
+      return await api.getConnection(resource.id)
+    } catch (err) {
+      // On another node of the fleet: where, and never a password, as
+      // `hobby connect` answers (ADR 0024 F5).
+      if (!(err instanceof HobbyError) || err.code !== 'conflict') throw err
+      const name = args.target.split('/')[0]
+      const { fleet } = await api.listProjects({ fleet: true })
+      const there = fleet?.projects.find((p) => p.name === name && p.node.id !== fleet.node.id)
+      if (there === undefined) throw err
+      return { connectionString: null, node: there.node, hint: err.message }
+    }
   })
+}
+
+// Mirrors `hobby fleet status`, read only. The fleet's other verbs are left
+// out on purpose (docs/mcp/CLAUDE.md, the 2026-12-23 amendment).
+export async function fleetStatusTool(api: Api): Promise<ToolResult> {
+  return run(async () => await api.fleetStatus())
 }
 
 // Mirrors `hobby sleep <target>`: resolve to one resource, POST stop. The

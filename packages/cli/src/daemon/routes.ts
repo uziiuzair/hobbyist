@@ -43,6 +43,19 @@ import {
   type Identity,
 } from '@hobby.sh/identity'
 import { ensureIdentity } from './identity.js'
+import { replaceRecoveryRecipient } from './fleet/authority.js'
+import { exportAuthority } from './fleet/export.js'
+import { initFleet } from './fleet/init.js'
+import { createInvite } from './fleet/invites.js'
+import { isFleetMember, joinFleet } from './fleet/join.js'
+import { fleetFault, fleetStatus } from './fleet/status.js'
+import { reconcileIndex } from './fleet/index-loop.js'
+import { conflictRefusal, createInFleet, listFleet, refusalElsewhere, releaseAfterDelete, requireDeletable, requirePlacementHere, thisNode } from './fleet/index-node.js'
+import type { NameChange } from './fleet/index-view.js'
+import { repairNames } from './fleet/names-repair.js'
+import { allowVoter, demoteVoter, promoteVoters } from './fleet/voters.js'
+import { leaveFleet } from './fleet/leave.js'
+import { forgetProjects, removeNode } from './fleet/removal.js'
 import { accessOfCaller } from './studio/authorize.js'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { existsSync } from 'node:fs'
@@ -302,9 +315,19 @@ async function createProjectRoute(ctx: DaemonContext, req: IncomingMessage): Pro
   validateName(name)
   refuseSleepPolicyForDeveloper(req, 'sleepAfterSeconds' in fields)
   const sleepAfterSeconds = parseSleepAfterSeconds(fields['sleepAfterSeconds'], 'POST /v1/projects')
-  return ctx.store.createProject({
-    name,
-    sleepAfterSeconds: sleepAfterSeconds === undefined ? ctx.config.sleepAfterSeconds : sleepAfterSeconds,
+  const on = fields['on']
+  if (on !== undefined) {
+    if (typeof on !== 'string' || on.length === 0) throw new HobbyError('usage', 'on must be a node of this fleet, by label or id')
+    await requirePlacementHere(ctx, name, on)
+  }
+  return createInFleet(ctx, name, {
+    make: async (id) =>
+      ctx.store.createProject({
+        name,
+        sleepAfterSeconds: sleepAfterSeconds === undefined ? ctx.config.sleepAfterSeconds : sleepAfterSeconds,
+        ...(id === undefined ? {} : { id }),
+      }),
+    undo: () => undoCreate(ctx, name),
   })
 }
 
@@ -461,8 +484,33 @@ export async function deleteProject(ctx: DaemonContext, name: string): Promise<v
   await deleteProjectRoute(ctx, name)
 }
 
+// Taking back a project that was only just made. Never refused for an index
+// out of reach, as a delete is, because losing the index is one reason to be
+// here: reconcile removes whatever record is left (ADR 0024 F4).
+export async function undoCreate(ctx: DaemonContext, name: string): Promise<void> {
+  const project = getProjectByNameOrThrow(ctx, name)
+  try {
+    await deleteLocalProject(ctx, project)
+  } finally {
+    await releaseAfterDelete(ctx, project)
+  }
+}
+
+// On a fleet node the index is asked first and told last (ADR 0024 F4). The
+// row goes even when the teardown reports failures, so the name is released
+// then too.
 async function deleteProjectRoute(ctx: DaemonContext, name: string): Promise<RouteResult> {
   const project = getProjectByNameOrThrow(ctx, name)
+  await requireDeletable(ctx, project)
+  try {
+    return await deleteLocalProject(ctx, project)
+  } finally {
+    if (ctx.store.getProject(project.id) === null) await releaseAfterDelete(ctx, project)
+  }
+}
+
+async function deleteLocalProject(ctx: DaemonContext, project: Project): Promise<RouteResult> {
+  const name = project.name
   const resources = ctx.store.listResources(project.id)
   // A released project's data directory is open in the user's own compose
   // stack (issue #172): deleting it here destroyed the cluster they had just
@@ -1666,9 +1714,13 @@ async function connectionRoute(ctx: DaemonContext, id: string): Promise<RouteRes
           proxyPort: ctx.config.proxyPort,
           viaProxy: true,
         })}?sslmode=require`
+  // On a fleet node, which node this is (ADR 0024 F5). From this box's own
+  // files, never the index: a connection to a project here must not depend
+  // on it.
+  const node = await thisNode(ctx).catch(() => null)
   return {
     status: 200,
-    body: { connectionString: value, tailnetConnectionString: tailnetValue, publicConnectionString: publicValue },
+    body: { connectionString: value, tailnetConnectionString: tailnetValue, publicConnectionString: publicValue, ...(node === null ? {} : { node }) },
   }
 }
 
@@ -2767,11 +2819,12 @@ async function restoreSnapshotRoute(ctx: DaemonContext, req: IncomingMessage, id
     // restoreInPlace makes its own, fuller refusal for a project that is gone.
     const project = ctx.store.getProjectByName(found.manifest.project.name)
     if (project !== null) {
+      refuseIfDisputed(ctx, project.name)
       refusePausingPinned(ctx, project, allowPause, 'an in-place restore')
     }
   }
 
-  const result = await restoreSnapshot(ctx, id, inPlace ? { inPlace: true } : { as })
+  const result = await restoreSnapshot(ctx, id, inPlace ? { inPlace: true } : { as, remove: undoCreate })
   return {
     status: inPlace ? 200 : 201,
     body: {
@@ -3285,8 +3338,21 @@ export const ROUTES: readonly RouteDef[] = [
     // studio listener. The detail is in GET /v1/preflight (`hobby init`).
     handler: (ctx) => {
       const proxy = ctx.proxyHealth?.().state
-      if (proxy === undefined) return { status: 200, body: { status: 'ok' } }
-      return { status: 200, body: { status: proxy === 'failed' ? 'degraded' : 'ok', proxy } }
+      // A fleet node whose data folder is another box's (ADR 0024 F4, "The
+      // fleet stamp"). Absent otherwise, and on every box in no fleet.
+      const stamp = ctx.fleetIndex?.state().stamp ?? 'ok'
+      // A fleet file this box cannot read (fleet/status.ts fleetFault): the
+      // fleet part is off and the projects are served. The word only, as
+      // above; `hobby fleet status` names the file.
+      const fault = fleetFault(ctx.paths) !== null
+      return {
+        status: 200,
+        body: {
+          status: proxy === 'failed' || stamp !== 'ok' || fault ? 'degraded' : 'ok',
+          ...(proxy === undefined ? {} : { proxy }),
+          ...(fault ? { fleet: 'fault' } : stamp === 'ok' ? {} : { fleet: 'stamp-mismatch' }),
+        },
+      }
     },
   },
   {
@@ -3400,7 +3466,277 @@ export const ROUTES: readonly RouteDef[] = [
       if (typeof name !== 'string') {
         throw new HobbyError('usage', 'name is required', 'POST /v1/org expects { "name": string }')
       }
+      // A fleet's identity node changes only by a box with an org joining an
+      // org-less fleet (ADR 0024 F2 step 8; identity Phase G, G4).
+      if (isFleetMember(ctx.paths)) {
+        throw new HobbyError('conflict', 'this box is a node of a fleet, and an Organization is never started on a fleet node', 'a fleet gets an Organization when a box that already has one joins it with an --identity invite')
+      }
       return { status: 201, body: { org: await createOrg(requireIdentity(ctx), { name }) } }
+    },
+  },
+
+  // --- the fleet (ADR 0024) ------------------------------------------------------
+
+  {
+    // POST /v1/fleet/init: make this box the authority of a new fleet
+    // (docs/fleet/specs/2026-11-23-mesh-and-membership-design.md, F1).
+    // Socket-only: it mints the keys every node of the fleet will trust, and
+    // the spec's Surface table keeps it off the network and off MCP. Every F1
+    // step is built. It takes the recovery key's public half only: the CLI
+    // makes the key pair and keeps the private half.
+    method: 'POST',
+    pattern: 'v1/fleet/init',
+    access: { class: 'socket-only' },
+    handler: async (ctx, req) => {
+      const body = await readJsonBody(req)
+      const name = isRecord(body) ? body['name'] : undefined
+      const host = isRecord(body) ? body['host'] : undefined
+      const tlsCert = isRecord(body) ? body['tlsCert'] : undefined
+      const tlsKey = isRecord(body) ? body['tlsKey'] : undefined
+      const recoveryRecipient = isRecord(body) ? body['recoveryRecipient'] : undefined
+      const recoveryKeyShown = isRecord(body) ? body['recoveryKeyShown'] : undefined
+      if (
+        typeof name !== 'string' ||
+        typeof host !== 'string' ||
+        (tlsCert !== undefined && typeof tlsCert !== 'string') ||
+        (tlsKey !== undefined && typeof tlsKey !== 'string') ||
+        (recoveryRecipient !== undefined && typeof recoveryRecipient !== 'string') ||
+        (recoveryKeyShown !== undefined && typeof recoveryKeyShown !== 'boolean')
+      ) {
+        throw new HobbyError(
+          'usage',
+          'name and host are required',
+          'POST /v1/fleet/init expects { "name": string, "host": string, "tlsCert"?: string, "tlsKey"?: string, "recoveryRecipient"?: string, "recoveryKeyShown"?: boolean }'
+        )
+      }
+      return {
+        status: 201,
+        body: await initFleet(ctx, {
+          name,
+          host,
+          ...(tlsCert !== undefined ? { tlsCert } : {}),
+          ...(tlsKey !== undefined ? { tlsKey } : {}),
+          ...(recoveryRecipient !== undefined ? { recoveryRecipient } : {}),
+          ...(recoveryKeyShown === true ? { recoveryKeyShown: true } : {}),
+        }),
+      }
+    },
+  },
+  {
+    // POST /v1/fleet/authority/recovery-key: a new recovery key's public
+    // half, which every export from now on is encrypted to
+    // (fleet/authority.ts replaceRecoveryRecipient; the spec's amendment of
+    // 2026-12-24). Socket-only and off MCP, like the export: whoever may
+    // call it decides who can open the CA keys' only copy.
+    method: 'POST',
+    pattern: 'v1/fleet/authority/recovery-key',
+    access: { class: 'socket-only' },
+    handler: async (ctx, req) => {
+      const body = await readJsonBody(req)
+      const recoveryRecipient = isRecord(body) ? body['recoveryRecipient'] : undefined
+      if (typeof recoveryRecipient !== 'string') {
+        throw new HobbyError('usage', 'recoveryRecipient is required', 'POST /v1/fleet/authority/recovery-key expects { "recoveryRecipient": string }, an age X25519 recipient')
+      }
+      return { status: 200, body: replaceRecoveryRecipient(ctx.paths, recoveryRecipient) }
+    },
+  },
+  {
+    // POST /v1/fleet/authority/export: the authority's state, encrypted to
+    // the recovery key, written to `out` on this box (F7, fleet/export.ts).
+    // Socket-only, and off MCP, by the spec's Surface table: it copies the
+    // CA keys, even if only in a form no box can read.
+    method: 'POST',
+    pattern: 'v1/fleet/authority/export',
+    access: { class: 'socket-only' },
+    handler: async (ctx, req) => {
+      const body = await readJsonBody(req)
+      const out = isRecord(body) ? body['out'] : undefined
+      if (typeof out !== 'string') {
+        throw new HobbyError('usage', 'out is required', 'POST /v1/fleet/authority/export expects { "out": string }, an absolute path for a new file')
+      }
+      return { status: 201, body: await exportAuthority(ctx, { out }) }
+    },
+  },
+  {
+    // POST /v1/fleet/invites: an invite to the fleet, on its authority (F2
+    // "Inviting", fleet/invites.ts). Socket-only, by the box owner: the
+    // answer carries the join token, a secret. An admin inviting from
+    // another node needs ADR 0026 Phase E and is not built.
+    method: 'POST',
+    pattern: 'v1/fleet/invites',
+    access: { class: 'socket-only' },
+    handler: async (ctx, req) => {
+      const body = await readJsonBody(req)
+      const expires = isRecord(body) ? body['expires'] : undefined
+      const noVote = isRecord(body) ? body['noVote'] : undefined
+      const identity = isRecord(body) ? body['identity'] : undefined
+      if (
+        (body !== undefined && body !== null && !isRecord(body)) ||
+        (expires !== undefined && typeof expires !== 'string') ||
+        (noVote !== undefined && typeof noVote !== 'boolean') ||
+        (identity !== undefined && typeof identity !== 'boolean')
+      ) {
+        throw new HobbyError('usage', 'the invite request is malformed', 'POST /v1/fleet/invites expects { "expires"?: string, "noVote"?: boolean, "identity"?: boolean }')
+      }
+      return {
+        status: 201,
+        body: await createInvite(ctx, {
+          ...(expires !== undefined ? { expires } : {}),
+          ...(noVote !== undefined ? { noVote } : {}),
+          ...(identity !== undefined ? { identity } : {}),
+        }),
+      }
+    },
+  },
+  {
+    // POST /v1/fleet/join: join this box to a fleet with a token, or carry
+    // on with a join that stopped (F2 "Joining", fleet/join.ts).
+    // Socket-only: it puts the box on another network and gives it a fleet's
+    // keys.
+    method: 'POST',
+    pattern: 'v1/fleet/join',
+    access: { class: 'socket-only' },
+    handler: async (ctx, req) => {
+      const body = await readJsonBody(req)
+      const token = isRecord(body) ? body['token'] : undefined
+      const label = isRecord(body) ? body['label'] : undefined
+      const resume = isRecord(body) ? body['resume'] : undefined
+      const replaceTailnet = isRecord(body) ? body['replaceTailnet'] : undefined
+      if (
+        !isRecord(body) ||
+        (token !== undefined && typeof token !== 'string') ||
+        (label !== undefined && typeof label !== 'string') ||
+        (resume !== undefined && typeof resume !== 'boolean') ||
+        (replaceTailnet !== undefined && typeof replaceTailnet !== 'boolean') ||
+        (token === undefined) === (resume !== true)
+      ) {
+        throw new HobbyError(
+          'usage',
+          'give a token, or resume: true',
+          'POST /v1/fleet/join expects { "token": string, "label"?: string, "replaceTailnet"?: boolean } or { "resume": true }'
+        )
+      }
+      return {
+        status: 201,
+        body: await joinFleet(ctx, {
+          ...(token !== undefined ? { token } : {}),
+          ...(label !== undefined ? { label } : {}),
+          ...(resume === true ? { resume } : {}),
+          ...(replaceTailnet !== undefined ? { replaceTailnet } : {}),
+        }),
+      }
+    },
+  },
+  {
+    // GET /v1/fleet: `hobby fleet status` (Surface; F3 gives it the voters).
+    // Socket-only until ADR 0026 Phase E: it lists every member's mesh
+    // address. MCP reaches it over the socket (hobby_fleet_status).
+    method: 'GET',
+    pattern: 'v1/fleet',
+    access: { class: 'socket-only' },
+    handler: async (ctx) => ({ status: 200, body: await fleetStatus(ctx) }),
+  },
+  {
+    // POST /v1/fleet/reconcile: this node's minute pass over the project
+    // index, now (F4 "Reconcile", fleet/index-loop.ts). `apply` also removes
+    // the records the mass-removal guard held back. Socket-only.
+    method: 'POST',
+    pattern: 'v1/fleet/reconcile',
+    access: { class: 'socket-only' },
+    handler: async (ctx, req) => {
+      const body = await readJsonBody(req)
+      const apply = isRecord(body) ? body['apply'] : undefined
+      if (apply !== undefined && typeof apply !== 'boolean') throw new HobbyError('usage', 'apply must be a boolean', 'POST /v1/fleet/reconcile expects { "apply"?: boolean }')
+      const result = await reconcileIndex(ctx, { apply: apply === true })
+      ctx.fleetIndex?.passed(result)
+      return { status: 200, body: result }
+    },
+  },
+  {
+    // POST /v1/fleet/names/repair: rebuild every name from the project
+    // records (F4 "Repairing names", fleet/names-repair.ts). Socket-only on
+    // the authority. Without `changes` it changes nothing and answers with
+    // what it would do; with the list the operator confirmed, it does that.
+    method: 'POST',
+    pattern: 'v1/fleet/names/repair',
+    access: { class: 'socket-only' },
+    handler: async (ctx, req) => {
+      const body = await readJsonBody(req)
+      const changes = isRecord(body) ? body['changes'] : undefined
+      if (changes !== undefined && !(Array.isArray(changes) && changes.every(isRecord))) {
+        throw new HobbyError('usage', 'changes must be the list an earlier answer gave', 'POST /v1/fleet/names/repair expects { "changes"?: [...] }')
+      }
+      const confirmed = (changes as Array<Record<string, unknown>> | undefined)?.map(
+        ({ name, from, to, modRevision, lastSeenOn }) => ({ name, from, to, modRevision, lastSeenOn }) as NameChange
+      )
+      return { status: 200, body: await repairNames(ctx, confirmed) }
+    },
+  },
+  {
+    // POST /v1/fleet/voters/promote: a pass of voter promotion now, rather
+    // than at the authority's next minute (F3 "Voter count",
+    // fleet/voters.ts). Socket-only on the authority: it changes who votes.
+    method: 'POST',
+    pattern: 'v1/fleet/voters/promote',
+    access: { class: 'socket-only' },
+    handler: async (ctx) => ({ status: 200, body: await promoteVoters(ctx) }),
+  },
+  {
+    // POST /v1/fleet/voters/:node/demote: F3 "Demoting a voter", and the
+    // node held out of voting until allowed again.
+    method: 'POST',
+    pattern: 'v1/fleet/voters/:node/demote',
+    access: { class: 'socket-only' },
+    handler: async (ctx, _req, { node }) => ({ status: 200, body: await demoteVoter(ctx, node as string) }),
+  },
+  {
+    // POST /v1/fleet/voters/:node/allow: the next pass may promote it.
+    method: 'POST',
+    pattern: 'v1/fleet/voters/:node/allow',
+    access: { class: 'socket-only' },
+    handler: async (ctx, _req, { node }) => ({ status: 200, body: await allowVoter(ctx, node as string) }),
+  },
+  {
+    // POST /v1/fleet/leave: take this box out of its fleet (F6 "hobby fleet
+    // leave", fleet/leave.ts). `force` does the local part only, for a box
+    // that cannot reach its fleet. Socket-only: it ends this box's
+    // membership and deletes its fleet keys.
+    method: 'POST',
+    pattern: 'v1/fleet/leave',
+    access: { class: 'socket-only' },
+    handler: async (ctx, req) => {
+      const body = await readJsonBody(req)
+      const input = isRecord(body) ? body : {}
+      for (const flag of ['force', 'dropIdentity'] as const) {
+        if (input[flag] !== undefined && typeof input[flag] !== 'boolean') throw new HobbyError('usage', `${flag} must be a boolean`, 'POST /v1/fleet/leave expects { "force"?: boolean, "dropIdentity"?: boolean }')
+      }
+      return { status: 200, body: await leaveFleet(ctx, { force: input['force'] === true, dropIdentity: input['dropIdentity'] === true }) }
+    },
+  },
+  {
+    // DELETE /v1/fleet/members/:node: take a node out of the fleet, on the
+    // authority (F6 "hobby fleet remove", fleet/removal.ts): off the mesh
+    // first, then out of etcd, then out of the document. Socket-only.
+    method: 'DELETE',
+    pattern: 'v1/fleet/members/:node',
+    access: { class: 'socket-only' },
+    handler: async (ctx, _req, { node }) => ({ status: 200, body: await removeNode(ctx, node as string) }),
+  },
+  {
+    // POST /v1/fleet/members/:node/forget-projects: delete the project
+    // records and names a removed node left in the index (F6). Without
+    // `confirm` it deletes nothing and answers with what it would; with the
+    // answer the operator saw, it deletes that. Socket-only on the authority.
+    method: 'POST',
+    pattern: 'v1/fleet/members/:node/forget-projects',
+    access: { class: 'socket-only' },
+    handler: async (ctx, req, { node }) => {
+      const body = await readJsonBody(req)
+      const confirm = isRecord(body) ? body['confirm'] : undefined
+      if (confirm !== undefined && !isRecord(confirm)) {
+        throw new HobbyError('usage', 'confirm must be the answer an earlier call gave', 'POST /v1/fleet/members/:node/forget-projects expects { "confirm"?: {...} }')
+      }
+      return { status: 200, body: await forgetProjects(ctx, node as string, confirm) }
     },
   },
   {
@@ -3581,7 +3917,7 @@ export const ROUTES: readonly RouteDef[] = [
     access: guard('box.manage'),
     handler: async (ctx, req) => {
       const request = readImportRequest(await readJsonBody(req))
-      return { status: 200, body: { import: await runImport(ctx, request, { deleteProject }) } }
+      return { status: 200, body: { import: await runImport(ctx, request, { deleteProject: undoCreate }) } }
     },
   },
   {
@@ -3600,14 +3936,27 @@ export const ROUTES: readonly RouteDef[] = [
     // guessing from its own config, which may not match (issue #110).
     method: 'GET',
     pattern: 'v1/projects',
+    //
+    // `?fleet=true` adds every project in the fleet with its node, read from
+    // the index (ADR 0024 F5 "Before Phase E"). Asked for rather than always
+    // there, so a plain listing never waits on etcd. Refused to a signed-in
+    // person: which of the fleet's projects they may see is ADR 0026's to
+    // say, and cannot be asked yet.
     access: { class: 'guarded', permission: 'project.read', acrossProjects: true },
-    handler: (ctx, req) => ({
-      status: 200,
-      body: {
-        projects: visibleProjects(req, ctx.store.listProjects()).map((project) => projectFor(req, project)),
-        defaultSleepAfterSeconds: ctx.config.sleepAfterSeconds,
-      },
-    }),
+    handler: async (ctx, req, _params, url) => {
+      const wide = url.searchParams.get('fleet') === 'true'
+      if (wide && callerOf(req).kind === 'account') {
+        throw new HobbyError('forbidden', 'only the box owner can list projects across the fleet', 'leave out ?fleet=true for the projects on this node')
+      }
+      return {
+        status: 200,
+        body: {
+          projects: visibleProjects(req, ctx.store.listProjects()).map((project) => projectFor(req, project)),
+          defaultSleepAfterSeconds: ctx.config.sleepAfterSeconds,
+          ...(wide ? { fleet: await listFleet(ctx) } : {}),
+        },
+      }
+    },
   },
   {
     method: 'POST',
@@ -3931,12 +4280,62 @@ async function dispatch(ctx: DaemonContext, req: IncomingMessage): Promise<Route
     throw new HobbyError('not_found', `unknown route: ${method} ${url.pathname}`, 'see docs/api/openapi.yaml for the route list')
   }
 
+  // Authority mode (ADR 0024 decision 2): the authority holds no projects,
+  // so every change to a project, a resource, a snapshot or an import is
+  // refused in one place. Reads answer as usual, with nothing in them.
+  if (ctx.config.fleetRole === 'authority' && method !== 'GET' && /^v1\/(projects|resources|snapshots|import)(\/|$)/.test(found.route.pattern)) {
+    throw new HobbyError('conflict', "this box is a fleet's authority, and an authority holds no projects", 'make projects on a data node of the fleet')
+  }
+
   // Decoded here, once, for every route, as the old chain did per branch.
   const params: Record<string, string> = {}
   for (const [key, value] of Object.entries(found.params)) {
     params[key] = decodeURIComponent(value)
   }
-  return await found.route.handler(ctx, req, params, url)
+  if (method !== 'GET' && found.route.pattern !== 'v1/projects/:name') refuseChangeInConflict(ctx, found.route.pattern, params)
+  try {
+    return await found.route.handler(ctx, req, params, url)
+  } catch (err) {
+    // The box owner asking about a project this node does not have may mean
+    // one on another node (ADR 0024 F5 "The box owner"). Asked only once the
+    // answer here is "no such project", and never for a signed-in person,
+    // who is told nothing about projects they may not see.
+    const name = params['name']
+    if (
+      err instanceof HobbyError &&
+      err.code === 'project_not_found' &&
+      name !== undefined &&
+      found.route.pattern.startsWith('v1/projects/:name') &&
+      callerOf(req).kind !== 'account' &&
+      ctx.store.getProjectByName(name) === null
+    ) {
+      // The route threw before reading the request's body. Under Bun, a request
+      // answered after a wait with its body unread is never counted as done,
+      // and server.close(), so the daemon's shutdown, waits for it forever.
+      req.resume()
+      throw (await refusalElsewhere(ctx, name)) ?? err
+    }
+    throw err
+  }
+}
+
+const SERVING = /\/(start|stop|query|diff|eject|snapshots|queue\/messages)$/
+
+// F4 "Finding a project's owner": changes to a project whose ownership is in
+// conflict wait for `hobby fleet names repair`. From the last reconcile
+// pass, so no change to a running project waits on etcd. Using the project
+// (start, stop, a query, a queue message) goes on throughout, and so do a
+// snapshot and an eject, since you can always leave. A delete is checked
+// against the index itself (requireDeletable).
+function refuseChangeInConflict(ctx: DaemonContext, pattern: string, params: Record<string, string>): void {
+  if ((ctx.fleetIndex?.state().last?.conflicts ?? []).length === 0 || SERVING.test(pattern)) return
+  const resource = pattern.startsWith('v1/resources/:id') ? ctx.store.getResource(params['id'] ?? '') : null
+  const name = pattern.startsWith('v1/projects/:name') ? params['name'] : resource === null ? undefined : ctx.store.getProject(resource.projectId)?.name
+  if (name !== undefined) refuseIfDisputed(ctx, name)
+}
+
+function refuseIfDisputed(ctx: DaemonContext, name: string): void {
+  if (ctx.fleetIndex?.state().last?.conflicts.some((c) => c.name === name) === true) throw conflictRefusal(name)
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {

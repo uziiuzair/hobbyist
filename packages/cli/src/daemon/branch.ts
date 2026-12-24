@@ -40,6 +40,7 @@ import {
 } from '@hobby.sh/core'
 import { createPostgresFromClone } from '@hobby.sh/pg'
 import { holdProjectAsleep, type DaemonContext, type ReleaseHold } from './context.js'
+import { createInFleet } from './fleet/index-node.js'
 import { quiesce, resume, type QuiesceOptions } from './snapshots.js'
 import { treeOpsFor } from './tree-ops.js'
 
@@ -402,8 +403,28 @@ export async function branchProject(
   targetName: string,
   opts: BranchOptions = {}
 ): Promise<BranchResult> {
-  const now = opts.now ?? Date.now
   const { source, resources } = preflight(ctx, sourceName, targetName, opts.allowPause === true)
+  // On a fleet node the name is reserved in the index for as long as the
+  // clone takes (ADR 0024 F4).
+  return createInFleet(ctx, targetName, {
+    make: (id) => makeBranch(ctx, source, resources, targetName, opts, id),
+    undo: async (made) => {
+      const leftovers = await discardBranch(ctx, made.project, resources)
+      if (leftovers.length > 0) throw new Error(leftovers.join('; '))
+    },
+  })
+}
+
+async function makeBranch(
+  ctx: DaemonContext,
+  source: Project,
+  resources: PostgresResource[],
+  targetName: string,
+  opts: BranchOptions,
+  id: string | undefined
+): Promise<BranchResult> {
+  const now = opts.now ?? Date.now
+  const sourceName = source.name
   const clone = opts.clone ?? treeOpsFor(ctx, resources).clone
 
   // Created first, before anything is cloned, so the name is reserved for the
@@ -423,6 +444,7 @@ export async function branchProject(
     sleepAfterSeconds: ctx.config.sleepAfterSeconds,
     parentId: source.id,
     expiresAt: opts.expiresAt ?? null,
+    ...(id === undefined ? {} : { id }),
   })
   // A branch holds the same data and the same passwords as its source, so
   // it starts with the source's IP allowlist, copied now. A copy, not a

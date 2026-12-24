@@ -59,6 +59,7 @@ import {
   type SourceConnection,
 } from '@hobby.sh/pg'
 import { getOrCreateWake, holdProjectExclusive, type DaemonContext } from './context.js'
+import { createInFleet } from './fleet/index-node.js'
 
 export interface ImportRequest {
   project: string
@@ -286,14 +287,22 @@ function postgresOf(resource: Resource): PostgresResource | null {
 async function resolveTarget(ctx: DaemonContext, request: ImportRequest, deps: ImportDeps): Promise<Target> {
   const existing = ctx.store.getProjectByName(request.project)
   if (existing === null) {
-    const project = ctx.store.createProject({ name: request.project, sleepAfterSeconds: ctx.config.sleepAfterSeconds })
-    try {
-      const resource = await createPostgres(ctx, { project, name: request.resource ?? DEFAULT_POSTGRES_NAME })
-      return { project, resource, created: 'project' }
-    } catch (err) {
-      await deps.deleteProject(ctx, project.name).catch(() => {})
-      throw err
-    }
+    // On a fleet node the name is kept for good here, before the copy starts,
+    // so a long import never runs on a reservation. A failed import removes
+    // the project below, and its name with it (ADR 0024 F4).
+    return createInFleet<Target>(ctx, request.project, {
+      async make(id) {
+        const project = ctx.store.createProject({ name: request.project, sleepAfterSeconds: ctx.config.sleepAfterSeconds, ...(id === undefined ? {} : { id }) })
+        try {
+          const resource = await createPostgres(ctx, { project, name: request.resource ?? DEFAULT_POSTGRES_NAME })
+          return { project, resource, created: 'project' }
+        } catch (err) {
+          await deps.deleteProject(ctx, project.name).catch(() => {})
+          throw err
+        }
+      },
+      undo: () => deps.deleteProject(ctx, request.project),
+    })
   }
   if (existing.releasedAt != null) {
     throw new HobbyError(

@@ -8,7 +8,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { Api, BranchResponse, ConnectionResponse, DeletedResponse, LogsResponse, ProjectDetailResponse, ProjectsResponse, ResourceResponse, WireResource } from '@hobby.sh/cli'
-import type { Project } from '@hobby.sh/core'
+import { HobbyError, type Project } from '@hobby.sh/core'
 import {
   branchTool,
   connectionStringTool,
@@ -17,6 +17,7 @@ import {
   envSetTool,
   envUnsetTool,
   expireTool,
+  fleetStatusTool,
   importTool,
   listTool,
   logsTool,
@@ -84,6 +85,7 @@ function fakeApi(overrides: Partial<Api>): { api: Api; calls: string[] } {
     getSettings: notWired('getSettings'),
     setSettings: notWired('setSettings'),
     listCrons: notWired('listCrons'),
+    fleetStatus: notWired('fleetStatus'),
     listProjects: notWired('listProjects'),
     createProject: notWired('createProject'),
     setSleepPolicy: notWired('setSleepPolicy'),
@@ -146,12 +148,55 @@ test('hobby_list: GET /v1/projects then GET /v1/projects/:name per project, no p
 
   const result = await listTool(api)
   assert.equal(result.isError, undefined)
-  assert.deepEqual(calls, ['listProjects()', 'getProject("blog")'])
+  assert.deepEqual(calls, ['listProjects({"fleet":true})', 'getProject("blog")'])
 
   const body = resultText(result) as { projects: Array<{ resources: WireResource[] }> }
   const config = body.projects[0]?.resources[0]?.config as Record<string, unknown> | undefined
   assert.equal(config?.password, undefined)
   assert.ok(config !== undefined && !('password' in config), 'the wire config must not carry a password key at all')
+})
+
+const HERE = { id: 'node-1', label: 'box-a', address: '100.64.0.2' }
+const THERE = { id: 'node-2', label: 'box-b', address: '100.64.0.3', live: true }
+
+test('in a fleet, hobby_list gains the node and lists the rest by name and node only', async () => {
+  const p = project('blog')
+  const { api, calls } = fakeApi({
+    listProjects: async () => ({
+      projects: [p],
+      fleet: { node: HERE, error: null, projects: [{ id: p.id, name: 'blog', node: { ...HERE, live: true } }, { id: 'x', name: 'shop', node: THERE }], conflicts: [], ownerGone: [{ id: 'y', name: 'wiki', node: { id: 'node-9', label: 'box-z' } }] },
+    }),
+    getProject: async () => ({ project: p, resources: [] }),
+  })
+  const body = resultText(await listTool(api)) as { projects: Array<{ node: { label: string } }>; elsewhere: Array<{ name: string }>; ownerGone: Array<{ name: string; node: { label: string } }> }
+  assert.deepEqual(body.projects.map((x) => x.node.label), ['box-a'])
+  assert.deepEqual(body.elsewhere.map((x) => x.name), ['shop'])
+  assert.deepEqual(body.ownerGone.map((x) => `${x.name} on ${x.node.label}`), ['wiki on box-z'])
+  assert.deepEqual(calls, ['listProjects({"fleet":true})', 'getProject("blog")'], 'nothing is asked about a project elsewhere')
+})
+
+test('in a fleet, hobby_connection_string for a project elsewhere gives its node and no password', async () => {
+  const { api } = fakeApi({
+    getProject: async () => {
+      throw new HobbyError('conflict', 'shop is on box-b. Run this on box-b, or sign in as a person to act on other nodes.')
+    },
+    listProjects: async () => ({ projects: [], fleet: { node: HERE, error: null, projects: [{ id: 'x', name: 'shop', node: THERE }], conflicts: [], ownerGone: [] } }),
+  })
+  const body = resultText(await connectionStringTool(api, { target: 'shop' })) as { connectionString: null; node: { label: string } }
+  assert.equal(body.connectionString, null)
+  assert.equal(body.node.label, 'box-b')
+})
+
+test('hobby_new passes on, and hobby_fleet_status reads GET /v1/fleet', async () => {
+  const p = project('blog')
+  const { api, calls } = fakeApi({
+    createProject: async () => ({ project: p }),
+    createResource: async () => ({ resource: resource('primary', p.id) }),
+    fleetStatus: async () => ({ member: false }) as never,
+  })
+  await newTool(api, { name: 'blog', on: 'box-a' })
+  assert.match(calls[0] ?? '', /^createProject\("blog".*"box-a"\)$/)
+  assert.deepEqual(resultText(await fleetStatusTool(api)), { member: false })
 })
 
 test('hobby_new: POST /v1/projects then POST /v1/projects/:name/resources with name "primary", no connection call', async () => {
