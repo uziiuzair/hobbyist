@@ -204,6 +204,9 @@ export async function listTool(api: Api): Promise<ToolResult> {
       projects: details.map(({ project, resources }) => ({ project, resources, node: fleet.node })),
       elsewhere: fleet.projects.filter((p) => p.node.id !== fleet.node.id),
       conflicts: fleet.conflicts,
+      // Projects of nodes that were removed: the data is on that box's
+      // disk, and nothing can be asked of them here (ADR 0024 F6).
+      ...(fleet.ownerGone.length === 0 ? {} : { ownerGone: fleet.ownerGone }),
       ...(fleet.error === null ? {} : { fleetIndexError: fleet.error }),
     }
   })

@@ -88,11 +88,22 @@ export async function peerPort(f: Fleet, host: string): Promise<{ status: number
 // The authority's calls to each node's routes, and each node's calls to
 // the authority's, through dispatchFleetCall with the caller's certificate.
 export function wire(f: Fleet): void {
+  // Headscale deleting a node is the mesh closing on it (F6): its tailscaled
+  // is logged out, and nothing reaches it or comes from it.
+  const deleteNode = f.fake.system.headscale.deleteNode.bind(f.fake.system.headscale)
+  f.fake.system.headscale.deleteNode = async (id) => {
+    const ips = f.fake.state.nodes.find((n) => n.id === id)?.ipAddresses ?? []
+    await deleteNode(id)
+    for (const ip of ips) {
+      const box = f.boxes.get(ip)
+      if (box !== undefined) box.fake.state.backend = 'NeedsLogin'
+    }
+  }
   f.fake.system.fleetHttp = async (req) => {
     f.calls.push(`${req.host}${req.path}`)
     if (req.port === 2380) return peerPort(f, req.host)
     const box = f.boxes.get(req.host)
-    if (box === undefined || box.down === true) throw new HobbyError('runtime_unavailable', `I could not reach the fleet listener at ${req.host}:${req.port}: connect ETIMEDOUT (fake)`)
+    if (box === undefined || box.down === true || !onMesh(f, req.host)) throw new HobbyError('runtime_unavailable', `I could not reach the fleet listener at ${req.host}:${req.port}: connect ETIMEDOUT (fake)`)
     const doc = await readLocalFleetDocument(fleetLayout(box.ctx.paths.fleetDir).document, { fleetCa: fleetCaPem(f.ctx), fleetId: fleetIdOf(f.ctx) })
     assert.ok(doc)
     if (req.expect !== box.id) throw new HobbyError('conflict', `the server at ${req.host} is not ${req.expect} (fake TLS)`)
@@ -106,8 +117,13 @@ export function wire(f: Fleet): void {
   }
 }
 
+export function onMesh(f: Fleet, ip: string): boolean {
+  return f.fake.state.nodes.some((n) => n.ipAddresses.includes(ip))
+}
+
 export function wireNode(f: Fleet, node: FakeFleet): void {
   node.system.fleetHttp = async (req) => {
+    if (!onMesh(f, node.state.meshIp)) throw new HobbyError('runtime_unavailable', `I could not reach the fleet listener at ${req.host}:${req.port}: connect ETIMEDOUT (fake, off the mesh)`)
     const doc = await authorityDocument(f.ctx)
     const result = await dispatchFleetCall(
       [...FLEET_ROUTES, ...authorityRoutes(f.ctx)],

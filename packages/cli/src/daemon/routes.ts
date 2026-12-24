@@ -54,6 +54,8 @@ import { conflictRefusal, createInFleet, listFleet, refusalElsewhere, releaseAft
 import type { NameChange } from './fleet/index-view.js'
 import { repairNames } from './fleet/names-repair.js'
 import { allowVoter, demoteVoter, promoteVoters } from './fleet/voters.js'
+import { leaveFleet } from './fleet/leave.js'
+import { forgetProjects, removeNode } from './fleet/removal.js'
 import { accessOfCaller } from './studio/authorize.js'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { existsSync } from 'node:fs'
@@ -3693,6 +3695,49 @@ export const ROUTES: readonly RouteDef[] = [
     pattern: 'v1/fleet/voters/:node/allow',
     access: { class: 'socket-only' },
     handler: async (ctx, _req, { node }) => ({ status: 200, body: await allowVoter(ctx, node as string) }),
+  },
+  {
+    // POST /v1/fleet/leave: take this box out of its fleet (F6 "hobby fleet
+    // leave", fleet/leave.ts). `force` does the local part only, for a box
+    // that cannot reach its fleet. Socket-only: it ends this box's
+    // membership and deletes its fleet keys.
+    method: 'POST',
+    pattern: 'v1/fleet/leave',
+    access: { class: 'socket-only' },
+    handler: async (ctx, req) => {
+      const body = await readJsonBody(req)
+      const input = isRecord(body) ? body : {}
+      for (const flag of ['force', 'dropIdentity'] as const) {
+        if (input[flag] !== undefined && typeof input[flag] !== 'boolean') throw new HobbyError('usage', `${flag} must be a boolean`, 'POST /v1/fleet/leave expects { "force"?: boolean, "dropIdentity"?: boolean }')
+      }
+      return { status: 200, body: await leaveFleet(ctx, { force: input['force'] === true, dropIdentity: input['dropIdentity'] === true }) }
+    },
+  },
+  {
+    // DELETE /v1/fleet/members/:node: take a node out of the fleet, on the
+    // authority (F6 "hobby fleet remove", fleet/removal.ts): off the mesh
+    // first, then out of etcd, then out of the document. Socket-only.
+    method: 'DELETE',
+    pattern: 'v1/fleet/members/:node',
+    access: { class: 'socket-only' },
+    handler: async (ctx, _req, { node }) => ({ status: 200, body: await removeNode(ctx, node as string) }),
+  },
+  {
+    // POST /v1/fleet/members/:node/forget-projects: delete the project
+    // records and names a removed node left in the index (F6). Without
+    // `confirm` it deletes nothing and answers with what it would; with the
+    // answer the operator saw, it deletes that. Socket-only on the authority.
+    method: 'POST',
+    pattern: 'v1/fleet/members/:node/forget-projects',
+    access: { class: 'socket-only' },
+    handler: async (ctx, req, { node }) => {
+      const body = await readJsonBody(req)
+      const confirm = isRecord(body) ? body['confirm'] : undefined
+      if (confirm !== undefined && !isRecord(confirm)) {
+        throw new HobbyError('usage', 'confirm must be the answer an earlier call gave', 'POST /v1/fleet/members/:node/forget-projects expects { "confirm"?: {...} }')
+      }
+      return { status: 200, body: await forgetProjects(ctx, node as string, confirm) }
+    },
   },
   {
     method: 'GET',

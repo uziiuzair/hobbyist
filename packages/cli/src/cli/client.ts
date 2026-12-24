@@ -896,6 +896,24 @@ export function fleetVoterAllowOverSocket(socketPath: string, node: string): Pro
   return call(createClient(socketPath), 'POST', `/v1/fleet/voters/${encodeURIComponent(node)}/allow`, {})
 }
 
+// F6, socket-only: leaving (fleet/leave.ts), and on the authority removing
+// a node and forgetting what it left (fleet/removal.ts).
+export type FleetLeaveResponse = import('../daemon/fleet/leave.js').FleetLeaveResult
+export type FleetRemoveResponse = import('../daemon/fleet/removal.js').RemovalResult
+export type FleetForgetResponse = import('../daemon/fleet/removal.js').ForgetResult
+
+export function fleetLeaveOverSocket(socketPath: string, input: { force: boolean; dropIdentity: boolean }): Promise<FleetLeaveResponse> {
+  return call(createClient(socketPath), 'POST', '/v1/fleet/leave', input)
+}
+
+export function fleetRemoveOverSocket(socketPath: string, node: string): Promise<FleetRemoveResponse> {
+  return call(createClient(socketPath), 'DELETE', `/v1/fleet/members/${encodeURIComponent(node)}`)
+}
+
+export function fleetForgetProjectsOverSocket(socketPath: string, node: string, input: { confirm?: FleetForgetResponse }): Promise<FleetForgetResponse> {
+  return call(createClient(socketPath), 'POST', `/v1/fleet/members/${encodeURIComponent(node)}/forget-projects`, input)
+}
+
 // This node's pass over the project index, now, and the authority's names
 // repair, socket-only (F4, fleet/index-loop.ts and names-repair.ts).
 export type FleetReconcileResponse = import('../daemon/fleet/index-loop.js').ReconcileResult

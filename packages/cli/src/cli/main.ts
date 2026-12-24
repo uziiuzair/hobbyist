@@ -62,6 +62,9 @@ import {
   cmdFleetNamesRepair,
   cmdFleetReconcile,
   cmdFleetVoters,
+  cmdFleetLeave,
+  cmdFleetRemove,
+  cmdFleetForgetProjects,
   cmdProjects,
   cmdFleetAuthorityExport,
   cmdFleetAuthorityRecoveryKey,
@@ -259,6 +262,10 @@ const USAGE: ReadonlyArray<readonly [verb: string, usage: string, what: string]>
   ['fleet', 'hobby fleet voters promote', 'on the authority: promote two qualifying nodes to voters now'],
   ['fleet', 'hobby fleet voters demote <node>', 'on the authority: stop a node voting, keeping an odd count'],
   ['fleet', 'hobby fleet voters allow <node>', 'on the authority: let a demoted node vote again'],
+  ['fleet', 'hobby fleet leave [--drop-identity]', 'take this box out of its fleet; its projects keep running'],
+  ['fleet', 'hobby fleet leave --force', 'the same on this box alone, when it cannot reach the fleet'],
+  ['fleet', 'hobby fleet remove <node> [--yes]', 'on the authority: cut a node off the fleet for good'],
+  ['fleet', 'hobby fleet forget-projects <node> [--yes]', "on the authority: free the names a removed node's projects hold"],
   ['env', 'hobby env set <target> K=V...', 'set variables on an app or worker, applied on its next wake'],
   ['env', 'hobby env set <target> --env-file <f>', 'the same, from a dotenv file'],
   ['env', 'hobby env ls <target>', 'its variable names (never the values)'],
@@ -623,7 +630,8 @@ export async function run(argv: string[], io: Io, deps: Partial<RunDeps> = {}): 
     }
     // `hobby fleet init`, `invite`, `join`, `authority export`,
     // `authority recovery-key`, `status`,
-    // `voters`, `reconcile` and `names repair`, before
+    // `voters`, `reconcile`, `names repair`, `leave`, `remove` and
+    // `forget-projects`, before
     // the Api is built, for the reason `create org` is: they mint, copy or
     // take in the fleet's keys on this box and go to the unix socket whatever
     // else is configured. The other fleet verbs in the spec are not stubbed
@@ -639,9 +647,12 @@ export async function run(argv: string[], io: Io, deps: Partial<RunDeps> = {}): 
         '       hobby fleet status [--json]\n' +
         '       hobby fleet reconcile [--apply]\n' +
         '       hobby fleet names repair [--yes]\n' +
-        '       hobby fleet voters promote | demote <node> | allow <node>'
+        '       hobby fleet voters promote | demote <node> | allow <node>\n' +
+        '       hobby fleet leave [--force] [--drop-identity]\n' +
+        '       hobby fleet remove <node> [--yes]\n' +
+        '       hobby fleet forget-projects <node> [--yes]'
       const { positionals, flags } = parseArgs(rest, {
-        bool: ['json', 'no-vote', 'identity', 'resume', 'replace-tailnet', 'apply', 'yes'],
+        bool: ['json', 'no-vote', 'identity', 'resume', 'replace-tailnet', 'apply', 'yes', 'force', 'drop-identity'],
         value: ['name', 'host', 'tls-cert', 'tls-key', 'recovery-key-out', 'out', 'expires', 'token-file'],
       })
       const verb =
@@ -652,7 +663,7 @@ export async function run(argv: string[], io: Io, deps: Partial<RunDeps> = {}): 
             : positionals[0] === 'names' && positionals[1] === 'repair'
               ? 'names repair'
               : positionals[0]
-      if (verb !== 'init' && verb !== 'invite' && verb !== 'join' && verb !== 'authority export' && verb !== 'authority recovery-key' && verb !== 'status' && verb !== 'voters' && verb !== 'reconcile' && verb !== 'names repair') {
+      if (verb !== 'init' && verb !== 'invite' && verb !== 'join' && verb !== 'authority export' && verb !== 'authority recovery-key' && verb !== 'status' && verb !== 'voters' && verb !== 'reconcile' && verb !== 'names repair' && verb !== 'leave' && verb !== 'remove' && verb !== 'forget-projects') {
         throw new UsageError(fleetUsage)
       }
       const elsewhere = activeRemote(paths, io.env)
@@ -671,6 +682,9 @@ export async function run(argv: string[], io: Io, deps: Partial<RunDeps> = {}): 
       if (verb === 'reconcile') return await cmdFleetReconcile(io, paths, positionals.slice(1), flags)
       if (verb === 'names repair') return await cmdFleetNamesRepair(io, paths, positionals.slice(2), flags)
       if (verb === 'voters') return await cmdFleetVoters(io, paths, positionals.slice(1), flags)
+      if (verb === 'leave') return await cmdFleetLeave(io, paths, positionals.slice(1), flags)
+      if (verb === 'remove') return await cmdFleetRemove(io, paths, positionals.slice(1), flags)
+      if (verb === 'forget-projects') return await cmdFleetForgetProjects(io, paths, positionals.slice(1), flags)
       return await cmdFleetInit(io, paths, positionals.slice(1), flags)
     }
     if (cmd === 'login') {

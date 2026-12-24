@@ -585,6 +585,10 @@ async function until(check: () => boolean): Promise<void> {
 
 test('a node cannot write another node\'s records or the fleet\'s own keys', async () => {
   await twoNodes(async ({ a, b, etcd }) => {
+    // box-a reads the document that lists box-b first: since F6 a box whose
+    // own id is in no document it holds takes itself for removed, and stops
+    // before etcd is asked at all.
+    await reconcileIndex(a.ctx)
     a.ctx.store.createProject({ name: 'shop', sleepAfterSeconds: 300 })
     const file = fleetLayout(a.ctx.paths.fleetDir).join
     const record = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>

@@ -164,13 +164,14 @@ test('in a fleet, hobby_list gains the node and lists the rest by name and node 
   const { api, calls } = fakeApi({
     listProjects: async () => ({
       projects: [p],
-      fleet: { node: HERE, error: null, projects: [{ id: p.id, name: 'blog', node: { ...HERE, live: true } }, { id: 'x', name: 'shop', node: THERE }], conflicts: [] },
+      fleet: { node: HERE, error: null, projects: [{ id: p.id, name: 'blog', node: { ...HERE, live: true } }, { id: 'x', name: 'shop', node: THERE }], conflicts: [], ownerGone: [{ id: 'y', name: 'wiki', node: { id: 'node-9', label: 'box-z' } }] },
     }),
     getProject: async () => ({ project: p, resources: [] }),
   })
-  const body = resultText(await listTool(api)) as { projects: Array<{ node: { label: string } }>; elsewhere: Array<{ name: string }> }
+  const body = resultText(await listTool(api)) as { projects: Array<{ node: { label: string } }>; elsewhere: Array<{ name: string }>; ownerGone: Array<{ name: string; node: { label: string } }> }
   assert.deepEqual(body.projects.map((x) => x.node.label), ['box-a'])
   assert.deepEqual(body.elsewhere.map((x) => x.name), ['shop'])
+  assert.deepEqual(body.ownerGone.map((x) => `${x.name} on ${x.node.label}`), ['wiki on box-z'])
   assert.deepEqual(calls, ['listProjects({"fleet":true})', 'getProject("blog")'], 'nothing is asked about a project elsewhere')
 })
 
@@ -179,7 +180,7 @@ test('in a fleet, hobby_connection_string for a project elsewhere gives its node
     getProject: async () => {
       throw new HobbyError('conflict', 'shop is on box-b. Run this on box-b, or sign in as a person to act on other nodes.')
     },
-    listProjects: async () => ({ projects: [], fleet: { node: HERE, error: null, projects: [{ id: 'x', name: 'shop', node: THERE }], conflicts: [] } }),
+    listProjects: async () => ({ projects: [], fleet: { node: HERE, error: null, projects: [{ id: 'x', name: 'shop', node: THERE }], conflicts: [], ownerGone: [] } }),
   })
   const body = resultText(await connectionStringTool(api, { target: 'shop' })) as { connectionString: null; node: { label: string } }
   assert.equal(body.connectionString, null)

@@ -119,7 +119,7 @@ test('the frozen table and the route table name the same routes, apart from ones
 })
 
 // Routes that did not exist when the table above was frozen.
-const ADDED_SINCE: string[] = ['GET v1/people/:id/access', 'POST v1/people/:id/access', 'GET v1/access', 'GET v1/people/changes', 'POST v1/people/access/preview', 'POST v1/fleet/init', 'POST v1/fleet/authority/export', 'POST v1/fleet/authority/recovery-key', 'POST v1/fleet/invites', 'POST v1/fleet/join', 'GET v1/fleet', 'POST v1/fleet/voters/promote', 'POST v1/fleet/voters/:node/demote', 'POST v1/fleet/voters/:node/allow', 'POST v1/fleet/reconcile', 'POST v1/fleet/names/repair']
+const ADDED_SINCE: string[] = ['GET v1/people/:id/access', 'POST v1/people/:id/access', 'GET v1/access', 'GET v1/people/changes', 'POST v1/people/access/preview', 'POST v1/fleet/init', 'POST v1/fleet/authority/export', 'POST v1/fleet/authority/recovery-key', 'POST v1/fleet/invites', 'POST v1/fleet/join', 'GET v1/fleet', 'POST v1/fleet/voters/promote', 'POST v1/fleet/voters/:node/demote', 'POST v1/fleet/voters/:node/allow', 'POST v1/fleet/reconcile', 'POST v1/fleet/names/repair', 'POST v1/fleet/leave', 'DELETE v1/fleet/members/:node', 'POST v1/fleet/members/:node/forget-projects']
 
 test('eject with release=true is still an admin\'s', () => {
   const eject = find('POST v1/projects/:name/eject')
@@ -142,7 +142,7 @@ test('health is the only open route, and the socket-only routes are the ones tha
     ROUTES.filter((r) => r.access.class === 'socket-only')
       .map((r) => `${r.method} ${r.pattern}`)
       .sort(),
-    ['GET v1/fleet', 'POST v1/fleet/authority/export', 'POST v1/fleet/authority/recovery-key', 'POST v1/fleet/init', 'POST v1/fleet/invites', 'POST v1/fleet/join', 'POST v1/fleet/names/repair', 'POST v1/fleet/reconcile', 'POST v1/fleet/voters/:node/allow', 'POST v1/fleet/voters/:node/demote', 'POST v1/fleet/voters/promote', 'POST v1/identity/admins', 'POST v1/identity/admins/password', 'POST v1/identity/admins/role', 'POST v1/org']
+    ['DELETE v1/fleet/members/:node', 'GET v1/fleet', 'POST v1/fleet/authority/export', 'POST v1/fleet/authority/recovery-key', 'POST v1/fleet/init', 'POST v1/fleet/invites', 'POST v1/fleet/join', 'POST v1/fleet/leave', 'POST v1/fleet/members/:node/forget-projects', 'POST v1/fleet/names/repair', 'POST v1/fleet/reconcile', 'POST v1/fleet/voters/:node/allow', 'POST v1/fleet/voters/:node/demote', 'POST v1/fleet/voters/promote', 'POST v1/identity/admins', 'POST v1/identity/admins/password', 'POST v1/identity/admins/role', 'POST v1/org']
   )
 })
 

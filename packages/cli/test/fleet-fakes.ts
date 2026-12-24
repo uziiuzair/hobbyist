@@ -31,8 +31,12 @@ export interface FakeFleet {
     // Headscale's nodes. A box's `tailscale up` adds itself here, on the
     // fake whose Headscale it joins (`meshOf`).
     nodes: HeadscaleNode[]
+    // Headscale never gives a deleted node's id to the next one.
+    nodeSeq: number
+    // tailscaled's node key, kept until a logout that works.
+    nodeKey: string | null
     // What `tailscale status --json` reports.
-    backend: 'NoState' | 'NeedsLogin' | 'Running'
+    backend: 'NoState' | 'NeedsLogin' | 'Running' | 'Stopped'
     meshIp: string
     upExitsNonZero: boolean
     // Shared by every box whose fake has the same `clusterOf`.
@@ -142,6 +146,8 @@ export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number |
     users: [],
     keys: [],
     nodes: [],
+    nodeSeq: 0,
+    nodeKey: null,
     backend: 'NeedsLogin',
     meshIp: opts.meshIp ?? MESH_IP,
     upExitsNonZero: false,
@@ -181,7 +187,7 @@ export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number |
   const status = (): string =>
     JSON.stringify({
       BackendState: state.backend,
-      Self: state.backend === 'Running' ? { DNSName: 'authority.', TailscaleIPs: [state.meshIp, 'fd7a:115c:a1e0::1'] } : { TailscaleIPs: [] },
+      Self: state.backend === 'Running' ? { DNSName: 'authority.', PublicKey: state.nodeKey, TailscaleIPs: [state.meshIp, 'fd7a:115c:a1e0::1'] } : { PublicKey: state.nodeKey, TailscaleIPs: [] },
       // Every pinged address is a peer, direct unless listed as relayed.
       Peer: Object.fromEntries(
         state.pings.map((ip, i) => [`nodekey:${i}`, { TailscaleIPs: [ip], CurAddr: state.relayed.has(ip) ? '' : `172.18.0.${i + 10}:41641`, Relay: 'hobby' }])
@@ -239,6 +245,8 @@ export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number |
       },
       async deleteNode(id) {
         call(`headscale.deleteNode:${id}`)
+        // Off the mesh: that box reaches no voter's etcd any more.
+        for (const ip of state.nodes.find((n) => n.id === id)?.ipAddresses ?? []) state.etcd.cutOff.add(ip)
         state.nodes = state.nodes.filter((n) => n.id !== id)
       },
     },
@@ -256,14 +264,26 @@ export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number |
         if (found !== undefined) {
           found.used = true
           state.backend = 'Running'
+          state.nodeKey = `nodekey:${found.id}`
+          mesh.etcd.cutOff.delete(state.meshIp)
           const name = args[args.indexOf('--hostname') + 1] ?? ''
-          mesh.nodes.push({ id: String(mesh.nodes.length + 1), name, givenName: name, ipAddresses: [state.meshIp], user: 'fleet', preAuthKeyId: found.id })
+          mesh.nodes.push({ id: String(++mesh.nodeSeq), name, givenName: name, ipAddresses: [state.meshIp], user: 'fleet', preAuthKeyId: found.id })
         }
         if (state.upExitsNonZero) throw new Error('backend error: authkey expired (stale, fake)')
       },
       async logout() {
         call('tailscale.logout')
+        // Seen in 95-leave-in-docker.sh with Tailscale 1.104.7 and Headscale
+        // 0.29.7: a node Headscale has deleted cannot log out. tailscaled
+        // tries to register first with its spent key, fails, and is left
+        // "Stopped" with its old login still selected.
+        const mesh = (opts.meshOf ?? fake).state
+        if (state.backend === 'NeedsLogin' && state.nodeKey !== null && !mesh.nodes.some((n) => n.ipAddresses.includes(state.meshIp))) {
+          state.backend = 'Stopped'
+          throw new Error('tailscale logout failed: 500 Internal Server Error: authkey already used (fake)')
+        }
         state.backend = 'NeedsLogin'
+        state.nodeKey = null
       },
       async ping(ip) {
         events.push(`tailscale.ping:${ip}`)

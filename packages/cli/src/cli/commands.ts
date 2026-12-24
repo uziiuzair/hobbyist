@@ -59,6 +59,9 @@ import {
   type FleetListing,
   type FleetStatusResponse,
   fleetNamesRepairOverSocket,
+  fleetLeaveOverSocket,
+  fleetRemoveOverSocket,
+  fleetForgetProjectsOverSocket,
   fleetReconcileOverSocket,
   fleetVoterAllowOverSocket,
   fleetVoterDemoteOverSocket,
@@ -3754,6 +3757,13 @@ export async function cmdFleetStatus(io: Io, paths: Paths, positionals: string[]
     io.out('This box is not in a fleet.')
     return 0
   }
+  if (typeof status.removed === 'string') {
+    // F6 "removed from fleet": said first, and plainly, since nothing below
+    // can be asked of a fleet that no longer knows this box.
+    io.err(`This box was removed from the fleet ${status.fleet?.name ?? ''}: ${status.removed}.`)
+    io.err('Its own projects keep running, as on a single box. `hobby fleet leave --force` makes it one again. To bring it back, the fleet owner runs `hobby fleet forget-projects` for it on the authority, and it joins with a new invite.')
+  }
+  if (status.leaving !== null && status.leaving !== undefined) io.err('This box began leaving the fleet and has not finished. Run `hobby fleet leave` again to carry on.')
   io.out(`The fleet ${status.fleet?.name ?? ''} (${status.fleet?.host ?? ''}), document epoch ${status.epoch ?? 'unknown'}. This box is ${status.node?.label ?? ''}, ${status.role === 'authority' ? 'the authority' : status.role === 'voter' ? 'a voter' : 'not a voter'}.`)
   io.out(
     status.etcd.reachable
@@ -3774,6 +3784,9 @@ export async function cmdFleetStatus(io: Io, paths: Paths, positionals: string[]
     if (status.voters.crlBehind.length > 0) io.out(`These voters wait for the newest peer revocation list: ${status.voters.crlBehind.join(', ')}.`)
     const last = status.voters.windows[status.voters.windows.length - 1]
     if (last !== undefined) io.out(`The last promotion of two had the fleet at two voters for ${last.ms} ms.`)
+  }
+  for (const r of status.removals ?? []) {
+    io.err(`${r.kind === 'leave' ? `${r.label} is leaving` : `Removing ${r.label}`} is not finished${r.waiting === null ? '' : ` (${r.waiting})`}. I try again every minute${r.kind === 'remove' ? `, and so does \`hobby fleet remove ${r.label}\`` : ''}.`)
   }
   if (status.index !== null) printIndexStatus(io, status)
   for (const c of status.certificates) {
@@ -3798,6 +3811,11 @@ function printIndexStatus(io: Io, status: FleetStatusResponse): void {
     if (away.length > 0) io.out(`Not heard from lately: ${away.join(', ')}.`)
     io.out(index.projects.length === 0 ? 'No projects in the fleet yet.' : 'Projects:')
     for (const p of index.projects) io.out(`  ${p.name.padEnd(24)} ${p.node.label}${p.node.live ? '' : '  (that node is not answering)'}`)
+    for (const p of index.ownerGone) io.out(`  ${p.name.padEnd(24)} ${p.node.label}  ownerGone`)
+    if (index.ownerGone.length > 0) {
+      const gone = [...new Set(index.ownerGone.map((p) => p.node.label))]
+      io.out(`ownerGone: that node was removed, and the project is on its disk, not in the fleet. \`hobby fleet forget-projects ${gone.length === 1 ? gone[0] : '<node>'}\` on the authority frees the names.`)
+    }
   }
   if (index.conflicts.length > 0) {
     io.err('Ownership in conflict, so changes to these wait. `hobby fleet names repair` on the authority settles it:')
@@ -3836,6 +3854,7 @@ export async function cmdProjects(c: Ctx, positionals: string[], flags: Flags): 
   }
   if (fleet.projects.length === 0) c.io.out('No projects in the fleet yet. `hobby new <name>` makes one.')
   for (const p of fleet.projects) c.io.out(`${p.name.padEnd(24)} ${p.node.label}${p.node.live ? '' : '  (that node is not answering)'}`)
+  for (const p of fleet.ownerGone) c.io.out(`${p.name.padEnd(24)} ${p.node.label}  (ownerGone: that node was removed, and the project is on its disk)`)
   const listed = new Set([...fleet.projects.map((p) => p.id)])
   const disputed = new Set(fleet.conflicts.map((x) => x.name))
   for (const p of projects) if (!listed.has(p.id) && !disputed.has(p.name)) c.io.out(`${p.name.padEnd(24)} ${fleet.node.label}  (here, not in the index)`)
@@ -3901,6 +3920,104 @@ export async function cmdFleetNamesRepair(io: Io, paths: Paths, positionals: str
   if (done.skipped.length > 0) io.err(`These changed while I worked, so I left them and settled nothing: ${done.skipped.join(', ')}. Run it again.`)
   else for (const c of done.conflicts) io.err(`Still in conflict: ${c.name}: ${c.reason}`)
   return done.applied && done.conflicts.length === 0 ? 0 : 1
+}
+
+// `hobby fleet leave [--force] [--drop-identity]`, on a data node (F6,
+// fleet/leave.ts). Every project on the box keeps running.
+export async function cmdFleetLeave(io: Io, paths: Paths, positionals: string[], flags: Flags): Promise<number> {
+  if (positionals.length > 0) throw new UsageError('usage: hobby fleet leave [--force] [--drop-identity] [--json]')
+  const result = await fleetLeaveOverSocket(paths.socketPath, { force: flags.force === true, dropIdentity: flags['drop-identity'] === true })
+  if (flags.json === true) {
+    io.out(JSON.stringify(result))
+    return 0
+  }
+  const fleet = result.fleet === null ? 'its fleet' : `the fleet ${result.fleet}`
+  if (result.forced) {
+    io.out(`This box is out of ${fleet} on its own side: I stopped its etcd, logged it out of the mesh, and removed its fleet keys and settings.`)
+    if (result.removeCommand !== null) {
+      io.err(`The fleet may still list this box, since I did not ask it. On the authority, run:`)
+      io.err(`  ${result.removeCommand}`)
+      io.err('Until then its place in the fleet, and in etcd if it voted, is still held.')
+    }
+  } else {
+    io.out(`This box has left ${fleet}. The authority took it out, and I stopped its etcd, logged it out of the mesh, and removed its fleet keys and settings.`)
+    if (result.released.length > 0) io.out(`These names are free in the fleet again: ${result.released.join(', ')}.`)
+    if (result.replacedBy !== null) io.out(`${result.replacedBy} was made a voter in its place.`)
+    if (result.alsoDemoted.length > 0) io.out(`${result.alsoDemoted.join(' and ')} stopped voting too, so the fleet keeps an odd number of voters.`)
+  }
+  for (const note of result.notes) io.out(`  ${note}`)
+  io.out(result.projects === 0 ? 'It is a single box again.' : `Its ${result.projects === 1 ? 'project keeps' : `${result.projects} projects keep`} running, and it is a single box again.`)
+  return 0
+}
+
+// `hobby fleet remove <node> [--yes]`, on the authority (F6,
+// fleet/removal.ts), for a node that is gone or must be cut off.
+export async function cmdFleetRemove(io: Io, paths: Paths, positionals: string[], flags: Flags): Promise<number> {
+  const [node, ...extra] = positionals
+  if (node === undefined || extra.length > 0) throw new UsageError('usage: hobby fleet remove <node> [--yes] [--json]')
+  const json = flags.json === true
+  if (flags.yes !== true) {
+    if (json) throw new UsageError('hobby fleet remove --json needs --yes: it cannot ask')
+    io.out(`Removing ${node} cuts it off the fleet for good: off the mesh, out of etcd, its certificates revoked. Its projects stay on its own disk, and the fleet keeps their names until you forget them.`)
+    io.out(`type "${node}" to remove it:`)
+    if ((await io.readLine()).trim() !== node) {
+      io.err('confirmation did not match, so I removed nothing')
+      return 1
+    }
+  }
+  const result = await fleetRemoveOverSocket(paths.socketPath, node)
+  if (json) {
+    io.out(JSON.stringify(result))
+    return 0
+  }
+  if (result.already) {
+    io.out(`${result.node.label} was removed from the fleet already. I changed nothing.`)
+    return 0
+  }
+  io.out(`${result.node.label} is out of the fleet: off the mesh first, ${result.wasVoter ? 'then out of etcd, ' : ''}then out of the fleet document with its certificates revoked and its etcd user deleted.`)
+  if (result.replacedBy !== null) io.out(`${result.replacedBy} was made a voter in its place.`)
+  if (result.alsoDemoted.length > 0) io.out(`${result.alsoDemoted.join(' and ')} stopped voting too, so the fleet keeps an odd number of voters.`)
+  for (const note of result.notes) io.out(`  ${note}`)
+  if (result.wasVoter) io.out(`The voters are ${result.voters.join(', ')}.`)
+  if (result.ownerGone.length > 0) {
+    io.out(`Its projects are still on its disk, and their names stay taken, marked ownerGone: ${result.ownerGone.join(', ')}.`)
+    io.out(`\`hobby fleet forget-projects ${result.node.label}\` deletes those records and frees the names. I cannot bring the projects back on another node.`)
+  }
+  return 0
+}
+
+// `hobby fleet forget-projects <node> [--yes]`, on the authority (F6):
+// what it would delete is printed first, then done once confirmed.
+export async function cmdFleetForgetProjects(io: Io, paths: Paths, positionals: string[], flags: Flags): Promise<number> {
+  const [node, ...extra] = positionals
+  if (node === undefined || extra.length > 0) throw new UsageError('usage: hobby fleet forget-projects <node> [--yes] [--json]')
+  const json = flags.json === true
+  const plan = await fleetForgetProjectsOverSocket(paths.socketPath, node, {})
+  if (plan.keys === 0 && flags.yes !== true) {
+    io.out(json ? JSON.stringify(plan) : `The index holds nothing of ${plan.node.label}. I changed nothing.`)
+    return 0
+  }
+  if (!json) {
+    io.out(`I would delete what ${plan.node.label} left in the index:`)
+    if (plan.projects.length > 0) io.out(`  project records: ${plan.projects.join(', ')}`)
+    if (plan.names.length > 0) io.out(`  names, free for any node after: ${plan.names.join(', ')}`)
+    io.out("The data itself is on that box's disk and is not touched. The fleet forgets it had these projects.")
+  }
+  if (flags.yes !== true) {
+    if (json) {
+      io.out(JSON.stringify(plan))
+      return 0
+    }
+    io.out('type "forget" to do this:')
+    if ((await io.readLine()).trim() !== 'forget') {
+      io.err('confirmation did not match, so I deleted nothing')
+      return 1
+    }
+  }
+  const done = await fleetForgetProjectsOverSocket(paths.socketPath, node, { confirm: plan })
+  if (json) io.out(JSON.stringify(done))
+  else io.out(`Done. The fleet no longer lists ${done.node.label}'s projects${done.names.length > 0 ? `, and ${done.names.join(', ')} can be used again` : ''}.`)
+  return 0
 }
 
 // `hobby fleet voters promote | demote <node> | allow <node>`, on the
