@@ -12,7 +12,7 @@
 // wake or its sleep, comes through here.
 
 import { randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { HobbyError, type Project } from '@hobby.sh/core'
 import type { DaemonContext } from '../context.js'
 import { authorityIndexConnection, certPaths, isFinished, readAuthorityRecord } from './authority.js'
@@ -21,7 +21,7 @@ import { AUTHORITY_NODE_ID, ETCD_SERVER_NAME } from './ca.js'
 import { FLEET_DOCUMENT_KEY, keepFleetDocument, readLocalFleetDocument, type FleetDocument } from './document.js'
 import { ETCD_CLIENT_PORT, fleetLayout, type FleetLayout } from './etcd-config.js'
 import { INDEX_PREFIX, type IndexAdmin, type IndexConnection, type IndexLease } from './index-client.js'
-import { blocksOwnChanges, buildView, conflictsIn, labelOf, memoryOf, nameKey, nameValue, newlyConfirmed, ownedProjects, ownerOf, recordKey, recordValue, type IndexView, type Memory } from './index-view.js'
+import { blocksOwnChanges, buildView, conflictsIn, goneProjects, labelOf, memoryOf, nameKey, nameValue, newlyConfirmed, ownedProjects, ownerOf, recordKey, recordValue, type IndexView, type Memory } from './index-view.js'
 import { isJoined, readJoinRecord, stampState, type StampState } from './join.js'
 import { SETTLEMENT_KEY, verifySettlement } from './settlement.js'
 import { defaultFleetSystem } from './system.js'
@@ -39,6 +39,11 @@ export interface FleetSelf {
   document: FleetDocument
   // Always `ok` on the authority, which holds no projects and has no stamp.
   stamp: StampState
+  // The newest document this box holds does not list it: it left, or `hobby
+  // fleet remove` took it out (F6). It serves what it has and writes nothing.
+  removed: boolean
+  // `hobby fleet leave` is under way here (leave.ts): nothing is registered.
+  leaving: boolean
 }
 
 // A data node's own connection to the given voters.
@@ -65,14 +70,27 @@ export async function fleetSelf(ctx: DaemonContext): Promise<FleetSelf | null> {
     const fleetCa = readFileSync(layout.nodeFleetCa, 'utf8')
     const held = await readLocalFleetDocument(layout.document, { fleetCa, fleetId: join.fleetId })
     if (held === null) throw new HobbyError('conflict', `this box is in a fleet and ${layout.document} is missing`)
-    return { nodeId: join.nodeId, label: join.label, meshIp: join.meshIp, fleetId: join.fleetId, fleetCa, layout, document: held.document, stamp: stampState(ctx.store, join) }
+    const nodeId = join.nodeId
+    return {
+      nodeId,
+      label: join.label,
+      meshIp: join.meshIp,
+      fleetId: join.fleetId,
+      fleetCa,
+      layout,
+      document: held.document,
+      stamp: stampState(ctx.store, join),
+      removed: !held.document.members.some((m) => m.id === nodeId),
+      // One look for a file, as leave.ts isLeaving does.
+      leaving: existsSync(layout.leave),
+    }
   }
   const authority = readAuthorityRecord(layout)
   if (authority === null || !isFinished(authority) || authority.meshIp === undefined || authority.fleetId === undefined) return null
   const fleetCa = readFileSync(caFiles(ctx.paths.fleetCaDir, 'fleet').certificate, 'utf8')
   const held = await readLocalFleetDocument(layout.document, { fleetCa, fleetId: authority.fleetId })
   if (held === null) return null
-  return { nodeId: AUTHORITY_NODE_ID, label: AUTHORITY_NODE_ID, meshIp: authority.meshIp, fleetId: authority.fleetId, fleetCa, layout, document: held.document, stamp: 'ok' }
+  return { nodeId: AUTHORITY_NODE_ID, label: AUTHORITY_NODE_ID, meshIp: authority.meshIp, fleetId: authority.fleetId, fleetCa, layout, document: held.document, stamp: 'ok', removed: false, leaving: false }
 }
 
 export function indexConnection(ctx: DaemonContext, self: FleetSelf): IndexConnection {
@@ -114,7 +132,15 @@ export async function readIndex(ctx: DaemonContext, self: FleetSelf, admin: Inde
   // lends its memory nor gains any.
   if (self.stamp !== 'ok') return { view, memory: new Map() }
   for (const owner of newlyConfirmed(view, memoryOf(ctx.store.listFleetOwners()))) ctx.store.rememberFleetOwner(owner)
-  return { view, memory: memoryOf(ctx.store.listFleetOwners()) }
+  // F6: an owner that is no member any more decides nothing (ownerOf), so
+  // its rows go, and the table holds members' only (the review of
+  // 2026-12-24, M9).
+  const owners = ctx.store.listFleetOwners()
+  if (owners.some((o) => !view.members.has(o.nodeId))) {
+    ctx.store.pruneFleetOwners([...view.members.keys()])
+    return { view, memory: memoryOf(ctx.store.listFleetOwners()) }
+  }
+  return { view, memory: memoryOf(owners) }
 }
 
 function reason(err: unknown): string {
@@ -122,6 +148,8 @@ function reason(err: unknown): string {
 }
 
 export const STAMP_MISMATCH = "this box's data folder does not belong to the fleet node it is set up as"
+export const REMOVED_FROM_FLEET = 'this box was removed from its fleet'
+export const LEAVING_FLEET = 'this box is leaving its fleet'
 
 // Who this box is, when it is a data node that may write the index. Null in
 // no fleet.
@@ -130,6 +158,12 @@ async function writingSelf(ctx: DaemonContext, doing: string): Promise<FleetSelf
   if (self === null || self.nodeId === AUTHORITY_NODE_ID) return null
   if (self.stamp !== 'ok') {
     throw new HobbyError('conflict', `I will not ${doing}: ${STAMP_MISMATCH}`, 'your projects here keep running. `hobby fleet status` says more')
+  }
+  if (self.removed) {
+    throw new HobbyError('conflict', `I will not ${doing}: ${REMOVED_FROM_FLEET}`, 'your projects here keep running. `hobby fleet leave --force` makes this a single box again, and then this works')
+  }
+  if (self.leaving) {
+    throw new HobbyError('conflict', `I will not ${doing}: ${LEAVING_FLEET}`, 'run `hobby fleet leave` again to finish leaving, and then this works')
   }
   return self
 }
@@ -150,6 +184,13 @@ export interface Reservation {
 
 function heldBy(view: IndexView, self: FleetSelf, name: string): HobbyError {
   const node = view.names.get(name)?.target?.node ?? view.records.find((r) => r.state === 'ready' && r.name === name)?.node
+  if (node !== undefined && view.removed.has(node)) {
+    return new HobbyError(
+      'name_taken',
+      `the name ${name} is still held for ${labelOf(view, node)}, which was removed from the fleet with the project on its disk`,
+      `pick another name, or free its names with \`hobby fleet forget-projects ${labelOf(view, node)}\` on the authority`
+    )
+  }
   const where = node === undefined ? 'taken in this fleet' : node === self.nodeId ? 'taken on this node' : `taken: it is on ${labelOf(view, node)}`
   return new HobbyError('name_taken', `the name ${name} is already ${where}`, 'names are shared by the whole fleet, so pick another')
 }
@@ -328,7 +369,7 @@ export async function releaseRecord(admin: IndexAdmin, self: FleetSelf, project:
 export async function releaseAfterDelete(ctx: DaemonContext, project: { id: string; name: string }): Promise<void> {
   try {
     const self = await fleetSelf(ctx)
-    if (self === null || self.nodeId === AUTHORITY_NODE_ID || self.stamp !== 'ok') return
+    if (self === null || self.nodeId === AUTHORITY_NODE_ID || self.stamp !== 'ok' || self.removed) return
     await withIndex(ctx, self, (admin) => releaseRecord(admin, self, project))
   } catch (err) {
     console.error(`fleet: ${project.name} is deleted, and its name is not released yet (reconcile will): ${reason(err)}`)
@@ -382,6 +423,10 @@ export interface FleetListing {
   error: string | null
   projects: Array<{ id: string; name: string; node: FleetNode & { live: boolean } }>
   conflicts: Array<{ name: string; reason: string }>
+  // F6 `ownerGone`: projects of nodes that were removed. Their records and
+  // names stay, because the data is on that box's disk, until `hobby fleet
+  // forget-projects` on the authority.
+  ownerGone: Array<{ id: string; name: string; node: { id: string; label: string } }>
 }
 
 // Every project in the fleet with its owner, from the index alone. Null in
@@ -393,7 +438,7 @@ export async function listFleet(ctx: DaemonContext): Promise<FleetListing | null
     const { view, memory } = await withIndex(ctx, self, (admin) => readIndex(ctx, self, admin))
     return listingOf(self, view, memory)
   } catch (err) {
-    return { node: nodeOf(self), error: reason(err), projects: [], conflicts: [] }
+    return { node: nodeOf(self), error: reason(err), projects: [], conflicts: [], ownerGone: [] }
   }
 }
 
@@ -415,5 +460,6 @@ export function listingOf(self: FleetSelf, view: IndexView, memory: Memory): Fle
       node: { id: p.node, label: labelOf(view, p.node), address: view.members.get(p.node)?.meshAddress ?? '', live: view.live.has(p.node) },
     })),
     conflicts: conflictsIn(view, memory).map((c) => ({ name: c.name, reason: c.reason })),
+    ownerGone: goneProjects(view, memory).map((p) => ({ id: p.id, name: p.name, node: { id: p.node, label: labelOf(view, p.node) } })),
   }
 }

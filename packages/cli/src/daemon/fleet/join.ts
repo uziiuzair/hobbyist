@@ -53,6 +53,7 @@ import * as x509 from '@peculiar/x509'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { hostname } from 'node:os'
+import { dirname, join as joinPath } from 'node:path'
 import { HobbyError, type Paths, type Store } from '@hobby.sh/core'
 import { getOrg } from '@hobby.sh/identity'
 import type { DaemonContext } from '../context.js'
@@ -186,6 +187,52 @@ export function defaultLabel(name: string = hostname()): string | null {
   return label
 }
 
+// tailscaled left holding a fleet's login it cannot give back. Seen with
+// Tailscale 1.104.7 and Headscale 0.29.7 (scripts/fleet-f0/
+// 95-leave-in-docker.sh): once Headscale has deleted a node, `tailscale
+// logout` on it fails ("authkey already used", it tries to register first)
+// and leaves tailscaled "Stopped" with the old login still selected, which
+// reads here as a tailnet the operator may need. The box that could not log
+// out writes down which node key that was, and a later join treats exactly
+// that login as its own to replace. A tailscaled that has been logged in
+// anywhere since has another node key, and is asked about as ever.
+function stuckTailnetPath(paths: Paths): string {
+  return joinPath(dirname(paths.fleetDir), 'fleet-tailnet-left.json')
+}
+
+function nodeKeyOf(stdout: string): string | null {
+  try {
+    const key = (JSON.parse(stdout) as { Self?: { PublicKey?: unknown } }).Self?.PublicKey
+    return typeof key === 'string' && key !== '' ? key : null
+  } catch {
+    return null
+  }
+}
+
+// After a logout that failed, on a box leaving its fleet. Returns whether
+// tailscaled is still holding the login.
+export async function noteStuckTailnet(system: FleetSystem, paths: Paths): Promise<boolean> {
+  try {
+    const status = await system.tailscale.status()
+    const state = backendState(status)
+    const nodeKey = nodeKeyOf(status)
+    if (state === null || state === 'NeedsLogin' || state === 'NoState' || nodeKey === null) return false
+    writeFileAtomic(stuckTailnetPath(paths), `${JSON.stringify({ nodeKey, at: new Date().toISOString() })}\n`, 0o600)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function isStuckTailnet(paths: Paths, status: string): boolean {
+  try {
+    const left = JSON.parse(readFileSync(stuckTailnetPath(paths), 'utf8')) as { nodeKey?: unknown }
+    return typeof left.nodeKey === 'string' && left.nodeKey === nodeKeyOf(status) && backendState(status) !== 'Running'
+  } catch {
+    return false
+  }
+}
+
 function backendState(stdout: string): string | null {
   try {
     const state = (JSON.parse(stdout) as { BackendState?: unknown }).BackendState
@@ -271,10 +318,13 @@ async function runJoin(ctx: DaemonContext, system: FleetSystem, input: FleetJoin
   // --login-server` would move it off and could cut the operator's own
   // remote access. A run that stopped after `tailscale up` is on the fleet's.
   if (record === null || !record.done.includes('mesh')) {
-    const ours = record?.meshJoining === true
+    let ours = record?.meshJoining === true
     let state: string | null = null
     try {
-      state = backendState(await system.tailscale.status())
+      const status = await system.tailscale.status()
+      state = backendState(status)
+      // The login of a fleet this box left and could not log out of.
+      if (isStuckTailnet(paths, status)) ours = true
     } catch {
       state = null
     }
@@ -494,7 +544,9 @@ async function undoRefusedJoin(system: FleetSystem, paths: Paths): Promise<void>
   try {
     await system.tailscale.logout()
   } catch {
-    // tailscaled may already be logged out by Headscale's deletion.
+    // Headscale deleted the node first, and tailscaled cannot log out of
+    // what no longer knows it: the next join is told that login was ours.
+    await noteStuckTailnet(system, paths)
   }
   rmSync(paths.fleetDir, { recursive: true, force: true })
 }

@@ -6,9 +6,10 @@
 // certificates against the 60- and 14-day marks of F1 "Renewal".
 //
 // On the authority it reads etcd as root; on a data node as itself, through
-// every voter the document lists, with the shared server name. Not here
-// yet: projects (F4), `ownerGone` and names recreated (F4, F6), and "removed
-// from fleet" (F6). The MCP tool the Surface table names is not built.
+// every voter the document lists, with the shared server name. F6 adds the
+// projects of removed nodes (`ownerGone`), a removal the authority has not
+// finished, a leave under way on this box, and "removed from fleet" on a
+// box the fleet no longer knows.
 
 import { existsSync, readFileSync } from 'node:fs'
 import type { Paths } from '@hobby.sh/core'
@@ -24,6 +25,8 @@ import { alarmText } from './index-space.js'
 import { fleetSelf, listingOf, nodeIndexConnection, readIndex, voterIps, withIndex, type FleetListing } from './index-node.js'
 import { planReconcile } from './index-view.js'
 import { isJoined, readJoinRecord, stampState, type StampState } from './join.js'
+import { readLeaveRecord, removedFromFleet } from './leave.js'
+import { removalStatus } from './removal.js'
 import { defaultFleetSystem, type FleetSystem } from './system.js'
 import { readVoterState } from './voters.js'
 
@@ -60,6 +63,9 @@ export interface IndexStatusReport {
   stamp: StampState
   projects: FleetListing['projects']
   conflicts: FleetListing['conflicts']
+  // Projects of removed nodes (F6): on that box's disk, in the index until
+  // `hobby fleet forget-projects`.
+  ownerGone: FleetListing['ownerGone']
   // Names this node put back because their key was missing.
   recreated: RecreatedName[]
   // This node's records with no project here. `held` means there are too many
@@ -94,6 +100,14 @@ export interface FleetStatus {
   certificates: CertificateStatus[]
   // Null on a box in no fleet.
   index: IndexStatusReport | null
+  // F6. Why this box, set up as a member, is one no longer ("removed from
+  // fleet"): it keeps serving its projects, and `hobby fleet leave --force`
+  // makes it a single box again. Null on a member.
+  removed: string | null
+  // `hobby fleet leave` began on this box and has not finished.
+  leaving: { since: string; done: string[] } | null
+  // On the authority: leaves and removals not finished, and why each waits.
+  removals: Array<{ node: string; label: string; kind: 'leave' | 'remove'; done: string[]; waiting: string | null; startedAt: string }>
   // A file of this box's fleet state that cannot be read (FleetStateFault):
   // the fleet part of the daemon is off, and nothing else above is known.
   // The box's own projects are not affected. Null otherwise.
@@ -174,6 +188,7 @@ async function indexStatus(ctx: DaemonContext, stamp: StampState, members: Membe
     stamp,
     projects: [],
     conflicts: [],
+    ownerGone: [],
     recreated: readRecreated(ctx.paths),
     candidates: [],
     held: false,
@@ -186,12 +201,13 @@ async function indexStatus(ctx: DaemonContext, stamp: StampState, members: Membe
     if (self === null) return report
     const { view, memory } = await withIndex(ctx, self, (admin) => readIndex(ctx, self, admin))
     for (const m of members) m.live = view.live.has(m.id)
-    const { projects, conflicts } = listingOf(self, view, memory)
+    const { projects, conflicts, ownerGone } = listingOf(self, view, memory)
     const plan = planReconcile(view, self.nodeId, stamp === 'ok' ? ctx.store.listProjects() : [])
     return {
       ...report,
       projects,
       conflicts,
+      ownerGone,
       ...(stamp === 'ok' ? { candidates: plan.candidates.map((c) => ({ projectId: c.projectId, name: c.name })), held: plan.held } : {}),
       nameless: loop?.last?.nameless ?? [],
     }
@@ -216,6 +232,9 @@ export async function fleetStatus(ctx: DaemonContext, now: Date = new Date()): P
       voters: null,
       certificates: [],
       index: null,
+      removed: null,
+      leaving: null,
+      removals: [],
       fault: err.message,
     }
   }
@@ -236,6 +255,9 @@ async function readFleetStatus(ctx: DaemonContext, now: Date): Promise<FleetStat
     voters: null,
     certificates: [],
     index: null,
+    removed: null,
+    leaving: null,
+    removals: [],
     fault: null,
   }
   const authority = readAuthorityRecord(layout)
@@ -295,6 +317,9 @@ async function readFleetStatus(ctx: DaemonContext, now: Date): Promise<FleetStat
       },
       certificates: certificatesOf(paths, ['node-client', 'listener', 'etcd-server', 'etcd-peer', 'root'], now),
       index: await indexStatus(ctx, 'ok', members),
+      removed: null,
+      leaving: null,
+      removals: removalStatus(paths),
       fault: null,
     }
   }
@@ -309,7 +334,13 @@ async function readFleetStatus(ctx: DaemonContext, now: Date): Promise<FleetStat
   let error: string | null = null
   let clusterId: string | null = null
   let alarms: string[] | null = null
-  if (voters.length > 0) {
+  const self = doc?.document.members.find((m) => m.id === record.nodeId)
+  const leave = readLeaveRecord(layout)
+  // F6: out of the fleet, by the document or by the mesh. Nothing is
+  // dialled then: the index and the listeners are closed to this box.
+  const removed = doc === null ? null : await removedFromFleet(system, { removed: self === undefined })
+  if (removed !== null) error = 'this box was removed from the fleet'
+  if (voters.length > 0 && removed === null) {
     const admin = system.openIndex(conn(voters))
     try {
       etcdMembers = await admin.memberList()
@@ -327,14 +358,17 @@ async function readFleetStatus(ctx: DaemonContext, now: Date): Promise<FleetStat
     }
   }
   const members = doc === null ? [] : membersFrom(doc.document, etcdMembers, {})
-  await Promise.all(
-    members
-      .filter((m) => m.role === 'voter' || m.role === 'authority')
-      .map(async (m) => {
-        m.health = await health(system, conn([m.meshAddress]))
-      })
-  )
-  const self = doc?.document.members.find((m) => m.id === record.nodeId)
+  if (removed === null) {
+    await Promise.all(
+      members
+        .filter((m) => m.role === 'voter' || m.role === 'authority')
+        .map(async (m) => {
+          m.health = await health(system, conn([m.meshAddress]))
+        })
+    )
+  }
+  const stamp = stampState(ctx.store, record)
+  const offline: IndexStatusReport = { error: 'this box was removed from the fleet', stamp, projects: [], conflicts: [], ownerGone: [], recreated: readRecreated(paths), candidates: [], held: false, nameless: [], lastReconcileAt: ctx.fleetIndex?.state().lastPassAt ?? null, reconcileError: null }
   return {
     member: true,
     role: self?.role === 'voter' ? 'voter' : 'nonvoter',
@@ -352,7 +386,10 @@ async function readFleetStatus(ctx: DaemonContext, now: Date): Promise<FleetStat
     },
     voters: null,
     certificates: certificatesOf(paths, ['node-client', 'listener', 'etcd-server', 'etcd-peer'], now),
-    index: await indexStatus(ctx, stampState(ctx.store, record), members),
+    index: removed !== null ? offline : await indexStatus(ctx, stamp, members),
+    removed,
+    leaving: leave === null ? null : { since: leave.startedAt, done: leave.done },
+    removals: [],
     fault: null,
   }
 }

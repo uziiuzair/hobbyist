@@ -16,9 +16,9 @@ import { CLI_VERSION } from '../../version.js'
 import type { DaemonContext } from '../context.js'
 import { AUTHORITY_NODE_ID } from './ca.js'
 import { writeFileAtomic } from './ca-store.js'
-import { FLEET_PROTOCOL } from './document.js'
+import { FLEET_DOCUMENT_KEY, FLEET_PROTOCOL, keepFleetDocument } from './document.js'
 import type { IndexAdmin, IndexLease } from './index-client.js'
-import { STAMP_MISMATCH, confirm, fleetSelf, indexConnection, readIndex, releaseRecord, reserve, withIndex, type FleetSelf } from './index-node.js'
+import { LEAVING_FLEET, REMOVED_FROM_FLEET, STAMP_MISMATCH, confirm, fleetSelf, indexConnection, nodeIndexConnection, readIndex, releaseRecord, reserve, voterIps, withIndex, type FleetSelf } from './index-node.js'
 import { blocksOwnChanges, labelOf, liveKey, nameKey, nameValue, planReconcile, recordKey, type NameConflict } from './index-view.js'
 import { adoptStamp, type StampState } from './join.js'
 import { defaultFleetSystem } from './system.js'
@@ -82,6 +82,9 @@ async function runReconcile(ctx: DaemonContext, apply: boolean): Promise<Reconci
   if (self === null) throw new HobbyError('conflict', 'this box is in no fleet, so there is no index to compare with')
   const result: ReconcileResult = { registered: [], recreated: [], removed: [], candidates: [], conflicts: [], nameless: [] }
   if (self.stamp !== 'ok') throw new HobbyError('conflict', `I will not write to the index: ${STAMP_MISMATCH}`)
+  // F6: a box that is out, or on its way out, registers nothing again.
+  if (self.removed) throw new HobbyError('conflict', `I will not write to the index: ${REMOVED_FROM_FLEET}`, '`hobby fleet leave --force` makes this a single box again')
+  if (self.leaving) throw new HobbyError('conflict', `I will not write to the index: ${LEAVING_FLEET}`, 'run `hobby fleet leave` again to finish leaving')
   await withIndex(ctx, self, async (admin) => {
     // The index first and the store second: a project created in between is
     // then local with no record, never a record with no project.
@@ -135,6 +138,37 @@ async function runReconcile(ctx: DaemonContext, apply: boolean): Promise<Reconci
     }
   })
   return result
+}
+
+// The fleet document, asked of each voter by itself, and the newest kept
+// (F6, for the review's M7). One connection to every voter picks a member at
+// random for each call, so a node whose document still lists a voter that
+// has since been demoted or removed could be answered by that one box for
+// as long as chance allowed, and what it serves is whatever that box likes:
+// its etcd server certificate is still good, since no client of etcd reads
+// a revocation list. Asked one at a time, any voter that is still one hands
+// over the newer document, and this node stops dialling the other. A box
+// that answers with an old document or none changes nothing: only a newer
+// one signed by the fleet CA is kept.
+export async function refreshDocumentFromVoters(ctx: DaemonContext, self: FleetSelf): Promise<number> {
+  if (self.nodeId === AUTHORITY_NODE_ID) return 0
+  const system = ctx.fleetSystem ?? defaultFleetSystem()
+  let kept = 0
+  for (const ip of voterIps(self.document)) {
+    const admin = system.openIndex(nodeIndexConnection(self.layout, self.fleetCa, [ip]))
+    try {
+      // A range read, which is what a node's etcd role allows.
+      const jwt = (await admin.readPrefix(FLEET_DOCUMENT_KEY)).entries.find((e) => e.key === FLEET_DOCUMENT_KEY)?.value
+      if (jwt === undefined) continue
+      const verdict = await keepFleetDocument(self.layout.document, jwt, { fleetCa: self.fleetCa, fleetId: self.fleetId })
+      if (verdict.accepted) kept++
+    } catch {
+      // That voter is down, or is no voter: the others are asked all the same.
+    } finally {
+      admin.close()
+    }
+  }
+  return kept
 }
 
 export interface FleetIndexState {
@@ -226,15 +260,40 @@ export function startFleetIndex(ctx: DaemonContext, opts: FleetIndexOptions = {}
 
   const tick = async (force: boolean): Promise<void> => {
     try {
-      const self = await fleetSelf(ctx)
-      if (self === null) return
+      let self = await fleetSelf(ctx)
+      if (self === null) {
+        // This box left its fleet (F6): nothing of it is kept.
+        await dropLive()
+        state.stamp = null
+        state.last = null
+        state.lastPassAt = null
+        state.error = null
+        return
+      }
       state.stamp = self.stamp
       if (self.stamp !== 'ok') {
         await dropLive()
         return
       }
+      // Out, or on the way out: no liveness key and no pass, and that is not
+      // a failure of either.
+      if (self.removed || self.leaving) {
+        await dropLive()
+        state.error = self.removed ? REMOVED_FROM_FLEET : LEAVING_FLEET
+        return
+      }
+      const pass = force || Date.now() - lastPass >= passMs
+      // Before the pass, so it dials the voters of the newest document.
+      if (pass && (await refreshDocumentFromVoters(ctx, self)) > 0) {
+        self = (await fleetSelf(ctx)) ?? self
+        if (self.removed) {
+          await dropLive()
+          state.error = REMOVED_FROM_FLEET
+          return
+        }
+      }
       await keepLive(self)
-      if (force || Date.now() - lastPass >= passMs) {
+      if (pass) {
         lastPass = Date.now()
         state.last = await reconcileIndex(ctx)
         state.lastPassAt = new Date().toISOString()
@@ -267,7 +326,12 @@ export function startFleetIndex(ctx: DaemonContext, opts: FleetIndexOptions = {}
         state.error = reason(err)
         return null
       })
-      if (self === null || stopped) return state
+      if (stopped) return state
+      if (self === null) {
+        // Not in a fleet (any more): a running loop lets go of what it held.
+        if (running) await runTick(true)
+        return state
+      }
       if (self.stamp === 'missing' && adoptStamp(ctx)) console.error('fleet: this node joined before nodes stamped their data folder, so I stamped it now')
       if (!running) {
         running = true
