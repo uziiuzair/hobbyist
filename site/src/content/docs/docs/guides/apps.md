@@ -185,6 +185,12 @@ implementation detail nobody wants to type. In front of that sits either
 [Caddy](/docs/guides/tls-and-domains/) for public HTTPS, or
 [Tailscale](/docs/guides/tailscale-and-tunnels/) for a private lane.
 
+Every request reaches the app with `X-Forwarded-For` and `X-Forwarded-Proto`
+set. `X-Forwarded-For` is a chain: each proxy appends the address it received
+the request from, so behind Caddy it reads `<client>, 127.0.0.1`, and the
+client is the element before the last. `X-Forwarded-Proto` is `https` when
+Caddy terminated TLS and `http` otherwise.
+
 ## Not a git push flow
 
 Deliberately. A push-to-deploy flow needs a receiving repository, a hook, and a

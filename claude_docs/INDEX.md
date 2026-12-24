@@ -27,7 +27,7 @@ The routing rule is in `docs/CLAUDE.md`. The project context is in the root
 | Folder | Capability | When |
 |---|---|---|
 | `cli/` | The `hobby` binary, config, the daemon and its control API | M1 |
-| `engine/` | Postgres instance lifecycle | M1 |
+| `engine/` | Postgres instance lifecycle. Also multi-node Postgres, ACCEPTED for staging 2026-12-15 (ADR 0023), not built | M1; multi-node step 2 |
 | `portability/` | `hobby eject` and the right to leave | M1 |
 | `proxy/` | The wake router (the keystone) | M2 |
 | `hibernation/` | Idle detection and sleep | M3 |
@@ -40,6 +40,7 @@ The routing rule is in `docs/CLAUDE.md`. The project context is in the root
 | `queues/` | Queues: the broker outside the runtime. Designed 2026-08-13, built and verified against real Docker 2026-08-14 | Phase 2 |
 | `storage/` | S3-compatible buckets, volumes | Phase 3 |
 | `sdk/` | Client libraries, React first | Phase 3 |
+| `fleet/` | Several boxes, one fleet: mesh and membership. ACCEPTED for staging 2026-12-15 (ADR 0024), being built | Multi-node, step 1 |
 | `decisions/` | Architecture decision records, numbered and immutable | n/a |
 | `identity/` | Accounts, the org, the portal, Hobbyist as the login for products. Decided by ADR 0026. Accounts, the org, people, roles, permissions and project scope built. The login provider, apps and CLI sign-in not | n/a |
 
@@ -68,6 +69,8 @@ longer in force.
 | `docs/decisions/0013` | Queues as a resource kind, with the broker held outside the runtime |
 | `docs/decisions/0014` | Resource records exist before code: creating an `app` or `worker` and deploying code into it are two acts, not one |
 | `docs/decisions/0016` | Project snapshots by quiesce and clone, and no point-in-time recovery |
+| `docs/decisions/0023` | ACCEPTED (staging). Multi-node Postgres with Patroni on the fleet index (replaces the #225 standby-pair draft) |
+| `docs/decisions/0024` | ACCEPTED (staging). A fleet of whole boxes, joined by a mesh and a shared index |
 | `docs/decisions/0025` | Hobbyist is the infrastructure a business runs on. Supersedes 0007 |
 | `docs/decisions/0026` | Accounts and one org, with Better Auth inside the daemon |
 
