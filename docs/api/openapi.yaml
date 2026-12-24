@@ -1158,9 +1158,23 @@ components:
 
     FleetListing:
       type: object
-      required: [node, error, projects, conflicts]
+      required: [node, error, projects, conflicts, ownerGone]
       properties:
         node: { $ref: "#/components/schemas/FleetNode" }
+        ownerGone:
+          type: array
+          description: "Projects of nodes that were removed from the fleet (ADR 0024 F6). The data is on that box's disk; the records and names stay in the index until `hobby fleet forget-projects` on the authority (packages/cli/src/daemon/fleet/index-view.ts `goneProjects`)."
+          items:
+            type: object
+            required: [id, name, node]
+            properties:
+              id: { type: string }
+              name: { type: string }
+              node:
+                type: object
+                properties:
+                  id: { type: string }
+                  label: { type: string }
         error: { type: [string, "null"], description: "Why the fleet's index could not be read; the lists are then empty." }
         projects:
           type: array

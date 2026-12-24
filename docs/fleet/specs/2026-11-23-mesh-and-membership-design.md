@@ -1962,6 +1962,209 @@ above, each item says what changes; the accepted decisions stay.
     (`service-files.ts`): hardening the units needs a run on a real
     systemd, which Docker does not give.
 
+### Building F6, 2026-12-24
+
+F6 as built (`packages/cli/src/daemon/fleet/removal.ts` on the authority,
+`leave.ts` on a node; `packages/cli/test/fleet-leave.test.ts`;
+`scripts/fleet-f0/95-leave-in-docker.sh`). Each flow was walked step by
+step first, asking what is left behind if the process dies after each
+step, and these are the decisions the text above did not settle. As above,
+each item says what changes; the accepted decisions stay.
+
+64. **The fleet document lists removed nodes.** `removed: [{id, label,
+    removedAt}]` (`document.ts` `RemovedNode`), signed with the rest, absent
+    in an older document and read as empty. F6 says a removed node's
+    records stay and are marked `ownerGone`, and F4 says a prefix of a node
+    the document does not list is nobody's claim (`index-view.ts`
+    `buildView`). Without the list a node could not tell a removed member's
+    records from keys anyone with a certificate invented. A node is listed
+    only when `hobby fleet remove` found records or names of it left, and
+    `hobby fleet forget-projects` takes it off. A leave lists nobody: its
+    keys are deleted.
+65. **What `ownerGone` means to the rules.** A removed node's ready record
+    holds its name (`index-view.ts` `ownerOf`, kind `gone`): a create of
+    that name is refused with the node named and `forget-projects` as the
+    way out, `planRepair` and reconcile leave the name alone, and
+    `conflictsIn` does not report it. A member's ready record for the same
+    name wins over the removed node's, as a conflict that `hobby fleet
+    names repair` settles to the member. `hobby fleet status`, `hobby
+    projects` and `hobby_list` list them apart (`FleetListing.ownerGone`).
+    A removed node's `live` key is deleted at removal and never read.
+66. **Removals are recorded step by step.** `fleet/authority/removals.json`
+    (`removal.ts` `RemovalRecord`) holds, from before the first step, what
+    the document will no longer say: the node's address, its Headscale node
+    ids and its certificate fingerprints, and then each step done. Every
+    step looks before it acts and can run again. `hobby fleet remove
+    <node>` run again carries on, the authority's minute sweep does the
+    same (`finishRemovals`, from `listener.ts`), and `hobby fleet status`
+    on the authority lists what is unfinished and why. The last fifty
+    finished ones are kept, which is what lets a second `remove` say
+    "removed already" instead of "no such member".
+67. **`remove`, exactly:** Headscale delete; `member remove`; the etcd user
+    and role deleted (`index-client.ts` `removeNodeUser`) and its `live` key
+    deleted; the fleet document; the peer list; the voters. The user goes
+    before the document, not after as F6 step 3 words it, so that nothing
+    writes as the node while its leftovers are counted for item 64; both
+    are done before the command returns. The Headscale step deletes only
+    the nodes that were at the member's address when the removal began,
+    and none whose address a member holds now, since Headscale may hand the
+    address on.
+68. **`leave`, exactly.** On the node (`leave.ts` `leaveFleet`):
+    `fleet/leave.json` is written only after the index and the authority
+    have both answered, so a leave that cannot finish does not begin. While
+    that file is there the index loop keeps no `live` key and runs no pass,
+    and making or deleting a project is refused with "this box is leaving
+    its fleet" (`index-node.ts` `writingSelf`); the file survives a daemon
+    restart, which is what "stops reconcile" has to mean. Step 2 deletes
+    the node's whole prefix and every name that points at it in
+    transactions that fail if a key changed since it was read, rather than
+    project by project through the delete flow: no project is deleted, so
+    there is nothing for that flow to do but the index part. Step 3 is
+    `POST /v1/fleet/leave` on the authority's fleet listener, under the
+    node's client certificate, which is the only say in who leaves.
+69. **A leave's mesh step comes after the answer.** The authority does every
+    step but the Headscale delete, answers with the new fleet document,
+    and deletes the node from Headscale a moment later (`removal.ts`
+    `scheduleFinish`), with the minute sweep behind it and `invites.ts`
+    `sweepMeshNodes` behind that. Deleting it first would cut the
+    connection the answer travels on. The node keeps the document as proof
+    it is out.
+70. **A lost answer.** If the node never hears the answer, its next `hobby
+    fleet leave` asks again. While it is still on the mesh, the authority's
+    listener refuses its revoked certificate with 403, and the node takes
+    that, from a listener it verified against the pinned CA, as "already
+    out" and finishes locally. Once it is off the mesh it reaches nothing,
+    and the error says to finish with `hobby fleet leave --force`.
+71. **What `--force` knows.** It prints `hobby fleet remove <label>` unless
+    the box holds proof the authority took it out: `leave.json` with step 3
+    done, or a fleet document that does not list it. A box cut off by
+    `hobby fleet remove` usually holds neither, so it prints the command,
+    and the authority answers that the node was removed already. A join
+    that never finished prints nothing, since the authority sweeps such a
+    box off the mesh itself. Local cleanup carries on past a step that
+    fails (etcd not stopping, `tailscale logout` refusing) and says which,
+    because a box that is leaving must end up out; `fleet/` is removed
+    last, since it holds the record of how far the leave got.
+72. **The identity node.** Both sides refuse without `--drop-identity`: the
+    node from the document it holds, and the authority from its own, so a
+    node cannot leave as the identity node by not saying so. No join makes
+    an identity node yet (ADR 0026 Phase E), so `identity` is always null
+    in a real fleet today, and this is exercised only by a test that
+    writes one into the document.
+73. **No majority.** If the member list cannot be read, or `member remove`
+    fails for want of a quorum, the removal stops with the node already
+    off the mesh, says so, and names `hobby fleet recover` (F7), which is
+    not built. The document, the etcd users and the peer list are
+    untouched, as F6 says. Running `remove` again once a majority is back
+    carries on from the member step. The test for "want of a quorum" is a
+    pattern over etcd's and gRPC's error text (`removal.ts` `NO_MAJORITY`)
+    and is wider than it should be: the authority's own etcd being down
+    reads the same.
+74. **A node that is part of a promotion.** `remove` takes the node out of
+    an unfinished promotion (`voters.json` `change`) before its member
+    step, then finishes or undoes what is left of that change, and carries
+    on if that fails, since the node being removed may be why it cannot
+    finish.
+75. **Rebalancing after a removal or a leave.** With an even count left, one
+    qualifying non-voter is promoted, else the last data voter in the
+    document stops voting (`voters.ts` `takeOut`), and it is not held back
+    from the next promotion. A leave tries the replacement first, as F3
+    says; if the promotion fails the leave goes on and the count is settled
+    at the end.
+76. **Revoked fingerprints carry the real expiry.** The document's `revoked`
+    entry takes `notAfter` from the client certificate the invite kept
+    (`invites.json` `claim.certificates.client`), or a year and a day from
+    now when the authority holds no copy. Entries past their expiry are
+    dropped whenever a removal writes the document, as F1 "Revocation and
+    renewal" asks.
+77. **`hobby fleet remove` asks first.** It prints what removal means and
+    asks for the node's name typed back, or `--yes`; `--json` needs
+    `--yes`. F6 asks for confirmation only for `forget-projects`. Removal
+    cannot be undone, so it has one too.
+78. **`hobby fleet forget-projects <node>`** shows the records and names it
+    would delete and deletes nothing until the same list is sent back
+    (`removal.ts` `forgetProjects`, the shape of `names repair`); if the
+    index changed in between it refuses. It then takes the node off the
+    document's removed list. It refuses a member.
+79. **"Removed from fleet".** A data node decides it by either of two signs
+    (`leave.ts` `removedFromFleet`): the newest fleet document it holds
+    does not list it, or its tailscaled reports `NeedsLogin`, which is
+    what the pinned Tailscale 1.104.7 reports once Headscale 0.29.7 has
+    deleted the node (seen in `95-leave-in-docker.sh`). The second is the
+    usual one, because a removed node is cut off before the new document
+    exists and nothing can push it one. `hobby fleet status` then says so
+    first, dials nothing, and the node's own projects keep serving. A node
+    whose document says it is out writes nothing to the index and refuses
+    creates with that reason; one that knows only by the mesh refuses them
+    as "index out of reach", which is also true. A box that was logged out
+    of the mesh for another reason reads as removed too; `hobby fleet
+    status` gives the reason it went by.
+80. **Coming back.** As F6 says: `forget-projects` on the authority, `leave
+    --force` and a new `join` on the box. The join gives it a new node id,
+    and its projects register under that. If `forget-projects` is skipped,
+    the join is refused by the name check of F2, since the old names are
+    still held for the removed node.
+81. **Item 63's demoted voter (the review's M7).** Its etcd server
+    certificate is still not revoked, and cannot usefully be: no etcd
+    client reads a revocation list (`etcd3` builds its channel with
+    `grpc.credentials.createSsl` and no verify hook, and etcdctl has no
+    such flag), and a revocation carried in the fleet document reaches
+    only clients that have the new document, which no longer dial that
+    address anyway. The exposure is a client holding an old document. It
+    is closed from three sides instead. A removed node is off the mesh
+    before anything else, so its address receives nothing. Clients dial
+    only the voters of the newest document they hold. And a data node now
+    asks each listed voter by itself for the fleet document before every
+    minute pass (`index-loop.ts` `refreshDocumentFromVoters`), keeping the
+    newest properly signed one: with one connection to all voters the
+    client picks a member per call, so a demoted voter that stayed in the
+    fleet could go on answering a stale node by chance, and asked one at a
+    time any voter that is still one corrects it. What stays open: a
+    demoted voter that is still a member and still on the mesh can serve
+    stale reads to a node whose every other listed voter is unreachable,
+    for as long as that lasts. It cannot forge a fleet document, and a
+    write through it reaches nothing.
+82. **`fleet_owners` is pruned (the review's M9).** Every read of the index
+    drops remembered owners whose node is no longer a member
+    (`index-node.ts` `readIndex`, `packages/core/src/store.ts`
+    `pruneFleetOwners`). Rows are not pruned for projects that are merely
+    absent from the index, since remembering an owner whose record
+    vanished is the protection F4 built. A node that leaves clears the
+    table and its fleet stamp (`clearFleetStamp`).
+83. **Routes and surface.** On the daemon, socket-only: `POST
+    /v1/fleet/leave`, `DELETE /v1/fleet/members/:node`, `POST
+    /v1/fleet/members/:node/forget-projects`. On the authority's fleet
+    listener: `POST /v1/fleet/leave`, for a member's own certificate. No
+    MCP tool, as the Surface table says; `hobby_fleet_status` and
+    `hobby_list` carry the new read-only fields. A fleet listener can now
+    be stopped and started again in one daemon (`authority.ts`
+    `FleetListenerControl.stop`), which a box that leaves and joins again
+    needs.
+84. **Not run for real.** A voter leaving with a replacement ready needs
+    four boxes and is tested on fakes only. `--drop-identity` has no real
+    identity node to drop. The no-majority stop is tested on fakes only.
+    A removal's Headscale step was run against a node that was online;
+    what Headscale does with a node deleted while its key is expired or
+    its machine key reused was not looked at.
+85. **A node Headscale has deleted cannot log out (seen in Docker).** With
+    Tailscale 1.104.7 and Headscale 0.29.7, `tailscale logout` on such a
+    node fails with "500 Internal Server Error: authkey already used":
+    tailscaled tries to register again first, with its spent pre-auth key,
+    which is also why a removed node cannot put itself back. tailscaled is
+    left `Stopped` with the old login still selected, and F2's check
+    (`join.ts`, "tailscaled must not be on another tailnet") then refused
+    the fresh join F6 promises. So a leave whose logout fails writes down
+    the node key tailscaled is holding (`join.ts` `noteStuckTailnet`,
+    `fleet-tailnet-left.json` beside `fleet/`), and a later join treats a
+    tailscaled that is not running and still holds exactly that key as the
+    fleet's own leftover, and replaces it. Any other login is asked about
+    as before. A join the authority refused does the same when its logout
+    fails. A leave now logs out before its other local steps, since the
+    authority deletes the node from Headscale a moment after answering,
+    and a logout that gets there first is a clean one (it was, in the
+    Docker run). `--replace-tailnet` still fails if its logout fails; that
+    is unchanged.
+
 ## Open questions
 
 1. **Headscale's certificate.** Its built-in ACME, or operator-provided files?

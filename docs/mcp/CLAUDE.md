@@ -143,6 +143,13 @@ node and its address with a null string (`packages/mcp/src/tools.ts`
 
 The other fleet verbs (`init`, `invite`, `join`, `authority export`,
 `authority recovery-key` (added 2026-12-24), `voters`, `reconcile`,
-`names repair`) have no tool, on purpose: they hand out secrets,
+`names repair`, and since F6 `leave`, `remove`, `forget-projects`) have no
+tool, on purpose: they hand out secrets,
 change who is in the fleet or rewrite who owns a name, and are for a person at
 the box.
+
+F6 (2026-12-24) adds two read-only fields to tools that exist:
+`hobby_fleet_status` passes on `removed`, `leaving` and `removals` with the
+rest of `GET /v1/fleet`, and `hobby_list` gains `ownerGone`, the projects of
+nodes that were removed, only when there are any (`packages/mcp/src/tools.ts`
+`listTool`).

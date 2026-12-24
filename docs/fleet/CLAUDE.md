@@ -1,6 +1,6 @@
 # `docs/fleet/` several boxes, one fleet
 
-**Status:** ACCEPTED for `staging` on 2026-12-15 (PR #236 onward). F1 is built, in three slices, F2's invites and joins, F3's voters and permissions, F4's index, and the part of F5 that works before ADR 0026 Phase E.
+**Status:** ACCEPTED for `staging` on 2026-12-15 (PR #236 onward). F1 is built, in three slices, F2's invites and joins, F3's voters and permissions, F4's index, and the part of F5 that works before ADR 0026 Phase E, and F6's leaving and removing.
 
 - **F1a** (2026-12-15): the fleet CA and the peer CA, issuing every leaf
   certificate in F1's table, signing from a request, and the peer revocation
@@ -144,16 +144,48 @@
   `packages/cli/test/fleet-index-view.test.ts`), waiting on whether the
   authority countersigns project records.
 
+- **F6** (2026-12-24): leaving and removing. `hobby fleet leave` on a data
+  node (`leave.ts` `leaveFleet`) records itself in `fleet/leave.json`, after
+  which the node registers nothing, deletes its prefix and names from the
+  index, asks the authority to take it out over the fleet listener (`POST
+  /v1/fleet/leave`, `removal.ts` `leaveMember`), then stops and wipes its
+  etcd, logs out of the mesh, clears its fleet stamp and remembered owners,
+  and removes `fleet/`. `--force` does the local part alone and prints the
+  `hobby fleet remove` command when it holds no proof the authority knows.
+  `hobby fleet remove <node>` on the authority (`removeNode`) goes in the
+  spec's order: Headscale delete, `member remove`, the etcd user deleted and
+  a document without the node and with its certificates revoked, the peer
+  list, the voters brought back to an odd count. Each step is kept in
+  `fleet/authority/removals.json`, and the minute sweep finishes what a run
+  left (`finishRemovals`). Without a majority it stops after the mesh step
+  and names `hobby fleet recover`, which is F7 and not built. The fleet
+  document lists removed nodes whose projects are still in the index
+  (`document.ts` `RemovedNode`), shown as `ownerGone` by `hobby fleet
+  status` and `hobby projects` (`index-view.ts` `goneProjects`) until
+  `hobby fleet forget-projects <node>` deletes them. A removed node says
+  "removed from the fleet" in `hobby fleet status` and keeps serving
+  (`leave.ts` `removedFromFleet`). A data node asks each voter by itself
+  for the fleet document every minute (`index-loop.ts`
+  `refreshDocumentFromVoters`), and remembered owners of nodes that are no
+  longer members are pruned (`index-node.ts` `readIndex`). The decisions
+  are items 64 to 85 of the spec. Checked on three Docker containers by
+  `scripts/fleet-f0/95-leave-in-docker.sh` (91 checks, passing on
+  2026-12-24): a voter removed while online, the removed box and its
+  return, `ownerGone` and `forget-projects`, `leave --force`, a voter leaving,
+  and both boxes joining again. Not run for real: a voter leaving with a replacement ready
+  (needs four boxes), `--drop-identity` (no identity node exists yet), and
+  the no-majority stop.
+
 Not built: restore and `fetch-export`, the hourly export and its push to
 data nodes, renewal for any node but the authority (`POST
 /v1/fleet/certificates/renew`), a data node's fleet listener beyond F3's
 routes (F5), replacing a voter relayed for ten
 minutes, the hourly root snapshot, a node fetching the peer list before its
-etcd starts, F7's self-stop on losing the majority, leaving and removal
-(F6), a box with an Organization joining as the identity
+etcd starts, F7's self-stop on losing the majority and `hobby fleet
+recover`, a box with an Organization joining as the identity
 node (needs ADR 0026 Phase E), acting on
 another node (F5's assertions and forwarding, which need Phase E),
-`hobby fleet forget-projects` and everything after. Headscale's ACME is written into its config but has not
+and everything after F6. Headscale's ACME is written into its config but has not
 been run against a public name (F0 item 7).
 
 What building F1 found for the spec (etcd's CRL flag, the node id name on

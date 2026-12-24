@@ -52,6 +52,9 @@ The permissions, what each covers, and which cannot be contained are in
 | `POST /v1/fleet/voters/promote` | socket-only |
 | `POST /v1/fleet/voters/:node/demote` | socket-only |
 | `POST /v1/fleet/voters/:node/allow` | socket-only |
+| `POST /v1/fleet/leave` | socket-only |
+| `DELETE /v1/fleet/members/:node` | socket-only |
+| `POST /v1/fleet/members/:node/forget-projects` | socket-only |
 | `GET /v1/people` | `people.read` |
 | `GET /v1/people/changes` | `people.read` |
 | `POST /v1/people` | `people.manage` |
