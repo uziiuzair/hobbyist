@@ -177,3 +177,25 @@ test('a name or an id with a control character in it is not read from the index'
   assert.deepEqual(seen.records.map((r) => r.name), ['wiki'])
   assert.equal(JSON.stringify([...seen.names.values(), ...seen.records.map((r) => ({ ...r, createRevision: 0 }))]).includes('\\u001b'), false)
 })
+
+// KNOWN GAP, the review of 2026-12-24, S2. Not fixed here on purpose: what
+// to do about it is a design question for the owner (the proposal is that
+// the authority countersigns project records).
+//
+// The owners a node remembers are keyed by project id (memoryOf), so a voter
+// that removes the real owner's record at raft level and writes the name
+// under a NEW project id on itself is compared with nothing: every node,
+// the ones that remember the real owner included, reads the name as owned
+// by the voter, with no conflict to report, and `hobby fleet names repair`
+// plans no change. Until this passes, the spec's Security section must not
+// say a voter cannot redirect a name on a node that saw its real owner.
+const S2_GAP = 'known gap (review S2): owners are remembered by project id, so a name moved to a new id on another node is not a conflict. Waits on the owner\'s decision about the authority countersigning project records'
+test('a name redirected under a new project id is a conflict on a node that remembers the real owner', { skip: S2_GAP }, () => {
+  // `shop` was project p1 on B, and this node saw it there.
+  const memory = remembered(['p1', B])
+  // C, a voter, deleted B's record and wrote its own under a new id.
+  const redirected = view([named('shop', 'p2', C), record(C, 'p2', 'shop')])
+  assert.equal(ownerOf(redirected, 'shop', memory).kind, 'conflict')
+  assert.deepEqual(conflictsIn(redirected, memory).map((c) => c.name), ['shop'])
+  assert.deepEqual(newlyConfirmed(redirected, memory), [], 'the new owner is not remembered')
+})
