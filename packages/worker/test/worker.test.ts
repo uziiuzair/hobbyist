@@ -11,6 +11,7 @@ import { createServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import {
   createFakeRuntime,
   HobbyError,
@@ -33,7 +34,15 @@ import {
   stripJsonComments,
 } from '../src/manifest.js'
 import { withBuildLock } from '@hobby.sh/core'
-import { nodeBuiltinExternals, renderWorkerDockerfile, MINIFLARE_VERSION, RUNNER_SOURCE, WORKER_CONTEXT_EXCLUDES } from '../src/runtime-image.js'
+import {
+  nodeBuiltinExternals,
+  renderWorkerDockerfile,
+  BUN_IMAGE,
+  BUN_VERSION,
+  MINIFLARE_VERSION,
+  RUNNER_SOURCE,
+  WORKER_CONTEXT_EXCLUDES,
+} from '../src/runtime-image.js'
 import {
   buildRunnerManifest,
   createWorkerResource,
@@ -1177,9 +1186,31 @@ test('the generated Dockerfile pins miniflare and bundles for workerd', () => {
 // thing that silently reverts under a "simplify the Dockerfile" edit.
 test('bun builds and node runs, because miniflare does not work under bun', () => {
   const dockerfile = renderWorkerDockerfile({ main: 'src/index.ts' })
-  assert.match(dockerfile, /^FROM oven\/bun:1-alpine AS build$/m)
+  assert.match(dockerfile, /^FROM oven\/bun:1\.3\.14-alpine AS build$/m)
   assert.match(dockerfile, /^CMD \["node", "\/hobby\/runner\.mjs"\]$/m)
   assert.equal(dockerfile.includes('CMD ["bun"'), false, 'miniflare asserts on a control pipe bun does not provide')
+})
+
+// This file runs compiled, from packages/worker/dist/test.
+const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url))
+
+// Issue #239. Production runs under the Bun install.sh installs, CI runs the
+// unit suite under Node, and the worker build stage pulls a Bun image. Three
+// places name a Bun version, and each one floating separately is how a box
+// ends up on a Bun nothing was tested against.
+test('one Bun version: the build image, install.sh and CI all name the same one', () => {
+  assert.match(BUN_VERSION, /^\d+\.\d+\.\d+$/, 'an exact version, not a floating tag')
+  assert.equal(BUN_IMAGE, `oven/bun:${BUN_VERSION}-alpine`)
+
+  const installScript = readFileSync(join(REPO_ROOT, 'install.sh'), 'utf8')
+  const pin = /^BUN_PIN="\$\{HOBBY_BUN_VERSION:-([^}]+)\}"$/m.exec(installScript)
+  assert.ok(pin, 'install.sh pins the Bun it installs (BUN_PIN)')
+  assert.equal(pin[1], BUN_VERSION, 'install.sh BUN_PIN and BUN_VERSION (runtime-image.ts) must be raised together')
+
+  const workflow = readFileSync(join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8')
+  const images = workflow.match(/oven\/bun:[^\s"']+/g) ?? []
+  assert.ok(images.length > 0, 'ci.yml names the Bun image it pulls')
+  for (const image of images) assert.equal(image, BUN_IMAGE, 'ci.yml must name the same Bun image')
 })
 
 test('the runtime stage is glibc, because workerd ships no musl binary', () => {

@@ -21,7 +21,7 @@ also mirrored at `https://hobbyist.sh/install`.
 |---|---|
 | Operating system | Linux or macOS. Ubuntu and Debian are the tested Linux targets. There is no Windows path |
 | Docker | Required, not optional. Every resource is a container |
-| Bun 1.1+ | Installed for you under `~/.bun` if missing. Needs no root |
+| Bun 1.1+ | Installed for you under `~/.bun` if missing, at a pinned version (1.3.14, `BUN_PIN` in `install.sh`; `HOBBY_BUN_VERSION` overrides). A Bun already on the box is left as it is. Needs no root |
 | git | Needed to fetch the checkout |
 | curl | Needed to fetch Bun's installer. The install script checks for it (`install.sh`) |
 | unzip | Needed by Bun's installer. **Absent from a fresh Ubuntu cloud image**, and the usual reason an install fails on a cheap VPS |
