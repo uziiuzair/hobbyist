@@ -5,7 +5,8 @@
 
 import 'reflect-metadata'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, statSync, utimesSync } from 'node:fs'
+import { fileStamp, writeFileAtomic } from '../src/daemon/fleet/ca-store.js'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -144,6 +145,46 @@ test('document.json keeps the highest valid epoch: a lower one, a forged one and
     const stored = JSON.parse(readFileSync(path, 'utf8'))
     assert.equal(stored.document.epoch, 3)
     assert.equal(isNewerFleetDocument(doc({ epoch: 3 }), stored.document).newer, false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// The review of 2026-12-24, M1.
+test('two documents pushed at once: the higher epoch is the one kept, whichever is written last', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hobby-fleet-doc-'))
+  const path = join(dir, 'document.json')
+  try {
+    const opts = { fleetCa: fleetCa.certificate, fleetId: FLEET_ID }
+    await keepFleetDocument(path, await signFleetDocument(fleetCa, doc({ epoch: 1 })), opts)
+    const three = await signFleetDocument(fleetCa, doc({ epoch: 3 }))
+    const two = await signFleetDocument(fleetCa, doc({ epoch: 2 }))
+    for (let round = 0; round < 5; round++) {
+      const [a, b] = await Promise.all([keepFleetDocument(path, three, opts), keepFleetDocument(path, two, opts)])
+      assert.equal((await readLocalFleetDocument(path, opts))?.document.epoch, 3)
+      if (round === 0) assert.deepEqual([a.accepted, b.accepted], [true, false])
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// The review of 2026-12-24, M2.
+test('a file replaced inside one clock tick, at the same size, has another stamp', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hobby-fleet-doc-'))
+  const path = join(dir, 'document.json')
+  try {
+    // The same modification time, as a coarse clock gives two quick writes.
+    const tick = new Date(1_700_000_000_000)
+    writeFileAtomic(path, 'aaaa', 0o600)
+    utimesSync(path, tick, tick)
+    const first = fileStamp(path)
+    assert.equal(fileStamp(path), first)
+    writeFileAtomic(path, 'bbbb', 0o600)
+    utimesSync(path, tick, tick)
+    // What the listeners keyed their copy of the document by before.
+    assert.equal(statSync(path).mtimeMs, tick.getTime())
+    assert.notEqual(fileStamp(path), first)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

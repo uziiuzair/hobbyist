@@ -17,7 +17,7 @@
 // each new peer connection, and a torn list would cut the whole member off.
 
 import { createPublicKey } from 'node:crypto'
-import { chmodSync, closeSync, existsSync, fchmodSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs'
+import { chmodSync, closeSync, existsSync, fchmodSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { HobbyError, type Paths } from '@hobby.sh/core'
 import {
@@ -206,4 +206,14 @@ export async function revokePeerSerials(paths: Paths, serials: readonly string[]
   const der = await createRevocationList(peer, current.number + 1, entries, now)
   writeFileAtomic(peerRevocationListPath(paths.fleetCaDir), der, PUBLIC_MODE)
   return readRevocationList(der)
+}
+
+// What a cache of a file's contents is keyed by: the inode, the size and
+// the modification time. writeFileAtomic gives every write a new file, so
+// the inode changes even when two writes land in one tick of a coarse clock
+// with the same size, which the modification time alone would not show (the
+// review of 2026-12-24, M2).
+export function fileStamp(path: string): string {
+  const stat = statSync(path, { bigint: true })
+  return `${stat.ino}:${stat.size}:${stat.mtimeNs}`
 }

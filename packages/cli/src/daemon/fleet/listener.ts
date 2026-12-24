@@ -38,7 +38,7 @@
 import 'reflect-metadata'
 import * as x509 from '@peculiar/x509'
 import { createHash, randomBytes } from 'node:crypto'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
 import net from 'node:net'
 import type tls from 'node:tls'
@@ -47,7 +47,7 @@ import { startTlsTerminator, type TlsTerminator } from '@hobby.sh/proxy'
 import type { DaemonContext } from '../context.js'
 import { matchRoute, type RouteResult } from '../route-table.js'
 import { DEFAULT_FLEET_PORT, certPaths, convergeFleetDocument, readAuthorityRecord, isFinished, type FleetListenerControl, type FleetListenerState } from './authority.js'
-import { caFiles } from './ca-store.js'
+import { caFiles, fileStamp } from './ca-store.js'
 import { AUTHORITY_NODE_ID } from './ca.js'
 import { readLocalFleetDocument, type FleetDocument, type FleetMember, type MemberRole, type VerifiedFleetDocument } from './document.js'
 import { fleetLayout } from './etcd-config.js'
@@ -570,7 +570,7 @@ export function startFleetListenerManager(ctx: DaemonContext, opts: { port?: num
   // The document, read and verified again whenever the file changes.
   let cached: { stamp: string; document: VerifiedFleetDocument } | null = null
   const currentDocument = async (fleetId: string): Promise<VerifiedFleetDocument> => {
-    const stamp = String(statSync(layout.document).mtimeMs)
+    const stamp = fileStamp(layout.document)
     if (cached !== null && cached.stamp === stamp) return cached.document
     const document = await readLocalFleetDocument(layout.document, { fleetCa: readFileSync(caFiles(ctx.paths.fleetCaDir, 'fleet').certificate, 'utf8'), fleetId })
     if (document === null) throw new HobbyError('conflict', 'this authority holds no fleet document')
@@ -704,7 +704,7 @@ export function startNodeListenerManager(ctx: DaemonContext, opts: { port?: numb
     }
     let cached: { stamp: string; document: VerifiedFleetDocument } | null = null
     const document = async (): Promise<VerifiedFleetDocument> => {
-      const stamp = String(statSync(layout.document).mtimeMs)
+      const stamp = fileStamp(layout.document)
       if (cached !== null && cached.stamp === stamp) return cached.document
       const doc = await readLocalFleetDocument(layout.document, { fleetCa: readFileSync(layout.nodeFleetCa, 'utf8'), fleetId })
       if (doc === null) throw new HobbyError('conflict', 'this node holds no fleet document')
