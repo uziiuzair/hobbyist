@@ -28,6 +28,42 @@ import net from 'node:net'
 import type { Duplex } from 'node:stream'
 import tls from 'node:tls'
 
+// The ALPN protocols the inner server agrees to, in the server's order of
+// preference. Issue #238.
+//
+// `postgresql` is the IANA-registered name PostgreSQL 17 introduced with
+// direct SSL (`sslnegotiation=direct`): the client sends its ClientHello with
+// no SSLRequest first, and the protocol documentation ("SSL Session
+// Encryption") requires it to use ALPN, so that a certificate shared with
+// another service cannot be turned into a protocol confusion attack. libpq
+// enforces that on its side: when the server selects nothing it gives up with
+// "direct SSL connection was established without ALPN protocol negotiation
+// extension". libpq 17 and newer also offer `postgresql` after an SSLRequest,
+// where a selection is optional.
+//
+// `http/1.1` is here because the same terminator serves the serverless
+// driver's https:// and wss:// clients (serverless.ts), whose ClientHello
+// arrives the same way and is told apart only after decryption. Browsers and
+// curl offer `h2, http/1.1` and get `http/1.1`, which is what the serverless
+// front speaks. Listing only `postgresql` would refuse them under Node.
+//
+// A client that sends no ALPN extension at all is untouched: a TLS server
+// answers ALPN only when asked, so every client older than PostgreSQL 17, and
+// every driver that never sends it, connects as before.
+//
+// A client that offers only something else (`h2` alone, say) differs by
+// runtime, measured on Node 22 and 26 and on Bun 1.3.5 and 1.3.14. Node
+// follows RFC 7301 section 3.2 and fails the handshake with the fatal alert
+// no_application_protocol, which is also what a PostgreSQL server does. Bun
+// completes the handshake with no protocol selected. Either way no protocol
+// the client did not offer is ever selected, so a client that requires one
+// (libpq with direct SSL) still refuses to continue.
+//
+// ALPNProtocols rather than ALPNCallback, because Bun never calls
+// ALPNCallback (measured, same versions): a callback would pass every test
+// under Node and select nothing on a real box.
+export const ALPN_PROTOCOLS: readonly string[] = ['postgresql', 'http/1.1']
+
 // Matches proxy.ts's grace for the same purpose.
 const FORCE_CLOSE_GRACE_MS = 1000
 
@@ -62,7 +98,12 @@ async function startInner(files: ProxyTlsFiles, onConnection: (socket: tls.TLSSo
   // cannot be loaded at startup is a configuration error the operator has
   // to see, not a proxy that quietly serves plaintext instead.
   const server = tls.createServer(
-    { cert: readFileSync(files.certFile), key: readFileSync(files.keyFile), minVersion: 'TLSv1.2' },
+    {
+      cert: readFileSync(files.certFile),
+      key: readFileSync(files.keyFile),
+      minVersion: 'TLSv1.2',
+      ALPNProtocols: [...ALPN_PROTOCOLS],
+    },
     onConnection
   )
   return await new Promise((resolve, reject) => {

@@ -495,9 +495,9 @@ other paths and the value conversion. Both pass under `node --test` and under
 - The per-request cost of `/sql` over a network is not measured.
 - No JWT (`authToken`).
 - The `Neon-Pool-Opt-In` header is ignored.
-- `sslnegotiation=direct` for libpq is still not supported. Its ClientHello
+- ~~`sslnegotiation=direct` for libpq is still not supported. Its ClientHello
   now reaches the terminator, but no ALPN `postgresql` is offered, so libpq
-  aborts as before.
+  aborts as before.~~ Supported since the 2026-12-24 amendment below.
 - A daemon shutdown with `wss://` sessions open waits out tls.ts's existing
   one-second grace for the relayed socket.
 - Nothing has run through a real daemon yet.
@@ -832,3 +832,46 @@ Tests: `packages/cli/test/proxy-supervisor.test.ts`, with the real
   names a persistent Caddy store as one of two conditions for pointing
   `proxyTls` at Caddy's files; Caddy is still off by default, so that is
   not reopened here.
+
+## Amendment, 2026-12-24: direct SSL, `sslnegotiation=direct` (issue #238)
+
+libpq from PostgreSQL 17 can skip the SSLRequest and open with a TLS
+ClientHello. The protocol documentation ("SSL Session Encryption") requires
+such a client to use ALPN with the protocol name `postgresql`, and libpq gives
+up with "direct SSL connection was established without ALPN protocol
+negotiation extension" when the server selects nothing. The ClientHello has
+reached the terminator since the 2026-11-17 amendment (`sniff`, first byte
+`0x16`), and the terminator selected nothing, so every such connection failed.
+
+`startInner` (`packages/proxy/src/tls.ts`) now builds the inner server with
+`ALPNProtocols` set to `ALPN_PROTOCOLS`: `postgresql`, then `http/1.1`.
+
+- **`http/1.1` is listed because the terminator is shared.** The serverless
+  driver's `https://` and `wss://` clients arrive as the same bare ClientHello
+  and are told apart only after decryption. A browser or curl offers
+  `h2, http/1.1` and gets `http/1.1`. Listing `postgresql` alone would refuse
+  them under Node.
+- **A client that sends no ALPN is untouched,** on both paths: every client
+  older than PostgreSQL 17, and every driver that never sends the extension.
+  A direct connection with no ALPN that then speaks Postgres is also still
+  routed. A PostgreSQL server refuses that; this proxy does not, because the
+  check protects the client, the client is the one that enforces it, and the
+  server cannot make it on Bun (next point).
+- **A client that offers only something else differs by runtime.** Node fails
+  the handshake with the fatal alert `no_application_protocol` (RFC 7301
+  section 3.2, and what a PostgreSQL server does). Bun completes it with
+  nothing selected. On both, a protocol the client did not offer is never
+  selected, so a client that requires one still refuses to go on.
+- **`ALPNCallback` cannot be used.** Bun never calls it, so it would pass
+  under `node --test` and select nothing on a real box.
+
+Measured on Node 22.24 and 26.13 and on Bun 1.3.5 (macOS) and 1.3.14 (Linux).
+Live: `psql` 17.12 and 18.7 from the official images, `sslmode=require` with
+`sslnegotiation=direct` and with the default, through `startPgProxy` in front
+of a real PostgreSQL 18, under each of those Bun versions and under Node. All
+connect; without the change the two direct cases fail with libpq's message
+above. Not run through a full daemon on a real box.
+
+Tests: `packages/proxy/test/tls.test.ts`, which also passes under `bun test`.
+ADR 0019 lists direct SSL under "what this does not do"; that line is
+superseded by this amendment (the ADR itself is immutable).

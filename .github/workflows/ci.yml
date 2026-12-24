@@ -49,6 +49,20 @@ jobs:
       - name: Test
         run: npm test
 
+      # Issue #239. The suite above runs under Node 22, and a real box runs
+      # the proxy under Bun, whose socket and TLS behaviour differs in ways
+      # that have each cost a bug: an in-place TLS upgrade hangs,
+      # setSecureContext is a no-op (ADR 0019), a paused socket drops data
+      # (#237), and ALPNCallback is never called (#238). So the TLS
+      # terminator's tests also run under the exact Bun install.sh installs.
+      # The image is the one BUN_IMAGE names (packages/worker/src/
+      # runtime-image.ts), and a unit test fails when this file, that
+      # constant and install.sh's BUN_PIN stop agreeing. Only tls.test.js:
+      # http.test.js has five tests that time out under bun test, which
+      # nobody has looked into yet.
+      - name: TLS terminator tests under the pinned Bun
+        run: docker run --rm -v "$PWD:/w:ro" -w /w oven/bun:1.3.14-alpine bun test packages/proxy/dist/test/tls.test.js
+
   # A live end to end run of the shipped CLI and a real daemon against the
   # runner's own Docker: postgres through the proxy, sleep and wake, an app
   # woken over HTTP, a worker producing to a queue from inside its container
@@ -87,9 +101,11 @@ jobs:
 
       # Pulled up front so the scenario timings are about hobby rather than
       # the registry. The runtime pulls them anyway if this is ever removed.
+      # The Bun image is the worker build stage's (BUN_IMAGE), pinned to the
+      # version install.sh installs, issue #239.
       - name: Pre-pull base images
         run: |
-          for image in postgres:18-alpine alpine:3.20 oven/bun:1-alpine node:22-bookworm-slim; do
+          for image in postgres:18-alpine alpine:3.20 oven/bun:1.3.14-alpine node:22-bookworm-slim; do
             docker pull -q "$image" &
           done
           wait

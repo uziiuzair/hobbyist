@@ -34,7 +34,15 @@ export const MINIFLARE_VERSION = '4.20260730.0'
 //
 // This is the first concrete cost of ADR 0011's "a dev tool is load-bearing
 // in the request path", and it is a cheap one: one extra base image.
-export const BUN_IMAGE = 'oven/bun:1-alpine'
+//
+// Pinned to an exact version, and to the same one install.sh installs on a
+// fresh box (BUN_PIN there), issue #239. The floating `1-alpine` tag had
+// moved to Bun 1.5.0 by 2026-12-24 while boxes ran 1.3.14, so a worker was
+// bundled by a Bun nothing else here had been run against. Raise the two
+// together, and with them the image names in .github/workflows/ci.yml;
+// packages/worker/test/worker.test.ts fails when they drift apart.
+export const BUN_VERSION = '1.3.14'
+export const BUN_IMAGE = `oven/bun:${BUN_VERSION}-alpine`
 // Debian, not Alpine, and this one also cost a run to find. workerd ships
 // glibc binaries; on a musl base the spawn fails with
 //

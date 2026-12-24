@@ -20,6 +20,7 @@ import { test } from 'node:test'
 import {
   createFakeRuntime,
   HobbyError,
+  isHostPortFree,
   openDatabase,
   openStore,
   resolvePaths,
@@ -114,6 +115,11 @@ function workerRuntime(events: string[]) {
 
   const runtime: ComputeRuntime = {
     ...base,
+    // Unlike the fake it is built on, this runtime does publish on the real
+    // host, so it has to ask the real host for a free port: the fake's own
+    // answer (always free) would hand out the first port of the range
+    // whether or not something else on this machine is listening on it.
+    isHostPortFree: (port) => isHostPortFree(port),
     async start(name) {
       const image = imageOf(name)
       await startGate?.wait()

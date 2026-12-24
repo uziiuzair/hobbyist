@@ -25,6 +25,7 @@ import {
   type ResourceId,
   type Store,
   allocateHostPort,
+  hostPortProbe,
   pruneImageTags,
   removeImageTags,
 } from '@hobby.sh/core'
@@ -276,7 +277,7 @@ export async function createAppResource(deps: AppDeps, opts: CreateAppOptions): 
   }
 
   const now = deps.now ?? Date.now
-  const hostPort = await allocateHostPort(deps.store, PORT_RANGE_FROM, PORT_RANGE_TO)
+  const hostPort = await allocateHostPort(deps.store, PORT_RANGE_FROM, PORT_RANGE_TO, [], hostPortProbe(deps))
   const containerName = `hobby-${opts.project.name}-${opts.name}`
 
   // A record with no code: allocate its identity, write the row, do nothing
@@ -781,7 +782,7 @@ async function rollOver(deps: AppDeps, previous: AppResource, network: string, n
   const oldName = previous.config.containerName
   // The old port is still in the store, so allocatePort skips it; the probe
   // in allocateHostPort skips anything else bound on the host.
-  const hostPort = await allocateHostPort(deps.store, PORT_RANGE_FROM, PORT_RANGE_TO, [previous.config.hostPort])
+  const hostPort = await allocateHostPort(deps.store, PORT_RANGE_FROM, PORT_RANGE_TO, [previous.config.hostPort], hostPortProbe(deps))
   const candidate: AppConfig = { ...next, containerName: alternateContainerName(oldName), hostPort }
 
   // A leftover under the alternate name is from a rolling deploy the daemon

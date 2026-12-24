@@ -17,6 +17,7 @@
 // moment".
 
 import net from 'node:net'
+import type { ComputeRuntime } from './runtime.js'
 import type { Store } from './store.js'
 
 export async function isHostPortFree(port: number, host: string = '127.0.0.1'): Promise<boolean> {
@@ -28,6 +29,37 @@ export async function isHostPortFree(port: number, host: string = '127.0.0.1'): 
       server.close(() => resolve(true))
     })
   })
+}
+
+// The one place that decides who answers "is this host port free", for
+// every caller that has a runtime in hand (allocation and the checks around
+// a start, in pg, app, worker and the snapshot restore). In order:
+//
+//   1. an explicit `isHostPortFree` on the deps, which is how a test scripts
+//      one particular answer (PgDeps and DaemonContext both carry the field);
+//   2. the runtime's own, for a runtime whose ports are not this machine's.
+//      createFakeRuntime is one, so nothing built on the fake ever binds or
+//      probes a real port;
+//   3. a real bind on loopback, which is what production gets, since the
+//      Docker adapter does not define one.
+//
+// Before this existed only the checks in startPostgres read the deps field,
+// allocation always bound a real socket, and no test using the fake set
+// either. node --test runs each file in its own process, every file's fresh
+// in-memory store hands out the same first port (15432), and each process
+// bound it for a moment to probe it. A probe from one process landing inside
+// another's start check read as "held by another process" and failed that
+// wake: the flaky branch-workflows test, and any other that starts a fake
+// Postgres.
+export function hostPortProbe(deps: {
+  runtime: Pick<ComputeRuntime, 'isHostPortFree'>
+  isHostPortFree?: (port: number) => Promise<boolean>
+}): (port: number) => Promise<boolean> {
+  if (deps.isHostPortFree !== undefined) return deps.isHostPortFree
+  const runtime = deps.runtime
+  const own = runtime.isHostPortFree
+  if (own !== undefined) return (port) => own.call(runtime, port)
+  return (port) => isHostPortFree(port)
 }
 
 export async function allocateHostPort(

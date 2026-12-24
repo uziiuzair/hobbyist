@@ -140,6 +140,17 @@ export interface ComputeRuntime {
   // header gives: container names and database role names reach it, and
   // nothing here is ever interpreted by a shell.
   execStream?(name: string, command: string[]): ExecStream
+
+  // Whether a host port could be published right now. Optional, and the
+  // real adapter leaves it out: Docker publishes on this machine, so the
+  // answer is a bind on loopback (isHostPortFree, ports.ts), which
+  // hostPortProbe falls back to. It is here for a runtime whose ports are
+  // not this machine's, and the first of those is createFakeRuntime, which
+  // publishes nothing anywhere. Asking the real host on its behalf made
+  // every test that starts a fake Postgres depend on what happened to be
+  // bound on the developer's machine or the CI runner at that instant,
+  // other test processes included.
+  isHostPortFree?(port: number): Promise<boolean>
 }
 
 // One recorded execStream call on the fake runtime, and what a test hands
@@ -166,6 +177,11 @@ export function createFakeRuntime(): ComputeRuntime & {
   _builds: BuildSpec[]
   _images: Set<string>
   _exec: { calls: FakeExecCall[]; handler: ((call: FakeExecCall) => FakeExecResult) | null }
+  // Host ports some other process is imagined to hold. Empty unless a test
+  // adds to it; isHostPortFree answers from this set and never touches a
+  // real socket.
+  _heldPorts: Set<number>
+  isHostPortFree(port: number): Promise<boolean>
   // Required here, where the interface has it optional: the fake always
   // has one, and a test should not have to prove that at every call.
   execStream(name: string, command: string[]): ExecStream
@@ -175,6 +191,7 @@ export function createFakeRuntime(): ComputeRuntime & {
   const networks = new Set<string>()
   const builds: BuildSpec[] = []
   const images = new Set<string>()
+  const heldPorts = new Set<number>()
   const exec: { calls: FakeExecCall[]; handler: ((call: FakeExecCall) => FakeExecResult) | null } = {
     calls: [],
     handler: null,
@@ -228,6 +245,13 @@ export function createFakeRuntime(): ComputeRuntime & {
           stdout.destroy()
         },
       }
+    },
+
+    // The fake's whole idea of the host's ports (ComputeRuntime's
+    // isHostPortFree says why it must not be the real host's).
+    _heldPorts: heldPorts,
+    async isHostPortFree(port: number): Promise<boolean> {
+      return !heldPorts.has(port)
     },
 
     _state: state,

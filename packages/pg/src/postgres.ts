@@ -22,7 +22,7 @@ import {
   type Resource,
   type Store,
   allocateHostPort,
-  isHostPortFree,
+  hostPortProbe,
 } from '@hobby.sh/core'
 import { pgProbe, waitReady, type ProbeOutcome } from './readiness.js'
 import { realExtensionOps, type ExtensionOps } from './extensions.js'
@@ -36,7 +36,9 @@ export interface PgDeps {
   // Whether a host port is free, asked before a start (a port another
   // process holds fails the wake at once, issue #56) and after a failed one
   // to tell "another process holds this port" from "not ready yet".
-  // Optional; tests inject an answer, production uses core's isHostPortFree.
+  // Optional; a test injects one particular answer. Otherwise the runtime
+  // answers if it has a view (the fake does), and production gets a real
+  // bind on loopback: hostPortProbe in core's ports.ts.
   isHostPortFree?: (port: number) => Promise<boolean>
   // Where "this resource just became usable / stopped being usable" is
   // reported. Optional so a caller building a PgDeps from just
@@ -143,7 +145,7 @@ export async function createPostgres(
   // boot already runs with the declared settings.
   refuseMissingPreloads(missingPreloads(extensions, settings), settings, `${opts.project.name}/${opts.name}`)
 
-  const hostPort = await allocateHostPort(deps.store, PORT_RANGE_FROM, PORT_RANGE_TO)
+  const hostPort = await allocateHostPort(deps.store, PORT_RANGE_FROM, PORT_RANGE_TO, [], hostPortProbe(deps))
   const password = randomBytes(PASSWORD_BYTES).toString('hex')
   const containerName = `hobby-${opts.project.name}-${opts.name}`
   const dataDir = deps.paths.resourcePath(opts.project.name, opts.name, 'pgdata')
@@ -319,7 +321,7 @@ export async function createPostgresFromClone(
     image: opts.source.image,
     containerName: `hobby-${opts.project.name}-${opts.name}`,
     dataDir: deps.paths.resourcePath(opts.project.name, opts.name, 'pgdata'),
-    hostPort: await allocateHostPort(deps.store, PORT_RANGE_FROM, PORT_RANGE_TO),
+    hostPort: await allocateHostPort(deps.store, PORT_RANGE_FROM, PORT_RANGE_TO, [], hostPortProbe(deps)),
     superuser: opts.source.superuser,
     password: opts.source.password,
     database: opts.source.database,
@@ -470,7 +472,7 @@ async function stopAfterFailedStart(deps: PgDeps, config: PostgresConfig): Promi
   } catch {
     // Deliberately swallowed, see above.
   }
-  const free = await (deps.isHostPortFree ?? isHostPortFree)(config.hostPort)
+  const free = await hostPortProbe(deps)(config.hostPort)
   return free ? '' : `; host port ${config.hostPort} is held by another process, free it and try again`
 }
 
@@ -488,7 +490,7 @@ async function stopAfterFailedStart(deps: PgDeps, config: PostgresConfig): Promi
 // amendment in docs/proxy/CLAUDE.md). So the probe cannot tell, and the wake
 // waited out the whole wakeTimeoutMs before the client heard anything.
 async function hostPortHeldByAnother(deps: PgDeps, config: PostgresConfig): Promise<boolean> {
-  if (await (deps.isHostPortFree ?? isHostPortFree)(config.hostPort)) {
+  if (await hostPortProbe(deps)(config.hostPort)) {
     return false
   }
   const status = await deps.runtime.inspect(config.containerName).catch(() => null)
