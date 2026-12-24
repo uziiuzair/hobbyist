@@ -41,7 +41,7 @@ import { parseCertificate } from './ca.js'
 import { certificateFingerprint, type FleetDocument, type FleetMember, type VerifiedFleetDocument } from './document.js'
 import { fleetLayout, peerUrl } from './etcd-config.js'
 import { INDEX_PREFIX, type IndexAdmin, type IndexEntry, type IndexMember } from './index-client.js'
-import { readInvites } from './invites.js'
+import { readInvites, retireInvite } from './invites.js'
 import { leaveMeshDue, readRemovals, saveRecord, type RemovalKind, type RemovalRecord, type RemovalStep } from './removal-records.js'
 import {
   addVoters,
@@ -300,6 +300,9 @@ const STEPS: Record<RemovalStep, (run: Run) => Promise<void>> = {
   // Its etcd user, then what it left in the index. The user first, so
   // nothing can write as it while the rest is looked at.
   async index({ a, record }) {
+    // Its invite first: the join route is open, and a resumed claim would
+    // make the user again and list the node again (invites.ts claimJoin).
+    await retireInvite(a.paths, record.id)
     await rootIndex(a, (admin) => admin.removeNodeUser(record.id))
     await authorityIndex(a, async (admin) => {
       if (record.kind === 'leave') {

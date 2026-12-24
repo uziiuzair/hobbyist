@@ -6,7 +6,7 @@
 
 import 'reflect-metadata'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdir } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -331,6 +331,53 @@ test('S6: a removed node\'s record holds its name with the name key gone, for a 
     await make(a, 'blog')
   })
 })
+
+// --- S7 ---------------------------------------------------------------------------
+
+for (const how of ['remove', 'leave'] as const) {
+  test(`S7: after a ${how}, the node's spent invite cannot be resumed to put it back`, async () => {
+    await withFleet(async (f) => {
+      await join_(f, 'box-a', '100.64.0.2')
+      const { token } = await createInvite(f.ctx, {})
+      const fake = fakeFleet({ meshIp: '100.64.0.3', meshOf: f.fake, clusterOf: f.fake })
+      fake.state.installed.delete('headscale')
+      wireNode(f, fake)
+      const ctx = buildContext(mkdtempSync(join(tmpdir(), 'hb-f6-')))
+      ctx.fleetSystem = fake.system
+      const joined = await joinFleet(ctx, { token, label: 'box-b' })
+      const b: Box = { ctx, fake, ip: '100.64.0.3', label: 'box-b', id: joined.node.id }
+      f.boxes.set(b.ip, b)
+      // What the box still holds: the secret it joined with and its requests.
+      const kept = JSON.parse(readFileSync(fleetLayout(ctx.paths.fleetDir).join, 'utf8')) as { requests: { client: string; listener: string } }
+      const resume = { secret: decodeJoinToken(token).secret, label: 'box-b', requests: kept.requests, projects: [], org: null, assertionKey: null }
+
+      if (how === 'remove') await removeNode(f.ctx, 'box-b')
+      else await leaveFleet(b.ctx)
+      const etcd = f.fake.state.etcd
+      assert.ok(!etcd.users.includes(b.id))
+
+      // From its old mesh address, on the route that asks for no certificate.
+      const answer = await claimJoin(f.ctx, b.ip, resume)
+      assert.equal(answer.status, 409, JSON.stringify(answer.body))
+      assert.match(JSON.stringify(answer.body), /was taken out of the fleet/)
+      assert.ok(!(await authorityDocument(f.ctx)).document.members.some((m) => m.id === b.id))
+      assert.ok(!etcd.users.includes(b.id) && !etcd.roles.includes(b.id))
+
+      // And were the invite's state lost, its revoked certificate says the same.
+      const file = fleetLayout(f.ctx.paths.fleetDir).invites
+      const invites = JSON.parse(readFileSync(file, 'utf8')) as { invites: Array<{ state: string; claim?: { nodeId: string } }> }
+      const own = invites.invites.find((i) => i.claim?.nodeId === b.id)
+      assert.equal(own?.state, 'removed')
+      if (own !== undefined) own.state = 'joined'
+      writeFileSync(file, JSON.stringify(invites))
+      const second = await claimJoin(f.ctx, b.ip, resume)
+      assert.equal(second.status, 409, JSON.stringify(second.body))
+      assert.match(JSON.stringify(second.body), /its certificate is revoked/)
+      assert.ok(!(await authorityDocument(f.ctx)).document.members.some((m) => m.id === b.id))
+      assert.ok(!etcd.users.includes(b.id))
+    })
+  })
+}
 
 
 void hobby

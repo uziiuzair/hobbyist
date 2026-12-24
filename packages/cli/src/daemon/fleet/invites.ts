@@ -62,7 +62,9 @@ import { leaveMeshDue, readRemovals } from './removal-records.js'
 import { defaultFleetSystem, type FleetSystem } from './system.js'
 import { encodeJoinToken, secretHash } from './token.js'
 
-export type InviteState = 'open' | 'claimed' | 'joined' | 'refused'
+// `removed`: the node that claimed it left or was removed (F6). Its secret
+// and keys resume nothing.
+export type InviteState = 'open' | 'claimed' | 'joined' | 'refused' | 'removed'
 
 export interface InviteClaim {
   nodeId: string
@@ -97,6 +99,7 @@ export interface InviteRecord {
   refused?: { at: string; reasons: string[] }
   claim?: InviteClaim
   joinedAt?: string
+  removedAt?: string
 }
 
 interface InviteFile {
@@ -330,6 +333,12 @@ export async function claimJoin(ctx: DaemonContext, remoteAddress: string | null
     }
     const save = (): void => saveInvites(ctx.paths, invites)
 
+    // F6: a node that left or was removed still holds the secret and the
+    // keys it joined with, and this route asks for no certificate. Its
+    // invite resumes nothing: coming back is a new invite.
+    if (invite.state === 'removed') {
+      return refusal(409, 'conflict', `the box that joined with this invite, ${invite.claim?.label ?? 'a node'}, was taken out of the fleet`, undefined, 'ask for a new invite: joining again makes it a new node')
+    }
     if (invite.state === 'claimed' || invite.state === 'joined') {
       const claim = invite.claim
       // `--resume` after a lost answer: the same box (address) with the same
@@ -439,6 +448,13 @@ async function finishClaim(
     save()
   }
   const certificates = claim.certificates
+  // Whatever the invite's state says: a certificate the document revokes
+  // is a node taken out (F6), and nothing here puts its etcd user back or
+  // lists it again.
+  const fingerprint = certificateFingerprint(certificates.client)
+  if ((await currentDocument(ctx.paths, record.fleetId)).document.revoked.some((r) => r.fingerprint === fingerprint)) {
+    return refusal(409, 'conflict', `${claim.label} was taken out of the fleet, and its certificate is revoked`, undefined, 'ask for a new invite: joining again makes it a new node')
+  }
   await withAuthorityIndex(system, ctx.paths, record.meshIp, 'root', (admin) => admin.ensureNodeUser(claim.nodeId))
   const document = await updateFleetDocument(system, ctx.paths, record.meshIp, record.fleetId, (draft) => {
     if (draft.members.some((m) => m.id === claim.nodeId)) return false
@@ -447,7 +463,7 @@ async function finishClaim(
       label: claim.label,
       meshAddress: claim.meshIp,
       role: 'nonvoter',
-      certFingerprints: [certificateFingerprint(certificates.client)],
+      certFingerprints: [fingerprint],
       joinedAt: claim.claimedAt,
     })
     return true
@@ -466,6 +482,23 @@ async function finishClaim(
     noVote: invite.noVote,
   }
   return { status: 200, body: answer }
+}
+
+// F6: the invite of a node that is leaving or being removed stops resuming
+// (claimJoin). Under the invite lock, so a claim in flight is finished
+// first and none starts after.
+export async function retireInvite(paths: Paths, nodeId: string, now: Date = new Date()): Promise<void> {
+  await withInviteLock(async () => {
+    const invites = readInvites(paths)
+    let changed = false
+    for (const invite of invites) {
+      if (invite.claim?.nodeId !== nodeId || (invite.state !== 'claimed' && invite.state !== 'joined')) continue
+      invite.state = 'removed'
+      invite.removedAt = now.toISOString()
+      changed = true
+    }
+    if (changed) saveInvites(paths, invites)
+  })
 }
 
 // The end of step 7: the node holds its certificates and the document.
