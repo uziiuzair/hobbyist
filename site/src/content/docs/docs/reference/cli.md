@@ -49,6 +49,35 @@ with `daemon` null when nothing answered or the daemon predates the
 
 ## Host and daemon
 
+### `hobby setup [--no-org | --org <name> --addressing <tailnet|domain|local> [--hostname <name>]]`
+
+The first-run wizard, and the command to change its answers later. It asks
+whether this box should have an Organization and, if so, how the box is
+reached: over Tailscale when it finds a tailnet signed in, at a custom domain,
+or by local names such as `studio.localhost` that only this machine can open.
+The answers are saved to `config.json` in `HOBBY_HOME`, mode `0600`.
+
+Typing `hobby` with nothing after it starts the same wizard, but only at a
+terminal and only when `HOBBY_HOME` does not exist or is empty. In a script or
+a pipe, on any box that already has state, and on a machine that is logged in
+to another box, bare `hobby` prints help and exits `2` as it always has.
+
+Run it again at any time: it shows what is recorded and asks before changing
+anything. Nothing is written unless every question was answered.
+
+To run it without a terminal, answer with flags. `--no-org` sets up a box for
+your own projects. `--org <name>` with `--addressing tailnet`, `domain` or
+`local` records an Organization; `--addressing domain` needs `--hostname`.
+With no terminal and no flags it exits `2` rather than wait for input.
+
+**What it does not do.** It records that an Organization is wanted and does
+not create one: `hobby create org` does, once the daemon is running, and uses
+the name recorded here when given none. It does not install
+Tailscale, check the DNS record it prints, or issue a certificate. It does not
+run the host checks `hobby init` runs.
+
+Accepts `--json`, with the flag form, and prints what it saved.
+
 ### `hobby init`
 
 Prepares the host. Creates `~/.hobby`, checks that Docker is reachable, and
@@ -88,6 +117,12 @@ can hold on macOS, and says what the length is and to use a shorter
 `HOBBY_HOME`. `hobby daemon` makes the same check before it binds.
 
 Accepts `--json`.
+
+### `hobby init project <name>`
+
+**Planned, not built.** Will start a project from the current folder and write
+its `hobby.json`. Today it prints that it is not built and exits `7`. Bare
+`hobby init` is unaffected.
 
 ### `hobby daemon`
 
@@ -211,6 +246,41 @@ Creates a resource row with no code deployed to it, resting in the state
 not exist yet.
 
 Accepts `--json`.
+
+### `hobby create project <name> [--empty] [--pin] [--extension <ext>...] [--setting <name=value>...]`
+
+The same command as `hobby new <name>`, under the name the newer commands
+use. Same flags (`--empty`, `--pin`, `--extension`, `--setting`), same output,
+same exit codes. `project` has to be the first word after `create`.
+
+Accepts `--json`.
+
+### `hobby create org [name] [--admin-name <name>] [--admin-email <email>] [--password-stdin]`
+
+Gives this box its Organization. A box has one, or none: with none it is a
+box for your own projects, exactly as it always was, and with one it has
+people, each with a role an admin decides.
+
+Run it in a shell on the box itself. It talks to the daemon over the unix
+socket only, and refuses to run while this machine is logged in to another
+box. A second `hobby create org` is refused, exit `4`. There is no command to
+go back to no Organization.
+
+If the box has no admin yet, it creates one first, asking for a name, an
+email and a password the way `hobby auth admin create` does. With no name it
+offers the one `hobby setup` recorded. With no terminal it needs the name,
+and on a box with no admin `--admin-name`, `--admin-email` and
+`--password-stdin`.
+
+Accepts `--json`, which prints `{ org: { id, name, slug }, admin }`, with
+`admin` null when one already existed, and never a password.
+
+What exists after it: people are added, made and unmade admins, given
+access and removed in Studio, by an admin. Access is a role (developer,
+viewer or member), which projects it covers, and for a developer whether
+secrets and running code are included. A developer or a viewer uses Studio. A member can sign in and reach nothing
+in the control plane. Apps are not built, so there is nothing for them to open
+yet.
 
 ### `hobby pg create --project <p> <name> [--extension <ext>...] [--setting <name=value>...]`
 
@@ -665,6 +735,68 @@ Forgets a remote on this machine. The token stays valid on the box until you
 revoke it there with `hobby token rm`, and the output says so. Accepts
 `--json`, which prints `{ forgotten, tokenStillValid: true }`.
 
+### `hobby auth signin <url> [--name <name>]`
+
+The same command as `hobby login <url>`: same prompt, same `--name`, same
+token, same output.
+
+### `hobby auth signout [url]`
+
+The same command as `hobby logout [url]`.
+
+### `hobby auth whoami`
+
+Says who this machine is acting as, and on which box. Until people can sign
+in as themselves there is one answer to "who", the box operator, so today this
+is a quick way to see whether your commands go to this machine or to a remote.
+Accepts `--json`, which prints `{ principal, remote }`, with `remote` null on
+a machine with no remote.
+
+### `hobby auth admin create [--name <name>] [--email <email>] [--password-stdin]`
+
+Creates an admin account on this box: a person who signs in to Studio with an
+email and a password of their own. The first one also creates the box's
+account database, `identity.db`, beside `state.db` in `HOBBY_HOME`.
+
+Run it in a shell on the box itself. It talks to the daemon over the unix
+socket only, and refuses to run while this machine is logged in to another
+box. There is no way to create an admin over the network, with any
+credential.
+
+At a terminal it asks for a name, an email and a password (12 characters or
+more, typed twice, never shown). With no terminal, pass `--name` and
+`--email`, and `--password-stdin` to have the password read as one line from
+stdin. Accepts `--json`, which prints `{ admin: { id, name, email } }` and
+never the password.
+
+Nothing existing changes. The box password set by `hobby studio passwd` and
+every token from `hobby login` keep working exactly as before.
+
+### `hobby auth admin passwd [--email <email>] [--password-stdin]`
+
+Sets an admin's password, for the admin who has lost theirs. Run it in a
+shell on the box itself: nobody can reset an admin's password over the
+network, not another admin and not the box password. It asks which admin by
+email, then for the new password twice. That admin is signed out everywhere.
+
+### `hobby auth admin make [--email <email>]` and `hobby auth admin unmake [--email <email>]`
+
+Makes someone who already has an account an admin, or takes admin away from
+one, from a shell on the box. Admins normally do this in Studio, on the
+People screen. These are for when no admin can: the only one has left, or
+nobody can sign in.
+
+The person is signed out so the change takes effect. The last admin cannot be
+unmade (exit `4`). Someone who has not set a password yet cannot be made an
+admin.
+
+Two things hold wherever the change is made. The box password and tokens made
+with it cannot make, unmake or remove an admin over the network, so a leaked
+one cannot create an admin that outlives it. And someone just unmade as an
+admin cannot have their password reset by link for a day.
+
+Both ask for the email at a terminal, and accept `--email` and `--json`.
+
 ### `hobby remote ls`
 
 Which boxes this machine is logged in to, with the current one marked.
@@ -901,9 +1033,27 @@ managing the project.
 
 Manages a released project again.
 
+## Organizations
+
+`hobby create org` (above) and the People screen in Studio are built. Apps
+are not: everything under `hobby add` is planned.
+
+### `hobby add`
+
+Lists what can be added to an organization. Today that is a list of planned
+names (`mail`, `drive`, `chat`, `meet`) and a plain statement that none is
+built. Exits `0`. Accepts `--json`, which prints `{ planned, built }`.
+
+### `hobby add <capability>`
+
+**Planned, not built.** For a planned name it prints that it is not built and
+exits `7`. On a box with no Organization it says that first, and points at
+`hobby create org`, still with exit `7`. Any other name is a usage error,
+exit `2`.
+
 ## Exit codes
 
-Six codes a script can branch on. The mapping from the daemon's error codes to
+Seven codes a script can branch on. The mapping from the daemon's error codes to
 these lives in one table, `EXIT_CODE_BY_ERROR` in `packages/cli/src/cli/exit.ts`,
 which TypeScript refuses to compile if the daemon grows an error code with no
 exit code.
@@ -911,12 +1061,13 @@ exit code.
 | Code | Means | Daemon error codes that produce it |
 |---|---|---|
 | `0` | Success | |
-| `1` | The daemon tried and the operation did not succeed | `wake_failed`, `wake_timeout`, `not_ready`, `runtime_unavailable`, `unauthorized`, `too_many_attempts`, `disk_full`, `unknown_kind`, `internal` |
+| `1` | The daemon tried and the operation did not succeed | `wake_failed`, `wake_timeout`, `not_ready`, `runtime_unavailable`, `unauthorized`, `forbidden`, `too_many_attempts`, `disk_full`, `unknown_kind`, `internal` |
 | `2` | Usage: something you typed, or wrote in a Dockerfile or wrangler manifest, has to change | `usage`, `invalid_name`, `ambiguous_target`, `build_failed`, plus an unknown flag or a missing argument caught before any request is made |
 | `3` | Not found | `project_not_found`, `resource_not_found`, `not_found` |
 | `4` | Conflict: the name or state is already taken | `name_taken`, `conflict`, and `hobby init` when a port the daemon needs is taken or `proxyHost` cannot be bound |
 | `5` | The daemon could not be reached at all | none: this is a client-side condition, the socket refused or does not exist |
 | `6` | `hobby update --check` found a newer release. Not a failure: `0` from the same command means you are current | none |
+| `7` | The command is planned and not built yet. Nothing was done. `hobby --help` lists these under "planned, not built" | none: this is decided before any request is made |
 
 A daemon that cannot be reached says so and suggests `hobby init` then
 `hobby daemon`, rather than failing with a bare status. Two verbs return `1`

@@ -1,9 +1,25 @@
 import type { ReactNode } from 'react'
-import { useCallback, useEffect, useRef } from 'react'
+import { useEffect, useRef } from 'react'
+import { Dialog, DialogPanel, DialogTitle, Description } from '@headlessui/react'
 
 // Forms live in modals, always. An inline form pushes the page around as it
 // opens and closes, which loses the reader's place, and it competes with the
-// content it sits inside instead of taking the one decision being made.
+// content it sits inside instead of taking the one decision being made. The
+// same goes for a confirmation: a decision gets the screen to itself.
+//
+// Built on Headless UI's Dialog, which owns the behaviour this used to do by
+// hand: focus moves into the dialog and is put back on close, Tab stays
+// inside (so nobody types into a page they cannot see behind a destructive
+// confirmation), Escape and a click on the scrim close it, the page behind
+// does not scroll and is hidden from a screen reader. The look is unchanged
+// and still comes from the .modal classes in theme.css.
+//
+// Where focus lands is ours, not the library's. Headless UI puts it on the
+// dialog itself unless a control asks for it, which would leave every form
+// one Tab away from its first field. So on open it goes to the first field,
+// as it always has here. In a confirmation, where the footer is the only
+// thing with buttons, that is Cancel, which is the safe place to be when the
+// other button removes something.
 
 export function Modal({
   title,
@@ -11,90 +27,45 @@ export function Modal({
   onClose,
   children,
   footer,
-  labelledBy = 'modal-title',
 }: {
   title: string
-  description?: string
+  description?: ReactNode
   onClose: () => void
-  children: ReactNode
+  children?: ReactNode
   footer?: ReactNode
+  // Accepted and ignored: Headless UI labels the dialog from DialogTitle.
   labelledBy?: string
 }) {
   const panel = useRef<HTMLDivElement>(null)
-  const restoreTo = useRef<HTMLElement | null>(null)
 
   useEffect(() => {
-    restoreTo.current = document.activeElement as HTMLElement | null
-    const previousOverflow = document.body.style.overflow
-    document.body.style.overflow = 'hidden'
-
-    // Focus the first thing worth typing into, not the dialog container, so a
-    // keyboard user is already where they need to be.
-    const focusable = panel.current?.querySelector<HTMLElement>(
-      'input, textarea, select, button:not([data-autofocus="false"])',
-    )
-    focusable?.focus()
-
-    return () => {
-      document.body.style.overflow = previousOverflow
-      restoreTo.current?.focus?.()
-    }
+    // After the library has done its own focusing, so this is what sticks.
+    const frame = requestAnimationFrame(() => {
+      panel.current
+        ?.querySelector<HTMLElement>(
+          'input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled]):not([data-autofocus="false"])',
+        )
+        ?.focus()
+    })
+    return () => cancelAnimationFrame(frame)
   }, [])
 
-  const onKeyDown = useCallback(
-    (event: React.KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.stopPropagation()
-        onClose()
-        return
-      }
-      if (event.key !== 'Tab') return
-
-      // Keep Tab inside the dialog. Without this the focus ring walks off into
-      // the page behind, which for a destructive confirmation means the user
-      // can be typing somewhere they cannot see.
-      const nodes = panel.current?.querySelectorAll<HTMLElement>(
-        'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled])',
-      )
-      if (nodes === undefined || nodes.length === 0) return
-      const list = Array.from(nodes)
-      const first = list[0]
-      const last = list[list.length - 1]
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault()
-        last?.focus()
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault()
-        first?.focus()
-      }
-    },
-    [onClose],
-  )
-
   return (
-    <div
-      className="modal-scrim"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose()
-      }}
-    >
-      <div
-        className="modal"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={labelledBy}
-        ref={panel}
-        onKeyDown={onKeyDown}
-      >
+    <Dialog open onClose={onClose} className="modal-scrim">
+      <DialogPanel className="modal" ref={panel}>
         <div className="modal-head">
-          <h2 className="modal-title" id={labelledBy}>
+          <DialogTitle as="h2" className="modal-title">
             {title}
-          </h2>
-          {description !== undefined && <p className="modal-desc">{description}</p>}
+          </DialogTitle>
+          {description !== undefined && (
+            <Description as="p" className="modal-desc">
+              {description}
+            </Description>
+          )}
         </div>
-        <div className="modal-body">{children}</div>
+        {children !== undefined && <div className="modal-body">{children}</div>}
         {footer !== undefined && <div className="modal-foot">{footer}</div>}
-      </div>
-    </div>
+      </DialogPanel>
+    </Dialog>
   )
 }

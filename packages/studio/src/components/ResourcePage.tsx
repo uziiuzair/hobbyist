@@ -39,10 +39,10 @@ export function ResourcePage({
   return (
     <Page
       title={
-        <span className="flex items-center gap-2.5">
+        <span className="flex items-center gap-2">
           {item.label}
           {label !== null && (
-            <Badge tone={item.status === "preview" ? "preview" : "soon"}>
+            <Badge tone={item.status === "preview" ? "neutral" : "soon"}>
               {label}
             </Badge>
           )}
@@ -50,21 +50,11 @@ export function ResourcePage({
       }
       description={item.blurb}
       actions={actions}
-      banner={
-        // The gap is stated on the page that has it, not only in a tooltip.
-        // A list that shows four columns where the managed dashboard shows
-        // nine looks finished unless it says otherwise.
-        item.status === "preview" ? (
-          <div className="border-line bg-surface-2 text-ink-2 rounded-card border px-4 py-3 text-sm leading-relaxed">
-            {item.today}
-          </div>
-        ) : undefined
-      }
     >
       {error !== null ? (
         <div className="notice notice-danger">{error}</div>
       ) : loading ? (
-        <span className="text-ink-3 text-sm">Loading</span>
+        <span className="text-ink-2 text-sm">Loading</span>
       ) : (
         children
       )}
@@ -75,9 +65,9 @@ export function ResourcePage({
 /** What a list says when the project genuinely holds none of this kind. */
 export function EmptyList({ title, hint }: { title: string; hint: ReactNode }) {
   return (
-    <div className="flex flex-col items-center gap-1.5">
-      <p className="text-ink text-sm">{title}</p>
-      <p className="text-ink-3 max-w-md text-sm">{hint}</p>
+    <div className="flex flex-col items-start gap-2">
+      <h3 className="text-ink text-title">{title}</h3>
+      <p className="text-ink-2 max-w-[68ch] text-sm">{hint}</p>
     </div>
   );
 }

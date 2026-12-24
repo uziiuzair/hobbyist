@@ -42,6 +42,7 @@ The routing rule is in `docs/CLAUDE.md`. The project context is in the root
 | `sdk/` | Client libraries, React first | Phase 3 |
 | `fleet/` | Several boxes, one fleet: mesh and membership. ACCEPTED for staging 2026-12-15 (ADR 0024), being built | Multi-node, step 1 |
 | `decisions/` | Architecture decision records, numbered and immutable | n/a |
+| `identity/` | Accounts, the org, the portal, Hobbyist as the login for products. Decided by ADR 0026. Accounts, the org, people, roles, permissions and project scope built. The login provider, apps and CLI sign-in not | n/a |
 
 ## The decisions that define the project
 
@@ -59,7 +60,7 @@ longer in force.
 | `docs/decisions/0004` | No metering, no billing, no usage accounting |
 | `docs/decisions/0005` | Branching via PostgreSQL 18 file clone |
 | `docs/decisions/0006` | TypeScript everywhere, Bun as the runtime |
-| `docs/decisions/0007` | Hobbyist is a platform, not a Postgres tool |
+| `docs/decisions/0007` | Hobbyist is a platform, not a Postgres tool. Superseded by 0025 |
 | `docs/decisions/0008` | Studio is network exposed, with an operator credential |
 | `docs/decisions/0009` | Caddy as the HTTP front door, run as a managed container |
 | `docs/decisions/0010` | Phase 2 begins without the 30-day gate |
@@ -70,6 +71,8 @@ longer in force.
 | `docs/decisions/0016` | Project snapshots by quiesce and clone, and no point-in-time recovery |
 | `docs/decisions/0023` | ACCEPTED (staging). Multi-node Postgres with Patroni on the fleet index (replaces the #225 standby-pair draft) |
 | `docs/decisions/0024` | ACCEPTED (staging). A fleet of whole boxes, joined by a mesh and a shared index |
+| `docs/decisions/0025` | Hobbyist is the infrastructure a business runs on. Supersedes 0007 |
+| `docs/decisions/0026` | Accounts and one org, with Better Auth inside the daemon |
 
 **The numbering was reserved, not sequential.** Three sessions were filing an
 ADR at once against a `main` that topped out at 0012: `record-before-code`, a

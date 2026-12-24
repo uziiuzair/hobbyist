@@ -17,6 +17,7 @@ const EXPECTED_STATUS: Record<ErrorCode, number> = {
   conflict: 409,
   usage: 400,
   unauthorized: 401,
+  forbidden: 403,
   unknown_kind: 500,
   build_failed: 422,
   too_many_attempts: 429,

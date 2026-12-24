@@ -16,47 +16,15 @@
 // triggered.
 
 import { HobbyError, type Paths } from '@hobby.sh/core'
-import argon2, { type HashOptions } from 'argon2'
+import { hashPassword, MIN_PASSWORD_LENGTH } from '@hobby.sh/identity'
 import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-// Argon2id specifically, never argon2i or argon2d: argon2i alone (the
-// package's own default) trades some resistance to GPU/ASIC cracking for
-// resistance to a side-channel that does not apply to a server-side
-// password hash with no attacker code running on the same machine.
-// Argon2id is the hybrid OWASP recommends for exactly this case. Cost
-// parameters are the package's own defaults (64 MiB memory, time cost 3,
-// parallelism 4), which already exceed OWASP's stated minimum (19 MiB,
-// t=2, p=1): this credential is checked at most a few times a day by one
-// person, so the extra cost is free in practice and expensive to brute
-// force.
-const ARGON2_OPTIONS: HashOptions = { type: argon2.argon2id }
-
-export async function hashPassword(plain: string): Promise<string> {
-  return argon2.hash(plain, ARGON2_OPTIONS)
-}
-
-export async function verifyPassword(plain: string, stored: string): Promise<boolean> {
-  try {
-    return await argon2.verify(stored, plain)
-  } catch {
-    // argon2.verify throws on a malformed hash string rather than returning
-    // false (e.g. stored is not a real argon2 hash at all, which should
-    // never happen from writeOperatorCredential's own output but is not
-    // something a login attempt should ever be able to turn into a 500).
-    return false
-  }
-}
-
-// A real argon2id hash of a fixed, unguessable dummy password, computed
-// once with the exact same ARGON2_OPTIONS as hashPassword. Used only so a
-// login attempt against a fresh install (no credential set yet) pays the
-// same argon2 cost as a login attempt against a real one, and so the two
-// cases are indistinguishable by response time as well as by message (see
-// routes.ts's login handler): ADR 0008 requires that a login failure never
-// reveal whether a credential exists, and timing is a channel too.
-export const DUMMY_CREDENTIAL_HASH =
-  '$argon2id$v=19$m=65536,p=4,t=3$/uh4FnbUEywIgWyHIMscew$WCiZZbOlwIAODlCuN2glT+Qkfa9MxgxoZFGDpDjNvBU'
+// The hashing itself lives in @hobby.sh/identity (password.ts), so the
+// operator credential, API tokens and account passwords share one argon2id
+// configuration. Re-exported here because every existing caller imports these
+// names from this file.
+export { DUMMY_CREDENTIAL_HASH, hashPassword, verifyPassword } from '@hobby.sh/identity'
 
 function credentialPath(paths: Paths): string {
   return join(paths.home, 'studio-credential')
@@ -89,14 +57,9 @@ function writeOperatorCredential(paths: Paths, hash: string): void {
   chmodSync(path, 0o600)
 }
 
-// The floor on the operator password's length, in characters (issue #127).
-// One constant, read by setOperatorPassword below and by the CLI's
-// `hobby studio passwd` (packages/cli/src/cli/commands.ts, cmdStudioPasswd),
-// so the two can never disagree about what is too short. Twelve is the
-// length at which a lower-case passphrase stops being cheap to brute force
-// against the argon2id hash above, and the whole point of ADR 0008 is that
-// this one credential is the largest security surface in the project.
-export const MIN_PASSWORD_LENGTH = 12
+// The floor on the operator password's length (issue #127), shared with
+// account passwords: one constant, in @hobby.sh/identity.
+export { MIN_PASSWORD_LENGTH }
 
 // The single function that can create or change the operator credential
 // (ADR 0008: "can only be created or changed by running `hobby studio
@@ -205,7 +168,132 @@ export class LoginThrottle {
     this.state.set(key, entry)
   }
 
+  // check() and fail() with nothing in between, for a caller about to run an
+  // await (the argon2 verify) whose outcome it does not know yet. Every
+  // attempt counts the moment it starts, so concurrent attempts see each
+  // other; a correct password then clears the key with succeed().
+  reserve(key: string, now: number = Date.now()): void {
+    this.check(key, now)
+    this.fail(key, now)
+  }
+
   succeed(key: string): void {
     this.state.delete(key)
   }
+
+  // --- per account ------------------------------------------------------
+  //
+  // The key above is where a request came from. That is the wrong key when
+  // everyone arrives from one address: behind `tailscale serve`, an ssh
+  // tunnel, or a reverse proxy that is not ours, there is no front door
+  // secret and every person in an org is 127.0.0.1, so one person's typos
+  // would lock out all of them. Account sign-in is therefore also limited by
+  // the email being tried, in three ways, none of which lets one person lock
+  // out another by knowing their address for long:
+  //
+  // 1. One attempt per email at a time (accountBegin). A second one arriving
+  //    while the first is still being checked is refused with 429. Without
+  //    this, a delay is only a sleep: sixty parallel guesses all sleep and
+  //    then all get checked.
+  // 2. A delay before each attempt that grows with that email's failures, up
+  //    to five seconds, served while holding the slot from 1. So one account
+  //    gets at most one guess per five seconds once it is being attacked.
+  // 3. For attempts with no source of their own (`shared`), a cap on how
+  //    many are being checked at once and a small refilling budget. That is
+  //    what stops a flood of different emails from spending the daemon's
+  //    argon2 time without limit, on a box with accounts or without.
+  //
+  // The delay depends only on how many times an email has failed, whether or
+  // not an account exists for it, so it says nothing about which are real.
+  private readonly accounts = new Map<string, { failures: number; lastFailureAt: number }>()
+  private readonly accountsInFlight = new Set<string>()
+  private sharedInFlight = 0
+  private sharedBudget = SHARED_BURST
+  private sharedRefilledAt: number | null = null
+
+  accountDelayMs(email: string, now: number = Date.now()): number {
+    const entry = this.accounts.get(accountKey(email))
+    if (entry === undefined || now - entry.lastFailureAt > ACCOUNT_FORGET_MS) {
+      return 0
+    }
+    return Math.min(ACCOUNT_BASE_DELAY_MS * 2 ** (entry.failures - 1), ACCOUNT_MAX_DELAY_MS)
+  }
+
+  accountFail(email: string, now: number = Date.now()): void {
+    const key = accountKey(email)
+    const entry = this.accounts.get(key)
+    if (entry !== undefined && now - entry.lastFailureAt <= ACCOUNT_FORGET_MS) {
+      entry.failures += 1
+      entry.lastFailureAt = now
+      return
+    }
+    if (entry === undefined && this.accounts.size >= MAX_TRACKED_KEYS) {
+      // Full. Drop what has gone quiet, and if nothing has, do not track the
+      // newcomer. Evicting the oldest instead would let anyone reset a
+      // target's delay by spraying ten thousand other addresses; an
+      // untracked newcomer is still bound by the shared budget.
+      for (const [other, state] of this.accounts) {
+        if (now - state.lastFailureAt > ACCOUNT_FORGET_MS) {
+          this.accounts.delete(other)
+        }
+      }
+      if (this.accounts.size >= MAX_TRACKED_KEYS) {
+        return
+      }
+    }
+    this.accounts.set(key, { failures: 1, lastFailureAt: now })
+  }
+
+  accountSucceed(email: string): void {
+    this.accounts.delete(accountKey(email))
+  }
+
+  // Claims the one slot an email has, and for a shared-source attempt a
+  // place under the caps. Throws ThrottledError when it cannot. Returns the
+  // function that gives the slot back, which the caller must run when the
+  // attempt is over, however it ended.
+  accountBegin(email: string, shared: boolean, now: number = Date.now()): () => void {
+    const key = accountKey(email)
+    if (this.accountsInFlight.has(key)) {
+      throw new ThrottledError(1)
+    }
+    if (shared) {
+      if (this.sharedRefilledAt !== null) {
+        const earned = ((now - this.sharedRefilledAt) / 1000) * SHARED_REFILL_PER_SECOND
+        this.sharedBudget = Math.min(SHARED_BURST, this.sharedBudget + Math.max(0, earned))
+      }
+      this.sharedRefilledAt = now
+      if (this.sharedInFlight >= SHARED_MAX_IN_FLIGHT || this.sharedBudget < 1) {
+        throw new ThrottledError(1)
+      }
+      this.sharedBudget -= 1
+      this.sharedInFlight += 1
+    }
+    this.accountsInFlight.add(key)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      this.accountsInFlight.delete(key)
+      if (shared) {
+        this.sharedInFlight -= 1
+      }
+    }
+  }
 }
+
+function accountKey(email: string): string {
+  return email.trim().toLowerCase()
+}
+
+const ACCOUNT_BASE_DELAY_MS = 250
+const ACCOUNT_MAX_DELAY_MS = 5000
+// A quarter of an hour with no failure and an email starts clean again.
+const ACCOUNT_FORGET_MS = 15 * 60_000
+// Shared-source attempts: two being checked at once leaves half of argon2's
+// four threads for everything else (bearer tokens share that pool), and a
+// budget of ten refilling at five a second is far more than an org signing
+// in on a Monday morning and far less than a flood.
+const SHARED_MAX_IN_FLIGHT = 2
+const SHARED_BURST = 10
+const SHARED_REFILL_PER_SECOND = 5

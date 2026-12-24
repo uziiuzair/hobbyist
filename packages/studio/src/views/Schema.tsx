@@ -6,7 +6,6 @@ import { describeError } from "../lib/errors.js";
 import { WakingBanner } from "../components/WakingBanner.js";
 import { Workbench } from "../components/Workbench.js";
 import { State } from "../components/State.js";
-import { SpotColumns } from "../components/Spot.js";
 import {
   loadSchema,
   columnModifiers,
@@ -26,10 +25,9 @@ import { Button } from "../components/reusable/button.js";
 // selected table rendered as the statements that would create it. Postgres
 // already prints these strings (format_type, pg_get_constraintdef, indexdef),
 // so the page shows what the server says rather than a prose translation of
-// it. Where Neon colours the DDL like an editor, this stays in the one-chroma
-// world the rest of Studio lives in and ranks the parts by ink weight: green
-// here would be a third meaning for a hue that already carries action and
-// state.
+// it. Where Neon colours the DDL like an editor, this ranks the parts by ink
+// weight: colour in Studio means state, and syntax colour would be a second
+// meaning for it.
 
 export function Schema({
   projectName,
@@ -136,7 +134,7 @@ export function Schema({
               <div className="side-list-empty">No table matches</div>
             )}
             {visible.map((table) => (
-              <Button
+              <button
                 type="button"
                 key={table.name}
                 className={`wb-table${table.name === active?.name ? " active" : ""}`}
@@ -167,7 +165,7 @@ export function Schema({
                 </svg>
                 <span className="wb-table-name">{table.name}</span>
                 <span className="wb-table-note">{table.columns.length}</span>
-              </Button>
+              </button>
             ))}
           </div>
         </>
@@ -200,7 +198,6 @@ export function Schema({
           <span className="dim">Reading the schema</span>
         ) : active === undefined ? (
           <div className="empty">
-            <SpotColumns />
             <h3>Nothing to describe yet</h3>
             <p>
               This database has no tables in the public schema. Create one from

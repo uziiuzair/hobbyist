@@ -1,6 +1,6 @@
 # 0007. Hobbyist is a platform, not a Postgres tool
 
-Status: ACCEPTED
+Status: SUPERSEDED BY 0025
 Date:   2026-08-07
 
 Supersedes the scope section and out-of-scope list of the 2026-08-06 root

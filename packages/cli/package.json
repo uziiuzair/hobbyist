@@ -22,6 +22,7 @@
     "@hobby.sh/queue": "*",
     "@hobby.sh/worker": "*",
     "argon2": "^0.45.1",
-    "@hobby.sh/do": "*"
+    "@hobby.sh/do": "*",
+    "@hobby.sh/identity": "*"
   }
 }

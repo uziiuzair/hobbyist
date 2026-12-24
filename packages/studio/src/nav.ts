@@ -39,16 +39,19 @@ export interface NavItem {
   status: NavStatus;
   /** Set when the page lists resources of exactly one kind. */
   kind?: ResourceKind;
-  /** What the finished feature does. Present tense, one sentence. */
+  /** What the feature does. Present tense, one sentence a person can read. */
   blurb: string;
   /**
-   * What exists on this machine today. A route, a command, or the plain
-   * admission that there is nothing. Never a promise: the repo rule is that a
-   * reader must never execute an aspiration.
+   * The rough shape of the page, for a destination that is not ready: the
+   * coming soon page draws a skeleton of it behind its notice.
    */
-  today: string;
-  /** Where CLAUDE.md's phase table puts it. */
-  phase: string;
+  shape?: "table" | "chart" | "form";
+  /**
+   * Shown only to the box owner and admins, on a box that has accounts. The
+   * rail hiding a row is a courtesy: the daemon refuses the routes behind it
+   * to everyone else regardless.
+   */
+  adminOnly?: boolean;
 }
 
 export interface NavGroup {
@@ -69,9 +72,6 @@ export const PROJECT_NAV: NavGroup[] = [
         kind: "app",
         blurb:
           "Long running containers of any runtime, woken by the HTTP router on the first request.",
-        today:
-          "The daemon builds, deploys, wakes and sleeps apps. Studio lists them; there is no per app page.",
-        phase: "Phase 2",
       },
       {
         id: "workers",
@@ -80,9 +80,6 @@ export const PROJECT_NAV: NavGroup[] = [
         kind: "worker",
         blurb:
           "Request handlers on workerd, deployed from a wrangler manifest, asleep between requests.",
-        today:
-          "The daemon builds, deploys, wakes and sleeps workers. Studio lists them; there is no per worker page, so deploys and logs are CLI only.",
-        phase: "Phase 2",
       },
       {
         id: "durable-objects",
@@ -90,9 +87,6 @@ export const PROJECT_NAV: NavGroup[] = [
         status: "preview",
         blurb:
           "Single instance stateful objects with their own SQLite storage and alarms that survive a sleep.",
-        today:
-          "Namespaces are read from each worker's deployed manifest. The daemon publishes no route over object storage, so instance counts, sizes and alarm deadlines cannot be shown here.",
-        phase: "Phase 2",
       },
       {
         id: "queues",
@@ -101,9 +95,6 @@ export const PROJECT_NAV: NavGroup[] = [
         kind: "queue",
         blurb:
           "Durable message queues that hold a backlog while their consumer sleeps, and wake it to drain.",
-        today:
-          "Built. Depth, oldest message age, peek, send, purge and retention.",
-        phase: "Phase 2",
       },
     ],
   },
@@ -118,9 +109,6 @@ export const PROJECT_NAV: NavGroup[] = [
         kind: "postgres",
         blurb:
           "Postgres instances that sleep when nothing is connected and wake on the first query.",
-        today:
-          "Built. Tables, SQL and schema views, connection strings, import and export.",
-        phase: "Phase 1",
       },
       {
         id: "d1",
@@ -128,18 +116,12 @@ export const PROJECT_NAV: NavGroup[] = [
         status: "soon",
         blurb:
           "SQLite databases a worker binds and queries, with a browser for their tables.",
-        today:
-          "A worker can already bind one: Miniflare provides the D1 API inside the runtime (ADR 0011), and `d1Databases` is read off the wrangler manifest. The daemon does not manage them as resources, so nothing here can list, query or size them.",
-        phase: "Phase 2",
       },
       {
         id: "kv",
         label: "KV",
         status: "soon",
         blurb: "Key value namespaces a worker reads and writes.",
-        today:
-          "Same as D1: Miniflare provides the API inside the runtime and `kvNamespaces` is read off the manifest, but the daemon owns no route over the keys.",
-        phase: "Phase 2",
       },
       {
         id: "object-storage",
@@ -147,9 +129,6 @@ export const PROJECT_NAV: NavGroup[] = [
         status: "soon",
         blurb:
           "S3 compatible buckets on your own disk, addressable from workers and apps.",
-        today:
-          "Nothing on the daemon side: `docs/storage/specs` is empty. A worker's R2 bindings run inside Miniflare and are invisible from here.",
-        phase: "Phase 3",
       },
       {
         id: "volumes",
@@ -157,9 +136,6 @@ export const PROJECT_NAV: NavGroup[] = [
         status: "soon",
         blurb:
           "Persistent disks attached to compute, so an app can hold state that is not a database.",
-        today:
-          "Nothing. Phase 2 compute is deliberately stateless and gets its persistence from Postgres.",
-        phase: "Phase 3",
       },
       {
         id: "branches",
@@ -167,9 +143,6 @@ export const PROJECT_NAV: NavGroup[] = [
         status: "soon",
         blurb:
           "Copy on write clones of a database, made in the time it takes to reflink a data directory.",
-        today:
-          "Nothing. `docs/branching/specs` is empty and no daemon route exists. `hobby init` already detects whether the filesystem supports reflinks, which is what this will need.",
-        phase: "Phase 1.5",
       },
       {
         id: "backups",
@@ -177,9 +150,6 @@ export const PROJECT_NAV: NavGroup[] = [
         status: "soon",
         blurb:
           "Whole project snapshots, taken with every resource quiesced, and restored into a new project.",
-        today:
-          "Runs from the terminal: `hobby snapshot <project>` takes one, `hobby snapshot restore` brings one back into a new project or in place, over daemon routes Studio will use too. Not from here yet: there is no Studio screen for it. Local only, on the same disk, and deliberately no point in time recovery (ADR 0016). Export on the project page runs a `pg_dump` you drive yourself, and that keeps working whatever happens here.",
-        phase: "Not phased",
       },
     ],
   },
@@ -189,23 +159,19 @@ export const PROJECT_NAV: NavGroup[] = [
     items: [
       {
         id: "logs",
+        shape: "chart",
         label: "Logs",
         status: "soon",
         blurb:
           "Container output for every resource in the project, in one place, without an SSH session.",
-        today:
-          "`GET /v1/resources/:id/logs` returns the tail today and `hobby logs` prints it. No Studio view reads it yet.",
-        phase: "Phase 1",
       },
       {
         id: "metrics",
+        shape: "chart",
         label: "Metrics",
         status: "soon",
         blurb:
           "Connections, wake counts and cold start times over a window longer than the tab has been open.",
-        today:
-          "The activity chart on the project page samples while the page is open and keeps nothing. Nothing on the box writes a metrics history, so there is no past to show.",
-        phase: "Not phased",
       },
     ],
   },
@@ -215,13 +181,11 @@ export const PROJECT_NAV: NavGroup[] = [
     items: [
       {
         id: "domains",
+        shape: "form",
         label: "Domains and TLS",
         status: "soon",
         blurb:
           "Hostnames routed to apps and workers, with certificates issued on demand.",
-        today:
-          "Caddy is the decided front door (ADR 0009) and `createCaddyManager` exists, but nothing calls it. The HTTP wake router works on its own port.",
-        phase: "Phase 2",
       },
     ],
   },
@@ -231,23 +195,19 @@ export const PROJECT_NAV: NavGroup[] = [
     items: [
       {
         id: "settings",
+        shape: "form",
         label: "Settings",
         status: "soon",
         blurb:
           "The sleep timer, pinning a project awake, and renaming or deleting it.",
-        today:
-          "The sleep timer is shown under the project name and set in config. Deleting a project works from the projects list.",
-        phase: "Phase 1",
       },
       {
         id: "eject",
+        shape: "form",
         label: "Eject",
         status: "soon",
         blurb:
           "A docker-compose.yml and your data directory, handed over so Hobbyist can be removed.",
-        today:
-          "`hobby eject <project>` works now and prints the compose file to stdout. The route behind it is a read and changes nothing.",
-        phase: "Not phased",
       },
     ],
   },
@@ -263,18 +223,30 @@ export const ACCOUNT_NAV: NavGroup[] = [
         label: "Projects",
         status: "ready",
         blurb: "Every project on this box.",
-        today: "Built.",
-        phase: "Phase 1",
+      },
+      {
+        id: "people",
+        label: "People",
+        status: "ready",
+        adminOnly: true,
+        blurb: "The people in this box's Organization, and what each can reach.",
+      },
+      {
+        id: "sign-in",
+        label: "Sign-in",
+        status: "soon",
+        adminOnly: true,
+        shape: "form",
+        blurb:
+          "How people prove who they are: passwords held on this box, or your company directory.",
       },
       {
         id: "machine",
+        shape: "form",
         label: "Machine",
         status: "soon",
         blurb:
           "The box itself: disk, filesystem capabilities, daemon version, and what is awake right now.",
-        today:
-          "`GET /v1/preflight` reports free bytes and whether the filesystem supports reflinks. The strip on the projects page shows part of it.",
-        phase: "Phase 1",
       },
       {
         id: "mcp",
@@ -282,9 +254,6 @@ export const ACCOUNT_NAV: NavGroup[] = [
         status: "soon",
         blurb:
           "The tools an agent gets over the daemon API, and which ones are enabled.",
-        today:
-          "`@hobby.sh/mcp` exists and speaks to the same daemon API Studio uses. Nothing configures it from here.",
-        phase: "Phase 1",
       },
     ],
   },

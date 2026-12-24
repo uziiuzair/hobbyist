@@ -126,7 +126,7 @@ export const DatabaseProvider = ({
   /**
    * Wake and sleep are the explicit verbs, distinct from the implicit wake a
    * query performs. Both refresh the rail as well as this view, because a
-   * state dot one panel over is otherwise stale the moment either succeeds.
+   * state lamp one panel over is otherwise stale the moment either succeeds.
    */
   const wake = useCallback(async (): Promise<void> => {
     if (resource === null) return NOT_MOUNTED();

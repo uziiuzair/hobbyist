@@ -25,6 +25,11 @@ export const EXIT_DAEMON_UNREACHABLE = 5
 // distinct from 0 so a script can tell "update available" from "current"
 // without parsing the output (issue #136).
 export const EXIT_UPDATE_AVAILABLE = 6
+// A command that is planned and listed in `hobby --help`, and not built yet.
+// Its own code rather than 1 or 2: nothing failed and nothing was mistyped,
+// and a script must be able to tell "not there yet" from both. Never 0, so a
+// stub can never be mistaken for a command that worked.
+export const EXIT_NOT_BUILT = 7
 
 const EXIT_CODE_BY_ERROR: Record<ErrorCode, number> = {
   // The two "no such thing" codes. Both are, by name, exactly what exit 3
@@ -69,6 +74,9 @@ const EXIT_CODE_BY_ERROR: Record<ErrorCode, number> = {
   // "operation failed" is the closest honest bucket until Studio's operator
   // credential (M4) gives this code a real meaning worth a code of its own.
   unauthorized: EXIT_OPERATION_FAILED,
+  // Signed in and not allowed (ADR 0026). The same bucket as `unauthorized`:
+  // the operation did not happen, and nothing typed was wrong.
+  forbidden: EXIT_OPERATION_FAILED,
   // Inside a login backoff window (issue #117). Nothing the user typed is
   // wrong and nothing is missing; the operation did not happen and will
   // once the window passes, so this is exit 1 rather than a seventh code

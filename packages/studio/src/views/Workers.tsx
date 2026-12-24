@@ -46,7 +46,7 @@ export function Workers({ projectName }: { projectName: string }) {
   );
 
   const columns: Column<WorkerResource>[] = [
-    { key: "name", header: "Name", cell: (row) => row.name },
+    { key: "name", header: "Name", className: "font-mono text-data font-medium", cell: (row) => row.name },
     {
       key: "state",
       header: "State",
