@@ -39,8 +39,8 @@ import { updateFleetDocument, withAuthorityIndex } from './authority.js'
 import { isJsonObject, readFleetJson, readPeerRevocationList, revokePeerSerials, writeFileAtomic } from './ca-store.js'
 import { parseCertificate } from './ca.js'
 import { certificateFingerprint, type FleetDocument, type FleetMember, type VerifiedFleetDocument } from './document.js'
-import { fleetLayout } from './etcd-config.js'
-import { INDEX_PREFIX, type IndexAdmin, type IndexEntry } from './index-client.js'
+import { fleetLayout, peerUrl } from './etcd-config.js'
+import { INDEX_PREFIX, type IndexAdmin, type IndexEntry, type IndexMember } from './index-client.js'
 import { readInvites } from './invites.js'
 import {
   addVoters,
@@ -279,7 +279,6 @@ const STEPS: Record<RemovalStep, (run: Run) => Promise<void>> = {
 
   // A planned change (F3): three voters become four, then three again.
   async replacement({ a, record, notes }) {
-    if (!record.wasVoter) return
     const state = readVoterState(a.paths)
     const document = (await currentDocument(a)).document
     if (!document.members.some((m) => m.id === record.id && m.role === 'voter')) return
@@ -295,7 +294,12 @@ const STEPS: Record<RemovalStep, (run: Run) => Promise<void>> = {
   },
 
   // Out of raft. Revoking its peer certificate alone would not do it (F3
-  // "Who can vote").
+  // "Who can vote"). With no one to take its place and an even count left,
+  // the second voter goes out of etcd in the same breath (F3: "for as long
+  // as one more `member remove` takes"), as `demoteVoter` does, and not
+  // after the index, document and peer list steps: stopped at any of those,
+  // the fleet would sit at two voters, where either box going down stops
+  // every write.
   async member({ a, record, notes }) {
     const state = readVoterState(a.paths)
     // A promotion it was part of is not finished with it in it.
@@ -311,19 +315,37 @@ const STEPS: Record<RemovalStep, (run: Run) => Promise<void>> = {
     } catch (err) {
       throw majorityStop(record, reason(err))
     }
+    const document = (await currentDocument(a)).document
     const member = memberFor(members, record.meshAddress)
-    if (member === undefined) return
-    try {
-      await retryMembership(a.system, `removing ${record.label}`, () => rootIndex(a, (admin) => admin.removeMember(member.id)))
-    } catch (err) {
-      if (NO_MAJORITY.test(reason(err))) throw majorityStop(record, reason(err))
-      throw err
+    // What etcd and the document say now, not what the document said when
+    // the removal began: a promotion finished since made it a voter.
+    if ((member !== undefined && !member.isLearner) || document.members.some((m) => m.id === record.id && m.role === 'voter')) record.wasVoter = true
+    // Decided before the first `member remove`, so nothing but that call
+    // stands between the two.
+    const extra = await secondVoterOut(a, record, state, document, members)
+    const out = async (label: string, id: string): Promise<void> => {
+      try {
+        await retryMembership(a.system, `removing ${label}`, () => rootIndex(a, (admin) => admin.removeMember(id)))
+      } catch (err) {
+        if (NO_MAJORITY.test(reason(err))) throw majorityStop(record, reason(err))
+        throw err
+      }
     }
-    if (record.kind === 'leave') {
+    if (member !== undefined) await out(record.label, member.id)
+    const second = extra === null ? undefined : memberFor(members, extra.meshAddress)
+    if (extra !== null && second !== undefined) await out(extra.label, second.id)
+    if (record.kind === 'leave' && member !== undefined) {
       // Its etcd has been told it is out and stops by itself; this saves it
       // being restarted until the node's own last step. Best effort.
       const node: FleetMember = { id: record.id, label: record.label, meshAddress: record.meshAddress, role: 'voter', certFingerprints: record.fingerprints, joinedAt: record.startedAt }
       await callNode(a, node, '/v1/fleet/voter/stop').catch((err: unknown) => notes.push(`${record.label}'s etcd was not stopped by me: ${reason(err)}`))
+    }
+    if (extra !== null) {
+      // The rest of its demotion: its etcd stopped and wiped, its peer
+      // certificate revoked, the document. The list is not sent to the node
+      // being removed, which the document still names as a voter.
+      notes.push(...(await takeOut(a, readVoterState(a.paths), [extra], `keeping an odd number of voters after ${record.label}`, [record.id])).slice(1))
+      notes.push(`${extra.label} stopped voting too, so the fleet keeps an odd number of voters`)
     }
   },
 
@@ -398,10 +420,12 @@ const STEPS: Record<RemovalStep, (run: Run) => Promise<void>> = {
     saveVoterState(a.paths, state)
   },
 
-  // Back to an odd count (F3): a qualifying non-voter is promoted, else one
-  // more data voter stops voting, 2 to 1 and 4 to 3.
+  // Back to an odd count (F3), for whatever the member step left even: a
+  // qualifying non-voter is promoted, else one more data voter stops
+  // voting, 2 to 1 and 4 to 3. The document's count is the whole test:
+  // whether the node was a voter when the removal began says nothing about
+  // a promotion that finished since.
   async rebalance({ a, record, notes }) {
-    if (!record.wasVoter) return
     const state = readVoterState(a.paths)
     const document = (await currentDocument(a)).document
     const voters = document.members.filter(isVoter)
@@ -420,9 +444,33 @@ const STEPS: Record<RemovalStep, (run: Run) => Promise<void>> = {
     const extra = [...((await currentDocument(a)).document.members.filter(isVoter))].reverse().find((v) => v.role === 'voter')
     if (extra === undefined) return
     notes.push(...(await takeOut(a, readVoterState(a.paths), [extra], `keeping an odd number of voters after ${record.label}`)).slice(1))
-    record.alsoDemoted = [...(record.alsoDemoted ?? []), extra.id]
+    if (record.alsoDemoted?.includes(extra.id) !== true) record.alsoDemoted = [...(record.alsoDemoted ?? []), extra.id]
     notes.push(`${extra.label} stopped voting too, so the fleet keeps an odd number of voters`)
   },
+}
+
+// Which data voter must stop voting with the node being taken out, or null:
+// when taking it out leaves an even number of voting members and no
+// non-voter can be promoted in its place. Kept in the record before either
+// member is removed, so a run stopped between the two takes the same one.
+async function secondVoterOut(a: Authority, record: RemovalRecord, state: VoterState, document: FleetDocument, members: readonly IndexMember[]): Promise<FleetMember | null> {
+  const others = document.members.filter((m) => m.id !== record.id)
+  const before = record.alsoDemoted?.[0]
+  if (before !== undefined) return others.find((m) => m.id === before) ?? null
+  const own = memberFor(members, record.meshAddress)
+  // It is out of etcd already, or never voted: the count is as it was.
+  if (own === undefined || own.isLearner) return null
+  const voting = members.filter((m) => !m.isLearner && m.id !== own.id)
+  if (voting.length < 2 || voting.length % 2 === 1) return null
+  // Asked of the fleet as it will be: the node going is no voter a
+  // candidate needs a path to.
+  const { ready } = await candidates(a, state, { ...document, members: others })
+  if (ready.length > 0) return null
+  const extra = [...others].reverse().find((m) => m.role !== 'authority' && voting.some((v) => v.peerUrls.includes(peerUrl(m.meshAddress))))
+  if (extra === undefined) return null
+  record.alsoDemoted = [extra.id]
+  saveRecord(a.paths, record)
+  return extra
 }
 
 // Runs every step of `record` not yet done, in its kind's order, stopping
@@ -613,7 +661,8 @@ export async function leaveMember(ctx: DaemonContext, nodeId: string, body: unkn
 
 // Every removal an earlier run left unfinished, carried on from its next
 // step. What each did, or why it is still waiting.
-export async function finishRemovals(ctx: DaemonContext): Promise<string[]> {
+export async function finishRemovals(ctx: DaemonContext, now: Date = new Date()): Promise<string[]> {
+  void now
   let a: Authority
   try {
     a = authorityOf(ctx)

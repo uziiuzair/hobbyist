@@ -450,8 +450,9 @@ async function promoteLearners(a: Authority, state: VoterState, nodes: FleetMemb
 // Takes `nodes` out of etcd and of voting: `member remove` first (F3 "Who
 // can vote"), then each node's etcd stopped and wiped, then its peer
 // certificates revoked and the list rolled out to the voters that remain,
-// then the document lists it as a non-voter.
-export async function takeOut(a: Authority, state: VoterState, nodes: FleetMember[], why: string): Promise<string[]> {
+// then the document lists it as a non-voter. `notSent` are voters the list
+// is not rolled out to: a node on its way out of the fleet (removal.ts).
+export async function takeOut(a: Authority, state: VoterState, nodes: FleetMember[], why: string, notSent: readonly string[] = []): Promise<string[]> {
   const notes: string[] = [why]
   for (const node of nodes) {
     try {
@@ -483,7 +484,7 @@ export async function takeOut(a: Authority, state: VoterState, nodes: FleetMembe
   delete state.change
   saveVoterState(a.paths, state)
   if (serials.length > 0) {
-    const rollout = await rolloutPeerCrl(a, state, document.document.members.filter(isVoter))
+    const rollout = await rolloutPeerCrl(a, state, document.document.members.filter((m) => isVoter(m) && !notSent.includes(m.id)))
     notes.push(...rollout.skipped.map((s) => `the revocation list waits for ${s}`))
   }
   await pushDocument(a, document)
