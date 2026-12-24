@@ -10,11 +10,13 @@ import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
-import { HobbyError } from '@hobby.sh/core'
+import { HobbyError, openDatabase } from '@hobby.sh/core'
 import type { DaemonContext } from '../src/daemon/context.js'
 import { startDaemon } from '../src/daemon/server.js'
 import { createInvite } from '../src/daemon/fleet/invites.js'
 import { joinFleet } from '../src/daemon/fleet/join.js'
+import { decryptWithIdentity, generateRecoveryKey, readRecoveryKeyFile } from '../src/daemon/fleet/recovery.js'
+import { identityToRecipient } from 'age-encryption'
 import { startFleetListenerManager } from '../src/daemon/fleet/listener.js'
 import { fakeFleet, type FakeFleet } from './fleet-fakes.js'
 import { authorityDocument, hobby, wireNode, withFleet, type Fleet } from './fleet-harness.js'
@@ -172,5 +174,98 @@ test('S5: the authority\'s sweep writes a document etcd is behind on, with no re
     } finally {
       await manager.close()
     }
+  })
+})
+
+// --- S6: the recovery key cannot be lost by an interrupted init --------------------------
+
+async function withFakeAuthorityBox(fn: (env: NodeJS.ProcessEnv, ctx: DaemonContext, fake: FakeFleet) => Promise<void>): Promise<void> {
+  const fake = fakeFleet()
+  await withSocketDaemon(async (env, ctx) => {
+    ctx.fleetSystem = fake.system
+    await fn(env, ctx, fake)
+  })
+}
+
+function authorityRecordOf(ctx: DaemonContext): { done: string[]; recoveryRecipient?: string } {
+  return JSON.parse(readFileSync(fleetLayout(ctx.paths.fleetDir).authorityRecord, 'utf8'))
+}
+
+test('S6: an init whose CLI stopped before it showed the recovery key is run again, and the key it then shows is the one exports go to', async () => {
+  await withFakeAuthorityBox(async (env, ctx) => {
+    // What the CLI sends, and then the CLI is gone (an SSH drop, Ctrl-C)
+    // before it prints the private half it made.
+    const lost = await generateRecoveryKey()
+    const first = await socketCall(ctx.paths.socketPath, 'POST', '/v1/fleet/init', { name: 'acme', host: 'auth.acme.test', recoveryRecipient: lost.recipient })
+    assert.equal(first.status, 201, JSON.stringify(first.body))
+
+    const again = await hobby(['fleet', 'init', '--name', 'acme', '--host', 'auth.acme.test'], env)
+    assert.equal(again.code, 0, again.err.join('\n'))
+    const shown = /^ {2}(AGE-SECRET-KEY-1[0-9A-Z]+)$/m.exec(again.out.join('\n'))?.[1]
+    assert.ok(shown !== undefined, again.out.join('\n'))
+    const record = authorityRecordOf(ctx)
+    assert.equal(record.recoveryRecipient, await identityToRecipient(shown), 'exports go to the key that was shown')
+    assert.notEqual(record.recoveryRecipient, lost.recipient)
+    assert.ok(record.done.includes('recovery-key'))
+  })
+})
+
+test('S6: hobby fleet authority recovery-key makes a new recovery key, and the next export opens with it and not the old one', async () => {
+  await withFakeAuthorityBox(async (env, ctx, fake) => {
+    const dir = mkdtempSync(join(tmpdir(), 'hobby-s6-'))
+    const init = await hobby(['fleet', 'init', '--name', 'acme', '--host', 'auth.acme.test', '--recovery-key-out', join(dir, 'first.key'), '--json'], env)
+    assert.equal(init.code, 0, init.err.join('\n'))
+    const before = authorityRecordOf(ctx).recoveryRecipient
+
+    const res = await hobby(['fleet', 'authority', 'recovery-key', '--out', join(dir, 'second.key')], env)
+    assert.equal(res.code, 0, res.err.join('\n'))
+    assert.equal(fs.statSync(join(dir, 'second.key')).mode & 0o777, 0o600)
+    const identity = readRecoveryKeyFile(readFileSync(join(dir, 'second.key'), 'utf8'))
+    const after = authorityRecordOf(ctx).recoveryRecipient
+    assert.equal(after, await identityToRecipient(identity))
+    assert.notEqual(after, before)
+    assert.doesNotMatch(res.out.join('\n'), /AGE-SECRET-KEY/)
+
+    // What an export copies from Headscale and tailscaled.
+    mkdirSync(dirname(fake.system.headscaleDbPath), { recursive: true })
+    const db = openDatabase(fake.system.headscaleDbPath)
+    db.exec('CREATE TABLE nodes (id INTEGER PRIMARY KEY)')
+    db.close()
+    for (const file of fake.system.headscaleKeyFiles) writeFileSync(file, 'privkey\n')
+    mkdirSync(dirname(fake.system.tailscaleStatePath), { recursive: true })
+    writeFileSync(fake.system.tailscaleStatePath, '{}')
+    const out = join(dir, 'export.tar.age')
+    const exported = await hobby(['fleet', 'authority', 'export', '--out', out], env)
+    assert.equal(exported.code, 0, exported.err.join('\n'))
+    const sealed = new Uint8Array(readFileSync(out))
+    assert.ok((await decryptWithIdentity(identity, sealed)).length > 0)
+    await assert.rejects(decryptWithIdentity(readRecoveryKeyFile(readFileSync(join(dir, 'first.key'), 'utf8')), sealed))
+
+    // Shown once when no file is asked for, and never in JSON.
+    const printed = await hobby(['fleet', 'authority', 'recovery-key'], env)
+    assert.equal(printed.code, 0, printed.err.join('\n'))
+    const shown = /^ {2}(AGE-SECRET-KEY-1[0-9A-Z]+)$/m.exec(printed.out.join('\n'))?.[1]
+    assert.ok(shown !== undefined)
+    assert.equal(authorityRecordOf(ctx).recoveryRecipient, await identityToRecipient(shown))
+    const json = await hobby(['fleet', 'authority', 'recovery-key', '--json'], env)
+    assert.equal(json.code, 2)
+    assert.match(json.err.join('\n'), /with --json, give --out <file>/)
+  })
+})
+
+test('S6: the recovery key file is whole before the daemon is asked to use it', async () => {
+  await withFakeAuthorityBox(async (env, ctx, fake) => {
+    const file = join(mkdtempSync(join(tmpdir(), 'hobby-s6-')), 'recovery.key')
+    let atLastStep = ''
+    // The fleet document is the step before the recovery key: by then the
+    // CLI must already have written the key it will be asked to keep.
+    const put = fake.system.openIndex
+    fake.system.openIndex = (conn) => {
+      if (fs.existsSync(file)) atLastStep = readFileSync(file, 'utf8')
+      return put(conn)
+    }
+    const res = await hobby(['fleet', 'init', '--name', 'acme', '--host', 'auth.acme.test', '--recovery-key-out', file, '--json'], env)
+    assert.equal(res.code, 0, res.err.join('\n'))
+    assert.equal(authorityRecordOf(ctx).recoveryRecipient, await identityToRecipient(readRecoveryKeyFile(atLastStep)))
   })
 })

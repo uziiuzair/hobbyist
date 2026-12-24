@@ -64,6 +64,7 @@ import {
   cmdFleetVoters,
   cmdProjects,
   cmdFleetAuthorityExport,
+  cmdFleetAuthorityRecoveryKey,
   UsageError,
   type Ctx,
   type Flags,
@@ -247,6 +248,7 @@ const USAGE: ReadonlyArray<readonly [verb: string, usage: string, what: string]>
   ['fleet', 'hobby fleet init --name <fleet> --host <dns name> [--tls-cert <f> --tls-key <f>]', "make this box a fleet's authority, and show its recovery key once"],
   ['fleet', 'hobby fleet init ... --recovery-key-out <file>', 'the same, writing the recovery key to a new 0600 file instead'],
   ['fleet', 'hobby fleet authority export --out <file>', "the authority's state, encrypted to the recovery key"],
+  ['fleet', 'hobby fleet authority recovery-key [--out <file>]', 'a new recovery key, for one that was lost or seen'],
   ['fleet', 'hobby fleet invite [--expires 1h] [--no-vote] [--identity]', 'on the authority: an invite for one box, shown once'],
   ['fleet', 'hobby fleet invite ... --out <file>', 'the same, writing the join token to a new 0600 file instead'],
   ['fleet', 'hobby fleet join --token-file <file> [--name <label>] [--replace-tailnet]', "join this box to the fleet the token is from"],
@@ -619,7 +621,8 @@ export async function run(argv: string[], io: Io, deps: Partial<RunDeps> = {}): 
       }
       return await cmdCreateOrg(io, paths, positionals, flags)
     }
-    // `hobby fleet init`, `invite`, `join`, `authority export`, `status`,
+    // `hobby fleet init`, `invite`, `join`, `authority export`,
+    // `authority recovery-key`, `status`,
     // `voters`, `reconcile` and `names repair`, before
     // the Api is built, for the reason `create org` is: they mint, copy or
     // take in the fleet's keys on this box and go to the unix socket whatever
@@ -632,6 +635,7 @@ export async function run(argv: string[], io: Io, deps: Partial<RunDeps> = {}): 
         '       hobby fleet join --token-file <file> [--name <label>] [--replace-tailnet]\n' +
         '       hobby fleet join --resume\n' +
         '       hobby fleet authority export --out <file>\n' +
+        '       hobby fleet authority recovery-key [--out <file>]\n' +
         '       hobby fleet status [--json]\n' +
         '       hobby fleet reconcile [--apply]\n' +
         '       hobby fleet names repair [--yes]\n' +
@@ -640,8 +644,15 @@ export async function run(argv: string[], io: Io, deps: Partial<RunDeps> = {}): 
         bool: ['json', 'no-vote', 'identity', 'resume', 'replace-tailnet', 'apply', 'yes'],
         value: ['name', 'host', 'tls-cert', 'tls-key', 'recovery-key-out', 'out', 'expires', 'token-file'],
       })
-      const verb = positionals[0] === 'authority' && positionals[1] === 'export' ? 'authority export' : positionals[0] === 'names' && positionals[1] === 'repair' ? 'names repair' : positionals[0]
-      if (verb !== 'init' && verb !== 'invite' && verb !== 'join' && verb !== 'authority export' && verb !== 'status' && verb !== 'voters' && verb !== 'reconcile' && verb !== 'names repair') {
+      const verb =
+        positionals[0] === 'authority' && positionals[1] === 'export'
+          ? 'authority export'
+          : positionals[0] === 'authority' && positionals[1] === 'recovery-key'
+            ? 'authority recovery-key'
+            : positionals[0] === 'names' && positionals[1] === 'repair'
+              ? 'names repair'
+              : positionals[0]
+      if (verb !== 'init' && verb !== 'invite' && verb !== 'join' && verb !== 'authority export' && verb !== 'authority recovery-key' && verb !== 'status' && verb !== 'voters' && verb !== 'reconcile' && verb !== 'names repair') {
         throw new UsageError(fleetUsage)
       }
       const elsewhere = activeRemote(paths, io.env)
@@ -653,6 +664,7 @@ export async function run(argv: string[], io: Io, deps: Partial<RunDeps> = {}): 
         )
       }
       if (verb === 'authority export') return await cmdFleetAuthorityExport(io, paths, positionals.slice(2), flags)
+      if (verb === 'authority recovery-key') return await cmdFleetAuthorityRecoveryKey(io, paths, positionals.slice(2), flags)
       if (verb === 'invite') return await cmdFleetInvite(io, paths, positionals.slice(1), flags)
       if (verb === 'join') return await cmdFleetJoin(io, paths, positionals.slice(1), flags)
       if (verb === 'status') return await cmdFleetStatus(io, paths, positionals.slice(1), flags)

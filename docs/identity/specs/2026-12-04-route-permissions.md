@@ -42,6 +42,7 @@ The permissions, what each covers, and which cannot be contained are in
 | `GET /v1/org` | `people.read` |
 | `POST /v1/org` | socket-only |
 | `POST /v1/fleet/init` | socket-only |
+| `POST /v1/fleet/authority/recovery-key` | socket-only |
 | `POST /v1/fleet/authority/export` | socket-only |
 | `POST /v1/fleet/invites` | socket-only |
 | `POST /v1/fleet/join` | socket-only |

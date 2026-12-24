@@ -43,6 +43,7 @@ import {
   type Identity,
 } from '@hobby.sh/identity'
 import { ensureIdentity } from './identity.js'
+import { replaceRecoveryRecipient } from './fleet/authority.js'
 import { exportAuthority } from './fleet/export.js'
 import { initFleet } from './fleet/init.js'
 import { createInvite } from './fleet/invites.js'
@@ -3491,17 +3492,19 @@ export const ROUTES: readonly RouteDef[] = [
       const tlsCert = isRecord(body) ? body['tlsCert'] : undefined
       const tlsKey = isRecord(body) ? body['tlsKey'] : undefined
       const recoveryRecipient = isRecord(body) ? body['recoveryRecipient'] : undefined
+      const recoveryKeyShown = isRecord(body) ? body['recoveryKeyShown'] : undefined
       if (
         typeof name !== 'string' ||
         typeof host !== 'string' ||
         (tlsCert !== undefined && typeof tlsCert !== 'string') ||
         (tlsKey !== undefined && typeof tlsKey !== 'string') ||
-        (recoveryRecipient !== undefined && typeof recoveryRecipient !== 'string')
+        (recoveryRecipient !== undefined && typeof recoveryRecipient !== 'string') ||
+        (recoveryKeyShown !== undefined && typeof recoveryKeyShown !== 'boolean')
       ) {
         throw new HobbyError(
           'usage',
           'name and host are required',
-          'POST /v1/fleet/init expects { "name": string, "host": string, "tlsCert"?: string, "tlsKey"?: string, "recoveryRecipient"?: string }'
+          'POST /v1/fleet/init expects { "name": string, "host": string, "tlsCert"?: string, "tlsKey"?: string, "recoveryRecipient"?: string, "recoveryKeyShown"?: boolean }'
         )
       }
       return {
@@ -3512,8 +3515,27 @@ export const ROUTES: readonly RouteDef[] = [
           ...(tlsCert !== undefined ? { tlsCert } : {}),
           ...(tlsKey !== undefined ? { tlsKey } : {}),
           ...(recoveryRecipient !== undefined ? { recoveryRecipient } : {}),
+          ...(recoveryKeyShown === true ? { recoveryKeyShown: true } : {}),
         }),
       }
+    },
+  },
+  {
+    // POST /v1/fleet/authority/recovery-key: a new recovery key's public
+    // half, which every export from now on is encrypted to
+    // (fleet/authority.ts replaceRecoveryRecipient; the spec's amendment of
+    // 2026-12-24). Socket-only and off MCP, like the export: whoever may
+    // call it decides who can open the CA keys' only copy.
+    method: 'POST',
+    pattern: 'v1/fleet/authority/recovery-key',
+    access: { class: 'socket-only' },
+    handler: async (ctx, req) => {
+      const body = await readJsonBody(req)
+      const recoveryRecipient = isRecord(body) ? body['recoveryRecipient'] : undefined
+      if (typeof recoveryRecipient !== 'string') {
+        throw new HobbyError('usage', 'recoveryRecipient is required', 'POST /v1/fleet/authority/recovery-key expects { "recoveryRecipient": string }, an age X25519 recipient')
+      }
+      return { status: 200, body: replaceRecoveryRecipient(ctx.paths, recoveryRecipient) }
     },
   },
   {

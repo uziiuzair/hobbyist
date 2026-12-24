@@ -83,6 +83,12 @@ export interface FleetInitInput {
   // The recovery key's public half, an age X25519 recipient (recovery.ts).
   // Required until the recovery-key step is done; ignored after.
   recoveryRecipient?: string
+  // The caller has the private half somewhere a person can get it: written
+  // to a file, or on their screen. Only then is the recovery-key step done.
+  // Without it the recipient is held as pending, the step stays open and the
+  // result says so, and the caller asks again with this set once it has
+  // shown the key (the review of 2026-12-24, S6).
+  recoveryKeyShown?: boolean
 }
 
 export interface CaSummary {
@@ -107,8 +113,12 @@ export interface FleetInitResult {
   dns: DnsCheck
   fleetDocument: { key: string; fleetId: string; epoch: number; authorityGeneration: number; members: string[] }
   // `made` is false when an earlier run made it: the private half was shown
-  // then, and the recipient sent this time was not used.
-  recoveryKey: { recipient: string; made: boolean }
+  // then, and the recipient sent this time was not used. `pending` is true
+  // when the recipient is held and not in use yet, because the caller has
+  // not said the private half was shown: the fleet is not finished until it
+  // does. `replacedUnconfirmed` says an earlier run left another recipient
+  // pending, whose private half is now void.
+  recoveryKey: { recipient: string; made: boolean; pending: boolean; replacedUnconfirmed: boolean }
   // Whether the fleet listener is serving, which it does in authority mode.
   listener: FleetListenerState
   notBuilt: string[]
@@ -469,12 +479,27 @@ async function runInit(
     await publishFleetDocument(system, paths, meshIp, document, now)
   })
 
+  // The last step is done only once the caller says a person can get at the
+  // private half. Until then the recipient is pending, nothing is encrypted
+  // to it, and a later run replaces it with that run's own: a CLI that
+  // stopped between this answer and showing the key loses nothing (S6).
   let recoveryMade = false
-  await step('recovery-key', async () => {
+  let recoveryPending = false
+  let replacedUnconfirmed = false
+  if (!isDone('recovery-key')) {
     if (recoveryRecipient === null) throw new HobbyError('internal', 'no recovery recipient at the recovery-key step')
-    current.recoveryRecipient = recoveryRecipient
     recoveryMade = true
-  })
+    replacedUnconfirmed = current.pendingRecoveryRecipient !== undefined && current.pendingRecoveryRecipient !== recoveryRecipient
+    if (input.recoveryKeyShown === true) {
+      current.recoveryRecipient = recoveryRecipient
+      delete current.pendingRecoveryRecipient
+      mark('recovery-key')
+    } else {
+      current.pendingRecoveryRecipient = recoveryRecipient
+      saveAuthorityRecord(layout, current)
+      recoveryPending = true
+    }
+  }
 
   const status = await waitForEtcd()
   const kept = await readLocalFleetDocument(layout.document, { fleetCa: fleetCa.certificate, fleetId: current.fleetId as string })
@@ -513,7 +538,7 @@ async function runInit(
       authorityGeneration: kept.document.authorityGeneration,
       members: kept.document.members.map((m) => m.id),
     },
-    recoveryKey: { recipient: current.recoveryRecipient as string, made: recoveryMade },
+    recoveryKey: { recipient: (recoveryPending ? current.pendingRecoveryRecipient : current.recoveryRecipient) as string, made: recoveryMade, pending: recoveryPending, replacedUnconfirmed },
     listener,
     notBuilt: [...NOT_BUILT_STEPS],
   }

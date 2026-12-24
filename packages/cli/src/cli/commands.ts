@@ -9,7 +9,7 @@
 
 import { spawn, spawnSync } from 'node:child_process'
 import { hostname } from 'node:os'
-import { closeSync, existsSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, fsyncSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from 'node:fs'
 import { generateRecoveryKey, recoveryKeyFile } from '../daemon/fleet/recovery.js'
 import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { basename, dirname, join as joinPath, resolve as resolvePath } from 'node:path'
@@ -51,6 +51,7 @@ import {
   createAdminOverSocket,
   createOrgOverSocket,
   fleetExportOverSocket,
+  fleetRecoveryKeyOverSocket,
   fleetInitOverSocket,
   fleetInviteOverSocket,
   fleetJoinOverSocket,
@@ -3404,7 +3405,8 @@ export async function cmdCreateOrg(io: Io, paths: Paths, positionals: string[], 
 // The recovery key (F1 step 6) is made here, in the CLI, and only its public
 // half goes to the daemon. The private half is written to
 // --recovery-key-out, created 0600 before anything else happens so a bad
-// path fails first, or printed once. --json never carries it: a JSON body is
+// path fails first and filled in before the daemon is asked, or printed
+// once, after which the daemon is told it was shown. --json never carries it: a JSON body is
 // what scripts log, so --json needs --recovery-key-out.
 export async function cmdFleetInit(io: Io, paths: Paths, positionals: string[], flags: Flags): Promise<number> {
   const usage = 'usage: hobby fleet init --name <fleet> --host <dns name> [--tls-cert <file> --tls-key <file>] [--recovery-key-out <file>]'
@@ -3442,23 +3444,33 @@ export async function cmdFleetInit(io: Io, paths: Paths, positionals: string[], 
     }
   }
   const key = await generateRecoveryKey()
-  let result: Awaited<ReturnType<typeof fleetInitOverSocket>>
-  try {
+  const request = {
+    name,
+    host,
     // The daemon reads the TLS files, from its own working directory.
-    result = await fleetInitOverSocket(paths.socketPath, {
-      name,
-      host,
-      ...(typeof tlsCert === 'string' ? { tlsCert: resolvePath(io.cwd, tlsCert) } : {}),
-      ...(typeof tlsKey === 'string' ? { tlsKey: resolvePath(io.cwd, tlsKey) } : {}),
-      recoveryRecipient: key.recipient,
-    })
-  } catch (err) {
-    if (keyFile !== null) rmSync(keyFile, { force: true })
-    throw err
+    ...(typeof tlsCert === 'string' ? { tlsCert: resolvePath(io.cwd, tlsCert) } : {}),
+    ...(typeof tlsKey === 'string' ? { tlsKey: resolvePath(io.cwd, tlsKey) } : {}),
+    recoveryRecipient: key.recipient,
   }
+  // The private half is somewhere a person can get it before the daemon
+  // puts the public half to use, so stopping this command at any point
+  // loses no key (the review of 2026-12-24, S6). With a file that is now:
+  // it is whole and synced before the daemon hears of it. With none, the
+  // daemon first holds the recipient as pending, I print the key, and only
+  // then tell it the key was shown.
+  let result: Awaited<ReturnType<typeof fleetInitOverSocket>>
   if (keyFile !== null) {
-    if (result.recoveryKey.made) writeFileSync(keyFile, recoveryKeyFile(key, result.fleet.name), { mode: 0o600 })
-    else rmSync(keyFile, { force: true })
+    writeSynced(keyFile, recoveryKeyFile(key, name), 'w')
+    try {
+      result = await fleetInitOverSocket(paths.socketPath, { ...request, recoveryKeyShown: true })
+    } catch (err) {
+      rmSync(keyFile, { force: true })
+      throw err
+    }
+    // An earlier run made the key: this one's was not used.
+    if (!result.recoveryKey.made) rmSync(keyFile, { force: true })
+  } else {
+    result = await fleetInitOverSocket(paths.socketPath, request)
   }
   if (result.dns.warning !== null) io.err(`warning: ${result.dns.warning}`)
   if (json) {
@@ -3482,11 +3494,6 @@ export async function cmdFleetInit(io: Io, paths: Paths, positionals: string[], 
   io.out(`This box is on the mesh as ${result.mesh.hostname}, at ${result.mesh.ip}.`)
   io.out(`etcd ${result.etcd.version} is running as the only voter at ${result.etcd.endpoint}, with authentication on.`)
   io.out(`The fleet document is at epoch ${result.fleetDocument.epoch}, signed by the fleet CA, with this box its only member.`)
-  io.out(
-    result.listener.running
-      ? `The fleet listener answers at ${result.listener.url}, to fleet certificates only.`
-      : `The fleet listener is not running: ${result.listener.reason ?? 'unknown'}.`
-  )
   io.out('')
   if (!result.recoveryKey.made) {
     io.out(`The recovery key was made on an earlier run and shown then. I keep only its public half, ${result.recoveryKey.recipient}.`)
@@ -3495,13 +3502,101 @@ export async function cmdFleetInit(io: Io, paths: Paths, positionals: string[], 
     io.out('Move it off this box now and keep it with your other recovery codes, off every box in the fleet.')
     io.out('It is the only thing that opens the authority\'s exports, so without it a lost authority cannot be replaced.')
   } else {
+    if (result.recoveryKey.replacedUnconfirmed) {
+      io.out('An earlier run stopped before it could show its recovery key. That key was never used; this one replaces it.')
+    }
     io.out('This is the fleet\'s recovery key. I show it once and keep it nowhere:')
     io.out('')
     io.out(`  ${key.identity}`)
     io.out('')
     io.out('Write it down now and keep it with your other recovery codes, off every box in the fleet.')
     io.out('It is the only thing that opens the authority\'s exports, so without it a lost authority cannot be replaced.')
+    // Shown: now the daemon may use it, and the fleet is finished.
+    try {
+      result = await fleetInitOverSocket(paths.socketPath, { ...request, recoveryKeyShown: true })
+    } catch (err) {
+      io.err('I could not tell the daemon the recovery key was shown, so the key above is not in use and the fleet is not finished.')
+      io.err('Run the same command again: I will make a new key and show it.')
+      throw err
+    }
+    io.out('')
   }
+  io.out(
+    result.listener.running
+      ? `The fleet listener answers at ${result.listener.url}, to fleet certificates only.`
+      : `The fleet listener is not running: ${result.listener.reason ?? 'unknown'}.`
+  )
+  return 0
+}
+
+// A 0600 file that is on disk, not only in the page cache, when this
+// returns: what is written is a key the daemon is about to rely on.
+function writeSynced(path: string, text: string, flag: 'w' | 'wx'): void {
+  const fd = openSync(path, flag, 0o600)
+  try {
+    writeSync(fd, text)
+    fsyncSync(fd)
+  } finally {
+    closeSync(fd)
+  }
+}
+
+// `hobby fleet authority recovery-key [--out <file>]`: a new recovery key
+// for this authority (the spec's amendment of 2026-12-24). The pair is made
+// here and only the public half goes to the daemon, as at init. Every export
+// from now on is encrypted to the new key; the old key still opens the
+// exports made before, and nothing else. For a key that was lost, or one
+// that may have been seen.
+export async function cmdFleetAuthorityRecoveryKey(io: Io, paths: Paths, positionals: string[], flags: Flags): Promise<number> {
+  const out = flags.out
+  if (positionals.length > 0 || (out !== undefined && typeof out !== 'string')) {
+    throw new UsageError('usage: hobby fleet authority recovery-key [--out <file>]')
+  }
+  const json = flags.json === true
+  if (json && typeof out !== 'string') {
+    throw new HobbyError('usage', 'with --json, give --out <file>', 'I never put the recovery key into JSON output, which scripts tend to log')
+  }
+  const key = await generateRecoveryKey()
+  let keyFile: string | null = null
+  if (typeof out === 'string') {
+    keyFile = resolvePath(io.cwd, out)
+    // Whole and synced before the daemon hears of it.
+    try {
+      writeSynced(keyFile, recoveryKeyFile(key, 'this authority'), 'wx')
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      throw new HobbyError(
+        'usage',
+        code === 'EEXIST' ? `${keyFile} already exists, and I will not write a recovery key over it` : `I cannot write the recovery key to ${keyFile}: ${String(code ?? err)}`,
+        'give --out a new file'
+      )
+    }
+  }
+  let result: Awaited<ReturnType<typeof fleetRecoveryKeyOverSocket>>
+  try {
+    result = await fleetRecoveryKeyOverSocket(paths.socketPath, { recoveryRecipient: key.recipient })
+  } catch (err) {
+    if (keyFile !== null) rmSync(keyFile, { force: true })
+    throw err
+  }
+  if (json) {
+    io.out(JSON.stringify({ ...result, file: keyFile }))
+    return 0
+  }
+  io.out(`This authority now encrypts its exports to a new recovery key, ${result.recipient}.`)
+  io.out(`The old key, ${result.previous}, opens the exports made before now and nothing after.`)
+  if (keyFile !== null) {
+    io.out(`I wrote the new key to ${keyFile}, readable by you only.`)
+    io.out('Move it off this box now and keep it with your other recovery codes, off every box in the fleet.')
+  } else {
+    io.out('This is the new recovery key. I show it once and keep it nowhere:')
+    io.out('')
+    io.out(`  ${key.identity}`)
+    io.out('')
+    io.out('Write it down now and keep it with your other recovery codes, off every box in the fleet.')
+    io.out('If you lose it before then, run this command again.')
+  }
+  io.out('Make an export with it now: `hobby fleet authority export --out <file>`.')
   return 0
 }
 

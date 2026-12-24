@@ -821,16 +821,22 @@ export interface FleetInitResponse {
     warning: string | null
   }
   fleetDocument: { key: string; fleetId: string; epoch: number; authorityGeneration: number; members: string[] }
-  recoveryKey: { recipient: string; made: boolean }
+  recoveryKey: { recipient: string; made: boolean; pending: boolean; replacedUnconfirmed: boolean }
   listener: { running: boolean; url: string | null; reason: string | null }
   notBuilt: string[]
 }
 
 export function fleetInitOverSocket(
   socketPath: string,
-  input: { name: string; host: string; tlsCert?: string; tlsKey?: string; recoveryRecipient: string }
+  input: { name: string; host: string; tlsCert?: string; tlsKey?: string; recoveryRecipient: string; recoveryKeyShown?: boolean }
 ): Promise<FleetInitResponse> {
   return call(createClient(socketPath), 'POST', '/v1/fleet/init', input)
+}
+
+// POST /v1/fleet/authority/recovery-key, socket-only: a new recovery key's
+// public half (fleet/authority.ts replaceRecoveryRecipient).
+export function fleetRecoveryKeyOverSocket(socketPath: string, input: { recoveryRecipient: string }): Promise<{ recipient: string; previous: string }> {
+  return call(createClient(socketPath), 'POST', '/v1/fleet/authority/recovery-key', input)
 }
 
 // POST /v1/fleet/invites, socket-only (F2 "Inviting"). The answer carries

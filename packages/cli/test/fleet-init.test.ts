@@ -415,7 +415,9 @@ test('etcd is set up as root, and then read as the authority user', async (t) =>
     // Waiting for health, making the users, checking auth, the authority's
     // own read, the cluster id for the fleet document, the document written
     // as the authority, then the final health check.
-    assert.deepEqual(users, ['root', 'root', 'root', 'authority', 'root', 'authority', 'root'])
+    // The last `root` is the second call, which tells the daemon the
+    // recovery key was shown and reads etcd's status for its answer (S6).
+    assert.deepEqual(users, ['root', 'root', 'root', 'authority', 'root', 'authority', 'root', 'root'])
     assert.ok(fake.state.connections.every((c) => c.endpoints.length === 1 && c.endpoints[0] === 'https://100.64.0.1:2379'))
     assert.ok(fake.events.includes('index.countKeys:/hobby/v1/'))
     // Every connection is closed.

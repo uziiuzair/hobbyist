@@ -21,6 +21,7 @@ import {
 } from './document.js'
 import { ETCD_CLIENT_PORT, fleetLayout, type FleetLayout } from './etcd-config.js'
 import type { IndexAdmin, IndexConnection } from './index-client.js'
+import { checkRecoveryRecipient } from './recovery.js'
 import type { FleetSystem } from './system.js'
 
 // The fleet listener's port on the mesh address (F5, HOBBY_FLEET_PORT).
@@ -50,6 +51,10 @@ export interface AuthorityRecord {
   // The recovery key's public half (F1 step 6). The private half is never
   // on any box.
   recoveryRecipient?: string
+  // A recipient `hobby fleet init` was given whose private half its caller
+  // has not yet said it showed (init.ts, the recovery-key step). Never
+  // encrypted to.
+  pendingRecoveryRecipient?: string
 }
 
 // Null on a box that is no authority. A file that is there and is not an
@@ -273,4 +278,17 @@ export interface FleetListenerControl {
   // running yet. Never throws: a failure is the state's reason.
   refresh(): Promise<FleetListenerState>
   state(): FleetListenerState
+}
+
+// A new recovery key for a finished authority: every export from now on is
+// encrypted to `recipient`, and the old key opens only the exports made
+// before. Socket-only (`hobby fleet authority recovery-key`): the box owner
+// already holds the CA keys this protects. The caller makes the pair and
+// shows or writes the private half before it asks, as for init (S6).
+export function replaceRecoveryRecipient(paths: Paths, recipient: unknown): { recipient: string; previous: string } {
+  const { layout, record } = requireFinishedAuthority(paths)
+  const previous = record.recoveryRecipient
+  const next = checkRecoveryRecipient(recipient)
+  saveAuthorityRecord(layout, { ...record, recoveryRecipient: next })
+  return { recipient: next, previous }
 }
