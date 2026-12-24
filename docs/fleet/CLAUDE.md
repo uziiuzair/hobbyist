@@ -169,12 +169,42 @@
   `refreshDocumentFromVoters`), and remembered owners of nodes that are no
   longer members are pruned (`index-node.ts` `readIndex`). The decisions
   are items 64 to 85 of the spec. Checked on three Docker containers by
-  `scripts/fleet-f0/95-leave-in-docker.sh` (91 checks, passing on
-  2026-12-24): a voter removed while online, the removed box and its
+  `scripts/fleet-f0/95-leave-in-docker.sh` (92 checks after the review,
+  passing on 2026-12-24): a voter removed while online, the removed box and its
   return, `ownerGone` and `forget-projects`, `leave --force`, a voter leaving,
   and both boxes joining again. Not run for real: a voter leaving with a replacement ready
   (needs four boxes), `--drop-identity` (no identity node exists yet), and
   the no-majority stop.
+
+- **After the F6 review** (2026-12-24): an independent review of F6, each
+  finding reproduced by a failing test first
+  (`packages/cli/test/fleet-f6-review.test.ts`). With no one to take its
+  place, the second voter goes out of etcd back to back with the first, in
+  the member step and not after the document (`removal.ts`
+  `secondVoterOut`), and whether a node votes is read from etcd and the
+  document at that step. A leave logs tailscaled out only of the login its
+  join recorded (`join.ts` `tailnetLogin`, `meshNodeKey` in
+  `fleet/join.json`). A leaving node keeps its place on the mesh until 30
+  seconds after it was sent the answer: the Headscale step, its timer, the
+  minute sweep and the mesh sweep all ask `removal-records.ts`
+  `leaveMeshDue`, where the records now live. `ownerGone` needs the removed
+  node's own ready record behind the name, and that record holds the name
+  for a create and for a join with or without the name key (`index-view.ts`
+  `goneRecord`). The invite of a node that left or was removed is marked
+  `removed` and resumes nothing (`invites.ts` `retireInvite`). Once the
+  document step has taken a node out its leave is always answered 200, with
+  an unfinished later step as a note, and the listener's 403 for a revoked
+  or unlisted certificate says which in `error.certificate`. "No majority"
+  is decided by asking each voter for its status and counting who answers
+  with a leader (`removal.ts` `memberFailure`), not by the words of the
+  failure. Before it releases anything a node asks `POST
+  /v1/fleet/leave/check` on the authority's listener whether its leave
+  would be taken (`leaveCheck`). The authority's etcd connections leave out
+  a voter that an unfinished removal has taken off the mesh
+  (`authority.ts` `authorityVoterIps`): a deleted mesh address drops
+  connections, and a call that dialled it first spent its whole deadline
+  there. The decisions are items 86 to 97 of the spec; item 96 lists what
+  was left.
 
 Not built: restore and `fetch-export`, the hourly export and its push to
 data nodes, renewal for any node but the authority (`POST
@@ -199,7 +229,9 @@ voter verbs, AuthStatus on a learner, the measured window and more) in its
 "Building F3" items, and what building F4 found (the settlement, the paths that
 create, stamping an older node, what a conflict holds back and more) in its
 "Building F4" items, and what the review of 2026-12-24 changed, left and
-corrected (items 53 to 63) in "After the F1 to F4 review".
+corrected (items 53 to 63) in "After the F1 to F4 review", and what building
+F6 found (items 64 to 85) in "Building F6", and what its review changed and
+left (items 86 to 97) in "After the F6 review".
 
 ADR 0024
 (`docs/decisions/0024-a-fleet-of-whole-boxes-joined-by-a-mesh-and-a-shared-index.md`)

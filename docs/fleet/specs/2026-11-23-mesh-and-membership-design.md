@@ -2165,6 +2165,190 @@ each item says what changes; the accepted decisions stay.
     Docker run). `--replace-tailnet` still fails if its logout fails; that
     is unchanged.
 
+### After the F6 review, 2026-12-24
+
+An independent review of F6 found nine things to fix and nine smaller
+ones. Each was reproduced with a failing test before it was changed
+(`packages/cli/test/fleet-f6-review.test.ts`, named S1 to S9 and M1 to M9
+as the review named them, and D1 for what the Docker run then found). As above, each item says what changes, and
+names the item of "Building F6" it changes; the accepted decisions stay.
+
+86. **The second voter goes out with the first (changes item 75).** With
+    no one to take its place, a leave or a removal took the node out of
+    etcd, ran the index, document and peer list steps, and only then, in
+    `rebalance`, took one more data voter out. Stopped at any of those
+    steps the fleet sat at two voters, where either box going down stops
+    every write, which is not F3's "for as long as one more `member
+    remove` takes". The member step (`removal.ts` `STEPS.member`,
+    `secondVoterOut`) now decides before its first `member remove` whether
+    a second voter must go (an even number of voting members left, at
+    least two, and no non-voter that qualifies in a fleet without the node
+    that is going), writes that choice into the record, and removes both
+    members back to back. The rest of the second voter's demotion (its
+    etcd stopped and wiped, its peer certificate revoked, the document)
+    follows in the same step through `voters.ts` `takeOut`, which does not
+    send the peer list to the node being removed. `rebalance` stays, as
+    the repair for a count that is even for any other reason. What is not
+    changed: when a non-voter does qualify, a `remove` promotes it at
+    `rebalance`, after the document and peer list steps, so the fleet has
+    two voters for as long as those steps and the learner's catch-up take.
+    F3 words that case as "cut off first, then a replacement is staged and
+    promoted", and no order makes a learner catch up faster.
+87. **Whether a node votes is read when its member is removed (changes
+    items 74 and 75).** The record kept `wasVoter` from the document as it
+    was before an unfinished promotion was settled, and `rebalance`
+    returned on it. Removing a node whose promotion was committed in etcd
+    and not yet in the document therefore ended with two voters for good,
+    since promotion only ever adds pairs. The member step now reads etcd's
+    member list and the document as they are then, `rebalance` goes by the
+    document's count alone, and a leave's replacement step by the
+    document's role alone.
+88. **A leave logs out of the fleet's login only (changes items 71 and
+    85).** `hobby fleet leave --force` ran `tailscale logout` whatever
+    tailnet tailscaled was on. A box cut off by `hobby fleet remove` and
+    then logged in to the operator's own tailnet to reach it was logged
+    out of that, which is what F2 step 1 asks `--replace-tailnet` for. A
+    join now writes tailscaled's node key into `fleet/join.json` once it
+    is on the mesh (`join.ts` `onFleetMesh`, `meshNodeKey`), and a leave
+    logs out only when tailscaled holds that key or the mesh address the
+    join was given (`tailnetLogin`). Any other login is left and said in a
+    note; a join made before this has no key recorded, so a tailscaled of
+    its that is not running cannot be shown to be the fleet's and is left
+    too, with the command to log it out by hand. `fleet-tailnet-left.json`
+    is written only for a login shown to be the fleet's, is read only
+    while tailscaled is `Stopped`, which is the state item 85 saw, and is
+    deleted once a join is on the mesh.
+89. **A leaving node keeps the mesh for a grace after its answer (changes
+    item 69).** Item 69 said the Headscale delete comes "a moment later",
+    behind a timer, the minute sweep and the mesh sweep. Two of those
+    could run before the node had the answer: a minute sweep that queued
+    on the voter lock behind the leave ran the mesh step the instant the
+    lock was free, and `invites.ts` `sweepMeshNodes`, which takes no lock,
+    deleted the node as soon as the document step had dropped it, while
+    the authority was still on the peer list or a promotion. The record
+    now carries when the document step took the node out and when the
+    node was last sent its answer (`removal-records.ts` `outAt`,
+    `answeredAt`). The mesh step, the timer behind it (`scheduleFinish`),
+    `finishRemovals` and `sweepMeshNodes` all go by one rule
+    (`leaveMeshDue`): not before `leaveGraceMs`, 30 seconds
+    (`system.ts` `DEFAULT_TIMING`), after the answer, and for a leave that
+    was never answered not before fifteen minutes after the document step,
+    which is three times the node's own wait. The Headscale node therefore
+    outlives the leave by half a minute; the node has logged itself out by
+    then. The records moved to `removal-records.ts` so the mesh sweep can
+    read them without a cycle. Every earlier test stubbed the timer; one
+    now runs it.
+90. **`ownerGone` needs the removed node's own record (changes item 65).**
+    A name that pointed at a removed node was `ownerGone` with no record
+    of that node behind it, and `planRepair` skipped it. Every node's etcd
+    role writes every name, so any member could park names on a removed
+    node, where only `forget-projects`, which also drops its real records,
+    reached them. F4's rule is that a name alone never decides, and it now
+    holds here too: `index-view.ts` `ownerOf` answers `gone` only when the
+    removed node has a ready record of that name and project id
+    (`goneRecord`). A name without one is a conflict, "removed from the
+    fleet and left no record of it", which `hobby fleet names repair`
+    clears.
+91. **A removed node's record holds its name without the key (makes item
+    65 true).** Item 65 said a create of a removed node's name is refused.
+    It was, while the name key existed: `index-node.ts` `reserve` and the
+    join's name check (`invites.ts` `takenProjectNames`) looked at name
+    keys and members' records only, and any member can delete a name key.
+    Both now also refuse a name that a removed node's ready record holds,
+    with `forget-projects` named as the way out.
+92. **A node taken out cannot resume its join (adds to items 67 and
+    68).** The join route is the one route with no client certificate,
+    and a removed node still holds its join secret and its keys. A request
+    from its old mesh address was taken as `--resume`, which made its etcd
+    user again and listed it in a new document; only the mesh stood in the
+    way, and Security says nothing relies on the mesh for access. The
+    index step now first marks the node's invite `removed`
+    (`invites.ts` `retireInvite`, under the invite lock, so a claim in
+    flight ends first), and `claimJoin` refuses that state. `finishClaim`
+    also refuses any claim whose client certificate the document revokes,
+    whatever the invite's state.
+93. **Once out, a leave is always answered as out (changes item 70).** If
+    the peer list or rebalance step failed after the document step, the
+    authority answered 5xx, and a second request that had passed the
+    certificate check and queued on the voter lock behind the first was
+    answered 409. The node read both as "this box is still a member",
+    with its certificate already revoked. `removal.ts` `leaveMember` now
+    answers 200 with the document in both cases: a step that failed after
+    the document step is a note in the answer and the sweep's to finish,
+    and a request from a node that a record shows was taken out gets the
+    same answer again. A document that was written is pushed to the nodes
+    even when a later step throws. Item 70's lost-answer path rested on
+    the words of the listener's 403; the listener now sets
+    `error.certificate` to `revoked` or `unlisted` when that is why it
+    refused (`listener.ts` `identifyCaller`), and the node reads that
+    field.
+94. **"No majority" is decided by who answers (changes item 73).** Item 73
+    owned up to a pattern that was wider than it should be. It was also
+    run over text that held the node's label, so a label such as
+    `connection-1` made any failed `member remove` read as "no majority",
+    and so did the timeout a leader gives while it drops its own removal,
+    which is the case the mesh-first order exists for. Each ended in
+    advice to run `hobby fleet recover`, which is not built and would
+    rebuild the cluster. The member step now asks every voting member but
+    the node it has cut off for its status by itself (`removal.ts`
+    `memberFailure`) and counts those that answer with a leader. Fewer
+    than a majority is the no-majority stop, and the message says how many
+    answered and which did not. So is etcd's own refusal for want of a
+    quorum ("unhealthy cluster", "not enough started members"), read from
+    etcd's words before any label is put in front. This authority's own
+    etcd not answering is said as that, with its journal as the next
+    step. Any other failure is passed on as it is, and the sweep tries
+    again.
+95. **The smaller findings that were fixed.** `hobby fleet
+    forget-projects` takes a node off the removed list even when the
+    index holds nothing of it any more (the plan says `listed`, and the
+    command asks). A join is refused the label of a node the document
+    lists as removed, so `forget-projects <label>` can only mean that
+    node. Before a node releases anything it asks the authority whether
+    the leave would be taken, `POST /v1/fleet/leave/check` on the
+    authority's fleet listener, which runs the same refusals from the
+    authority's own document and changes nothing (`leaveCheck`); an
+    authority that answers 404 is asked at step 3 as before, so item 83's
+    list of routes gains one. "Removed from the fleet" by a logged-out
+    tailscaled alone (item 79's second sign) is said as that or logged
+    out some other way, with what to check before `leave --force`. The
+    member step leaves an etcd member alone when another member of the
+    document holds its address now, as the mesh step already did. A leave
+    reads its Headscale node ids when its record is made, not a grace
+    later, which is what item 67 says. A node asks its voters for the
+    fleet document at the same time and keeps the answers one after
+    another (`index-loop.ts` `refreshDocumentFromVoters`).
+96. **Left as they are.** `fleet/` is still removed with one recursive
+    delete. A process killed part way leaves a folder that `hobby fleet
+    leave` reads as "not in a fleet" or as damaged, and `hobby fleet leave
+    --force` clears it; renaming it aside first would be tidier, and was
+    left because no test here can stop the process mid-delete to show the
+    difference. A replacement for a leaving voter must still have a direct
+    path to that voter: it is a raft peer of it for as long as there are
+    four, and F3's rule is a direct path to every other voter. `takeOut` still does not send the peer
+    list again if a rollout threw after the serials were cleared from
+    `voters.json`; within a removal the peer list step that follows sends
+    the whole list, and outside one this is F3's to fix.
+97. **The authority does not dial a voter it has cut off.** Found by
+    `95-leave-in-docker.sh` once item 86 was in. The authority's etcd
+    connections dial every voter its document lists
+    (`authority.ts` `authorityVoterIps`), and a `remove` deletes the node
+    from Headscale first and takes it out of the document four steps
+    later. An address Headscale has deleted does not refuse a connection,
+    it drops it, and the etcd client picks its first endpoint at random
+    and gives all of its tries one deadline: a call that picked the cut
+    off voter first spent five seconds there and failed, whatever the
+    other voters would have answered. Item 86 moved a document write into
+    that window, and the removal stopped there with a healthy etcd.
+    `authorityVoterIps` now leaves out a voter that an unfinished removal
+    has taken off the mesh. What is not changed: a data node still dials
+    every voter in its own copy of the document, so for the seconds until
+    the new document reaches it, and for as long as any voter is down in
+    a way that drops packets, a call of its that picks that voter first
+    fails the same way. One deadline for each endpoint tried would cure
+    both, and is a change to `index-client.ts` for every caller of the
+    index, which this review did not make.
+
 ## Open questions
 
 1. **Headscale's certificate.** Its built-in ACME, or operator-provided files?
