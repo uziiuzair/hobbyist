@@ -205,6 +205,15 @@ export class LoginThrottle {
     this.state.set(key, entry)
   }
 
+  // check() and fail() with nothing in between, for a caller about to run an
+  // await (the argon2 verify) whose outcome it does not know yet. Every
+  // attempt counts the moment it starts, so concurrent attempts see each
+  // other; a correct password then clears the key with succeed().
+  reserve(key: string, now: number = Date.now()): void {
+    this.check(key, now)
+    this.fail(key, now)
+  }
+
   succeed(key: string): void {
     this.state.delete(key)
   }

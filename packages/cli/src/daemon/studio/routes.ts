@@ -23,6 +23,7 @@
 import { HobbyError } from '@hobby.sh/core'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { DaemonContext } from '../context.js'
+import { timingSafeEqual } from 'node:crypto'
 import { issueToken, readBearerToken, verifyToken } from './tokens.js'
 import { DUMMY_CREDENTIAL_HASH, LoginThrottle, ThrottledError, readOperatorCredential, verifyPassword } from './auth.js'
 import { readSessionCookie, serializeClearCookie, serializeSessionCookie, SessionStore } from './session.js'
@@ -163,6 +164,9 @@ export function createRouter(): DispatchableRouter {
 interface StudioState {
   sessions: SessionStore
   throttle: LoginThrottle
+  // See FRONT_DOOR_HEADER. Null means nothing was configured, so no request
+  // is treated as having come through Caddy.
+  frontDoorSecret: string | null
 }
 
 const registry = new WeakMap<DaemonContext, StudioState>()
@@ -170,7 +174,7 @@ const registry = new WeakMap<DaemonContext, StudioState>()
 function stateFor(ctx: DaemonContext): StudioState {
   let state = registry.get(ctx)
   if (state === undefined) {
-    state = { sessions: new SessionStore(), throttle: new LoginThrottle() }
+    state = { sessions: new SessionStore(), throttle: new LoginThrottle(), frontDoorSecret: null }
     registry.set(ctx, state)
   }
   return state
@@ -209,13 +213,34 @@ export function throttleKey(forwardedFor: string | string[] | undefined, socketA
   return socketAddress ?? 'unknown'
 }
 
-function remoteKey(req: IncomingMessage): string {
-  return throttleKey(req.headers['x-forwarded-for'], req.socket.remoteAddress)
+// The header the managed Caddy sets, on Studio's route only, to a secret the
+// daemon generates at start (server.ts). X-Forwarded-For is only meaningful
+// when a proxy we run wrote it: without Caddy in front, every hop in it is a
+// value the client chose, so a client could pick a fresh throttle key per
+// request. The peer address cannot tell Caddy apart from anything else,
+// because Caddy uses host networking and, on Docker Desktop and OrbStack,
+// every container on the machine reaches host loopback as well. A secret
+// only Caddy holds can.
+export const FRONT_DOOR_HEADER = 'x-hobby-front-door'
+
+function cameThroughFrontDoor(req: IncomingMessage, secret: string | null): boolean {
+  const presented = req.headers[FRONT_DOOR_HEADER]
+  if (secret === null || typeof presented !== 'string') {
+    return false
+  }
+  const a = Buffer.from(presented)
+  const b = Buffer.from(secret)
+  return a.length === b.length && timingSafeEqual(a, b)
+}
+
+function remoteKey(req: IncomingMessage, state: StudioState): string {
+  const forwardedFor = cameThroughFrontDoor(req, state.frontDoorSecret) ? req.headers['x-forwarded-for'] : undefined
+  return throttleKey(forwardedFor, req.socket.remoteAddress)
 }
 
 async function loginHandler(ctx: DaemonContext, req: IncomingMessage, res: ServerResponse): Promise<RouteResult> {
   const state = stateFor(ctx)
-  const key = remoteKey(req)
+  const key = remoteKey(req, state)
   state.throttle.check(key)
 
   const body = await readJsonBody(req)
@@ -224,6 +249,12 @@ async function loginHandler(ctx: DaemonContext, req: IncomingMessage, res: Serve
     throw new HobbyError('usage', 'password is required', 'POST /studio/login expects { "password": string }')
   }
 
+  // Counted before the verify, not after it. The verify is an await, so a
+  // failure recorded only once it resolves is invisible to every request
+  // already in flight: twelve parallel guesses all passed check() and all
+  // got a real argon2 comparison. Reserving here, with no await since the
+  // check, makes the second of those twelve see the first.
+  state.throttle.reserve(key)
   const stored = readOperatorCredential(ctx.paths)
   // Always run a real argon2 comparison, against the real stored hash if one
   // exists or against a fixed dummy hash if it does not, and always return
@@ -235,14 +266,23 @@ async function loginHandler(ctx: DaemonContext, req: IncomingMessage, res: Serve
   const ok = await verifyPassword(password, stored ?? DUMMY_CREDENTIAL_HASH)
 
   if (!ok || stored === null) {
-    state.throttle.fail(key)
     throw new HobbyError('unauthorized', 'invalid credentials')
   }
 
   state.throttle.succeed(key)
-  const token = state.sessions.issue()
+  const token = state.sessions.issue(stored)
   res.setHeader('set-cookie', serializeSessionCookie(token))
   return { status: 200, body: { ok: true } }
+}
+
+// A session is bound to the credential it logged in with, and dies when the
+// stored credential changes. `hobby studio passwd` runs in its own process
+// and only rewrites the file, so the file is the signal: reading it on every
+// check is one small read, and it means a password rotation, the documented
+// recovery from a leaked credential, ends every live session without the
+// daemon being told anything.
+function currentCredential(ctx: DaemonContext): string {
+  return readOperatorCredential(ctx.paths) ?? ''
 }
 
 function logoutHandler(ctx: DaemonContext, req: IncomingMessage, res: ServerResponse): RouteResult {
@@ -258,7 +298,7 @@ function logoutHandler(ctx: DaemonContext, req: IncomingMessage, res: ServerResp
 function sessionHandler(ctx: DaemonContext, req: IncomingMessage): RouteResult {
   const state = stateFor(ctx)
   const token = readSessionCookie(req)
-  const authenticated = token !== null && state.sessions.verify(token)
+  const authenticated = token !== null && state.sessions.verify(token, currentCredential(ctx))
   return { status: 200, body: { authenticated } }
 }
 
@@ -277,7 +317,7 @@ function sessionHandler(ctx: DaemonContext, req: IncomingMessage): RouteResult {
 // survives revoking the first.
 async function tokenHandler(ctx: DaemonContext, req: IncomingMessage): Promise<RouteResult> {
   const state = stateFor(ctx)
-  const key = remoteKey(req)
+  const key = remoteKey(req, state)
   state.throttle.check(key)
 
   const body = await readJsonBody(req)
@@ -290,10 +330,11 @@ async function tokenHandler(ctx: DaemonContext, req: IncomingMessage): Promise<R
     throw new HobbyError('usage', 'name is required', 'a token is named so it can be revoked by name later')
   }
 
+  // Reserved before the verify, for the reason loginHandler gives.
+  state.throttle.reserve(key)
   const stored = readOperatorCredential(ctx.paths)
   const ok = await verifyPassword(password, stored ?? DUMMY_CREDENTIAL_HASH)
   if (!ok || stored === null) {
-    state.throttle.fail(key)
     throw new HobbyError('unauthorized', 'invalid credentials')
   }
   state.throttle.succeed(key)
@@ -346,7 +387,7 @@ const UNAUTHENTICATED_PATHS = new Set(['studio/login', 'studio/logout', 'studio/
 // valid token clears the window the way a correct password does.
 export async function isAuthenticated(ctx: DaemonContext, req: IncomingMessage): Promise<boolean> {
   const cookie = readSessionCookie(req)
-  if (cookie !== null && stateFor(ctx).sessions.verify(cookie)) {
+  if (cookie !== null && stateFor(ctx).sessions.verify(cookie, currentCredential(ctx))) {
     return true
   }
 
@@ -356,7 +397,7 @@ export async function isAuthenticated(ctx: DaemonContext, req: IncomingMessage):
   }
 
   const state = stateFor(ctx)
-  const key = remoteKey(req)
+  const key = remoteKey(req, state)
   state.throttle.check(key)
   if (!(await verifyToken(ctx.paths, bearer))) {
     state.throttle.fail(key)
@@ -418,6 +459,9 @@ export interface CreateStudioAppOptions {
   // instead of requiring a real `npm run build -w @hobby.sh/studio` to have
   // run first.
   studioDistDir?: string
+  // See FRONT_DOOR_HEADER. Production passes the secret it pushed to Caddy;
+  // absent means no request is treated as having come through Caddy.
+  frontDoorSecret?: string
 }
 
 // The handler actually bound to the loopback TCP listener (see server.ts):
@@ -436,6 +480,7 @@ export function createStudioApp(
 ): (req: IncomingMessage, res: ServerResponse) => void {
   const router = createRouter()
   mountStudioRoutes(router, ctx)
+  stateFor(ctx).frontDoorSecret = opts.frontDoorSecret ?? null
   const studioDistDir = opts.studioDistDir ?? resolveStudioDistDir()
 
   return (req, res) => {
@@ -517,6 +562,127 @@ function isControlPlanePath(segments: string[] | null): boolean {
   return segments[0] === 'v1' || segments[0] === 'studio'
 }
 
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
+
+// The cookie is SameSite=Strict, and that is not enough on its own. SameSite
+// is about the site, not the origin: every other port on the same host, and
+// every sibling subdomain of the same registrable domain, is same-site, so a
+// page served by any of them (including an app this box itself serves behind
+// Caddy) gets the cookie attached. With a text/plain body, which a no-cors
+// fetch may send with no preflight, that reached project creation and
+// POST /v1/resources/:id/query, which is SQL as superuser.
+//
+// So every state-changing request on this listener must show it came from
+// Studio's own origin, by whichever of these the client sends:
+//
+// - Sec-Fetch-Site, which every current browser sends and a page cannot
+//   forge. Only same-origin passes; `none` is a navigation the user typed,
+//   which is never a POST in practice but is not cross-site either.
+// - Origin, which must name the same host the request was addressed to. Caddy
+//   keeps the Host header, so this holds behind it too.
+//
+// And a body must be application/json, the one type a cross-origin page
+// cannot send without a CORS preflight, which this listener never answers.
+//
+// The CLI sends neither header and always sends JSON, so it is unaffected.
+// Login is covered too: a forced login is an attack of its own.
+function refuseCrossOrigin(req: IncomingMessage, res: ServerResponse): boolean {
+  if (SAFE_METHODS.has(req.method ?? 'GET')) {
+    return false
+  }
+
+  const fetchSite = req.headers['sec-fetch-site']
+  if (typeof fetchSite === 'string' && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+    sendJson(res, 403, { error: { code: 'forbidden', message: 'cross-origin request refused' } })
+    return true
+  }
+
+  const origin = req.headers.origin
+  if (typeof origin === 'string' && !sameHost(origin, req.headers.host)) {
+    sendJson(res, 403, { error: { code: 'forbidden', message: 'cross-origin request refused' } })
+    return true
+  }
+
+  if (hasBody(req) && !isJson(req.headers['content-type'])) {
+    sendJson(res, 415, {
+      error: { code: 'usage', message: 'unsupported content type', hint: 'send the body as application/json' },
+    })
+    return true
+  }
+
+  return false
+}
+
+// The names this listener answers to. A DNS rebinding page points its own
+// hostname at 127.0.0.1, so its requests arrive here same-origin as far as the
+// browser and refuseCrossOrigin below can tell (Origin and Host agree, both
+// are the attacker's name), and reached the login route to guess the operator
+// password. The one thing such a page cannot do is send a Host it does not
+// own: so anything but a name this box is actually reached by is refused,
+// before any route runs and before a throttle slot is spent.
+//
+// Loopback, the published Studio host, this machine's tailnet name (how
+// `tailscale serve` reaches it), and whatever the operator added with
+// HOBBY_STUDIO_HOSTS for a reverse proxy of their own. A request that came
+// through the managed Caddy needs no check: Caddy only routes the Studio host
+// here.
+const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]'])
+
+function hostnameOf(host: string | undefined): string | null {
+  if (host === undefined || host.length === 0) {
+    return null
+  }
+  try {
+    return new URL(`http://${host}`).hostname.toLowerCase()
+  } catch {
+    return null
+  }
+}
+
+async function refuseUnknownHost(ctx: DaemonContext, req: IncomingMessage, res: ServerResponse): Promise<boolean> {
+  if (cameThroughFrontDoor(req, stateFor(ctx).frontDoorSecret)) {
+    return false
+  }
+  const hostname = hostnameOf(req.headers.host)
+  if (hostname !== null) {
+    if (LOOPBACK_HOSTNAMES.has(hostname)) return false
+    if (ctx.config.caddyStudioHost !== null && hostname === ctx.config.caddyStudioHost.toLowerCase()) return false
+    if (ctx.config.studioHosts?.includes(hostname) === true) return false
+    const tailnet = await ctx.detectTailnet?.().catch(() => null)
+    if (typeof tailnet === 'string' && hostname === tailnet.toLowerCase()) return false
+  }
+  sendJson(res, 421, {
+    error: {
+      code: 'forbidden',
+      message: 'studio is not served under this hostname',
+      hint: 'reach it by the address `hobby studio` prints, or add this hostname to HOBBY_STUDIO_HOSTS on the box',
+    },
+  })
+  return true
+}
+
+function sameHost(origin: string, host: string | undefined): boolean {
+  if (host === undefined) {
+    return false
+  }
+  try {
+    // `null` (a sandboxed frame, a file: page) does not parse as a URL and
+    // is refused like any other foreign origin.
+    return new URL(origin).host === host.toLowerCase()
+  } catch {
+    return false
+  }
+}
+
+function hasBody(req: IncomingMessage): boolean {
+  const length = req.headers['content-length']
+  return req.headers['transfer-encoding'] !== undefined || (length !== undefined && length !== '0')
+}
+
+function isJson(contentType: string | undefined): boolean {
+  return contentType !== undefined && contentType.split(';')[0]?.trim().toLowerCase() === 'application/json'
+}
+
 async function handle(
   ctx: DaemonContext,
   router: DispatchableRouter,
@@ -525,6 +691,13 @@ async function handle(
   next: (req: IncomingMessage, res: ServerResponse) => void,
   studioDistDir: string
 ): Promise<void> {
+  if (await refuseUnknownHost(ctx, req, res)) {
+    return
+  }
+  if (refuseCrossOrigin(req, res)) {
+    return
+  }
+
   const handled = await router.dispatch(ctx, req, res)
   if (handled) {
     return

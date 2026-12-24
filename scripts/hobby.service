@@ -66,6 +66,10 @@ RestartForceExitStatus=75
 # that is still serving. systemd logs a warning about a left-over process on
 # the next start; that process is the proxy, and the daemon adopts it.
 KillMode=process
+# The daemon never needs to gain a privilege it did not start with: it runs
+# docker, git and tailscale as itself. This stops a setuid binary reached
+# through a bug from being a step up.
+NoNewPrivileges=true
 
 [Install]
 WantedBy=multi-user.target

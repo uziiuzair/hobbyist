@@ -19,6 +19,7 @@ import { issueToken, readTokens, revokeToken, tokenLookupKey, verifyToken } from
 import {
   createApp,
   createStudioApp,
+  FRONT_DOOR_HEADER,
   hashPassword,
   hasOperatorCredential,
   LoginThrottle,
@@ -211,8 +212,12 @@ test('SessionStore rejects tokens it never issued, including garbage and empty i
 
 // --- HTTP: login / session / logout, and the gate on other routes --------
 
-async function withStudioServer(ctx: DaemonContext, fn: (baseUrl: string) => Promise<void>): Promise<void> {
-  const app = createStudioApp(ctx, createApp(ctx))
+async function withStudioServer(
+  ctx: DaemonContext,
+  fn: (baseUrl: string) => Promise<void>,
+  opts: { frontDoorSecret?: string } = {}
+): Promise<void> {
+  const app = createStudioApp(ctx, createApp(ctx), opts)
   const server = createServer(app)
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
   const address = server.address() as AddressInfo
@@ -430,7 +435,7 @@ test('POST /studio/login with the right password succeeds and sets a session coo
     })
     assert.equal(res.status, 200)
     const setCookie = res.headers.get('set-cookie') as string
-    assert.match(setCookie, /^hobby_studio_session=/)
+    assert.match(setCookie, /^__Host-hobby_studio_session=/)
     assert.match(setCookie, /HttpOnly/)
     assert.match(setCookie, /Secure/)
     assert.match(setCookie, /SameSite=Strict/)
@@ -726,6 +731,242 @@ test('a client rotating its own X-Forwarded-For value still gets throttled', asy
   })
 })
 
+// --- cross-origin requests --------------------------------------------------
+
+// node:http rather than fetch, so Origin, Sec-Fetch-Site and a text/plain
+// content type reach the wire exactly as a browser would send them.
+function post(
+  baseUrl: string,
+  path: string,
+  opts: { body: string; headers?: Record<string, string>; cookie?: string }
+): Promise<{ status: number; body: unknown }> {
+  const url = new URL(baseUrl)
+  return new Promise((resolve, reject) => {
+    const headers: Record<string, string> = { 'content-length': String(Buffer.byteLength(opts.body)), ...opts.headers }
+    if (opts.cookie !== undefined) headers['cookie'] = opts.cookie
+    const req = httpRequest({ hostname: url.hostname, port: url.port, method: 'POST', path, headers }, (res) => {
+      const chunks: Buffer[] = []
+      res.on('data', (chunk: Buffer) => chunks.push(chunk))
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8')
+        resolve({ status: res.statusCode ?? 0, body: text.length > 0 ? safeJsonParse(text) : undefined })
+      })
+      res.on('error', reject)
+    })
+    req.on('error', reject)
+    req.end(opts.body)
+  })
+}
+
+async function loggedIn(baseUrl: string): Promise<string> {
+  const res = await call(baseUrl, 'POST', '/studio/login', { body: { password: 'correct horse battery staple' } })
+  assert.equal(res.status, 200)
+  return cookieFrom(res)
+}
+
+test('a text/plain body is refused on the studio listener, so a no-cors form post cannot create a project', async () => {
+  const ctx = buildContext()
+  await setOperatorPassword(ctx.paths, 'correct horse battery staple')
+
+  await withStudioServer(ctx, async (baseUrl) => {
+    const cookie = await loggedIn(baseUrl)
+    const res = await post(baseUrl, '/v1/projects', {
+      body: JSON.stringify({ name: 'csrfplain' }),
+      headers: { 'content-type': 'text/plain' },
+      cookie,
+    })
+    assert.equal(res.status, 415)
+    assert.equal(ctx.store.getProjectByName('csrfplain'), null)
+  })
+})
+
+test('a state-changing request from another origin is refused even with a valid session', async () => {
+  const ctx = buildContext()
+  await setOperatorPassword(ctx.paths, 'correct horse battery staple')
+
+  await withStudioServer(ctx, async (baseUrl) => {
+    const cookie = await loggedIn(baseUrl)
+    // Same site, different origin: another port on the same host. SameSite
+    // lets the cookie through, so the origin check is what has to stop it.
+    const attempts: Record<string, string>[] = [
+      { origin: 'http://127.0.0.1:1' },
+      { origin: 'http://evil.localhost:3000' },
+      { origin: 'null' },
+      { 'sec-fetch-site': 'same-site' },
+      { 'sec-fetch-site': 'cross-site' },
+    ]
+    for (const headers of attempts) {
+      const res = await post(baseUrl, '/v1/projects', {
+        body: JSON.stringify({ name: 'csrforigin' }),
+        headers: { 'content-type': 'application/json', ...headers },
+        cookie,
+      })
+      assert.equal(res.status, 403, JSON.stringify(headers))
+    }
+    assert.equal(ctx.store.getProjectByName('csrforigin'), null)
+  })
+})
+
+test('the same request from Studio\'s own origin goes through', async () => {
+  const ctx = buildContext()
+  await setOperatorPassword(ctx.paths, 'correct horse battery staple')
+
+  await withStudioServer(ctx, async (baseUrl) => {
+    const cookie = await loggedIn(baseUrl)
+    const res = await post(baseUrl, '/v1/projects', {
+      body: JSON.stringify({ name: 'sameorigin' }),
+      headers: { 'content-type': 'application/json; charset=utf-8', origin: baseUrl, 'sec-fetch-site': 'same-origin' },
+      cookie,
+    })
+    assert.equal(res.status, 201)
+  })
+})
+
+test('login itself refuses a cross-origin request', async () => {
+  const ctx = buildContext()
+  await setOperatorPassword(ctx.paths, 'correct horse battery staple')
+
+  await withStudioServer(ctx, async (baseUrl) => {
+    const res = await post(baseUrl, '/studio/login', {
+      body: JSON.stringify({ password: 'correct horse battery staple' }),
+      headers: { 'content-type': 'application/json', origin: 'http://127.0.0.1:1' },
+    })
+    assert.equal(res.status, 403)
+  })
+})
+
+// --- the login throttle under concurrency and forged headers -----------------
+
+test('parallel wrong logins from one source are throttled, not all verified', async () => {
+  const ctx = buildContext()
+  await setOperatorPassword(ctx.paths, 'correct horse battery staple')
+
+  await withStudioServer(ctx, async (baseUrl) => {
+    const results = await Promise.all(
+      Array.from({ length: 12 }, () => call(baseUrl, 'POST', '/studio/login', { body: { password: 'wrong' } }))
+    )
+    const throttled = results.filter((res) => /too many attempts/.test(JSON.stringify(res.body)))
+    assert.ok(throttled.length >= 11, `expected at least 11 of 12 throttled, got ${throttled.length}`)
+  })
+})
+
+// A DNS rebinding page reaches this listener with its own hostname in Host
+// (and a matching Origin, so the cross-origin check passes). It must not get
+// as far as a login attempt.
+function rawStatus(baseUrl: string, method: string, path: string, headers: Record<string, string>, body?: string): Promise<number> {
+  const url = new URL(baseUrl)
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({ host: url.hostname, port: url.port, method, path, headers }, (res) => {
+      res.resume()
+      res.on('end', () => resolve(res.statusCode ?? 0))
+    })
+    req.on('error', reject)
+    req.end(body)
+  })
+}
+
+test('a request under a hostname this box is not reached by is refused before any route runs', async () => {
+  const ctx = buildContext()
+  await setOperatorPassword(ctx.paths, 'correct horse battery staple')
+
+  await withStudioServer(ctx, async (baseUrl) => {
+    const port = new URL(baseUrl).port
+    const login = JSON.stringify({ password: 'correct horse battery staple' })
+    const rebound = { host: `evil.example:${port}`, origin: `http://evil.example:${port}`, 'content-type': 'application/json' }
+
+    // The right password, under the wrong name: refused, not signed in.
+    assert.equal(await rawStatus(baseUrl, 'POST', '/studio/login', rebound, login), 421)
+    assert.equal(await rawStatus(baseUrl, 'GET', '/v1/health', { host: 'evil.example' }), 421)
+    assert.equal(await rawStatus(baseUrl, 'GET', '/', { host: 'evil.example' }), 421)
+
+    // And it spent no throttle slot: a real login straight after still works.
+    assert.equal((await call(baseUrl, 'POST', '/studio/login', { body: { password: 'correct horse battery staple' } })).status, 200)
+
+    for (const host of [`localhost:${port}`, `127.0.0.1:${port}`, `[::1]:${port}`]) {
+      assert.equal(await rawStatus(baseUrl, 'GET', '/v1/health', { host }), 200, host)
+    }
+  })
+})
+
+test('the studio host, the tailnet name and HOBBY_STUDIO_HOSTS entries are answered', async () => {
+  const ctx = buildContext()
+  ctx.config.caddyStudioHost = 'studio.example.com'
+  ctx.config.studioHosts = ['hobby.internal']
+  ctx.detectTailnet = async () => 'box.tail1234.ts.net'
+
+  await withStudioServer(ctx, async (baseUrl) => {
+    for (const host of ['studio.example.com', 'Hobby.Internal:8443', 'box.tail1234.ts.net']) {
+      assert.equal(await rawStatus(baseUrl, 'GET', '/v1/health', { host }), 200, host)
+    }
+    assert.equal(await rawStatus(baseUrl, 'GET', '/v1/health', { host: 'studio.example.com.evil.example' }), 421)
+  })
+})
+
+test('X-Forwarded-For is ignored unless the request came through the managed Caddy', async () => {
+  const ctx = buildContext()
+  await setOperatorPassword(ctx.paths, 'correct horse battery staple')
+
+  await withStudioServer(ctx, async (baseUrl) => {
+    const first = await call(baseUrl, 'POST', '/studio/login', { body: { password: 'wrong' } })
+    assert.equal(first.status, 401)
+    // The loopback address is now backing off. A forged XFF with no front
+    // door secret must land on the same key and be refused unverified.
+    const forged = await call(baseUrl, 'POST', '/studio/login', {
+      body: { password: 'correct horse battery staple' },
+      headers: { 'x-forwarded-for': '10.9.0.1' },
+    })
+    // 429, not 401: a throttled attempt is too_many_attempts (issue #117).
+    assert.equal(forged.status, 429)
+    assert.match(JSON.stringify(forged.body), /too many attempts/)
+  })
+})
+
+test('X-Forwarded-For is honoured when the front door secret is present', async () => {
+  const ctx = buildContext()
+  await setOperatorPassword(ctx.paths, 'correct horse battery staple')
+  const secret = 'front-door-secret-for-tests'
+
+  await withStudioServer(
+    ctx,
+    async (baseUrl) => {
+      const viaCaddy = (xff: string, password: string) =>
+        call(baseUrl, 'POST', '/studio/login', {
+          body: { password },
+          headers: { 'x-forwarded-for': xff, [FRONT_DOOR_HEADER]: secret },
+        })
+      assert.equal((await viaCaddy('203.0.113.1', 'wrong')).status, 401)
+      // A different real client behind Caddy has its own key.
+      assert.equal((await viaCaddy('203.0.113.2', 'correct horse battery staple')).status, 200)
+      // A wrong secret is treated as no secret at all.
+      const wrongSecret = await call(baseUrl, 'POST', '/studio/login', {
+        body: { password: 'wrong' },
+        headers: { 'x-forwarded-for': '203.0.113.3', [FRONT_DOOR_HEADER]: 'nope' },
+      })
+      assert.equal(wrongSecret.status, 401)
+    },
+    { frontDoorSecret: secret }
+  )
+})
+
+// --- password rotation ends sessions -----------------------------------------
+
+test('changing the operator password ends every existing session', async () => {
+  const ctx = buildContext()
+  await setOperatorPassword(ctx.paths, 'correct horse battery staple')
+
+  await withStudioServer(ctx, async (baseUrl) => {
+    const cookie = await loggedIn(baseUrl)
+    assert.equal((await call(baseUrl, 'GET', '/v1/projects', { cookie })).status, 200)
+
+    // hobby studio passwd runs in another process and only rewrites the file.
+    await setOperatorPassword(ctx.paths, 'a brand new password')
+
+    assert.equal((await call(baseUrl, 'GET', '/v1/projects', { cookie })).status, 401)
+    const session = await call(baseUrl, 'GET', '/studio/session', { cookie })
+    assert.deepEqual(session.body, { authenticated: false })
+  })
+})
+
 // Sanity check that readOperatorCredential does not throw when paths.home
 // exists but the file has never been written, matching setOperatorPassword's
 // own fresh-install precondition above.
@@ -792,6 +1033,9 @@ test('repeated bogus bearer tokens from one source are throttled like failed log
   const ctx = buildContext()
   await setOperatorPassword(ctx.paths, 'correct horse battery staple')
 
+  // Only a request that came through the managed Caddy may name its client
+  // in X-Forwarded-For, so the "different address" below carries the secret.
+  const secret = 'front-door-secret-for-tests'
   await withStudioServer(ctx, async (baseUrl) => {
     let throttled: JsonResponse | null = null
     for (let i = 0; i < 6; i += 1) {
@@ -811,10 +1055,10 @@ test('repeated bogus bearer tokens from one source are throttled like failed log
     // The window is per source address: a different address is unaffected,
     // and a session cookie never consults the throttle at all.
     const other = await call(baseUrl, 'GET', '/v1/projects', {
-      headers: { authorization: `Bearer hob_${'c'.repeat(43)}`, 'x-forwarded-for': '198.51.100.7' },
+      headers: { authorization: `Bearer hob_${'c'.repeat(43)}`, 'x-forwarded-for': '198.51.100.7', [FRONT_DOOR_HEADER]: secret },
     })
     assert.equal(other.status, 401)
-  })
+  }, { frontDoorSecret: secret })
 })
 
 test('a valid bearer token clears its source\'s backoff window', async () => {

@@ -15,7 +15,14 @@ import type { BuildSpec, ComputeRuntime, ContainerId, ContainerSpec, ContainerSt
 // `stdin`, when given, is piped to the child: `docker build -` reads its
 // build context from it (the streamed build below). Only that caller passes
 // one; every other call leaves stdin closed exactly as before.
-export type ExecFn = (cmd: string, args: string[], opts?: { stdin?: Readable }) => Promise<{ stdout: string; stderr: string }>
+// `env` is added to the child's own environment (never replacing it), for the
+// one caller that hands docker a container's variables by name: see
+// buildCreateArgs.
+export type ExecFn = (
+  cmd: string,
+  args: string[],
+  opts?: { stdin?: Readable; env?: Record<string, string> }
+) => Promise<{ stdout: string; stderr: string }>
 
 // The streaming counterpart of ExecFn, used only by execStream below. A
 // separate seam because ExecFn's contract is "run to completion and hand me
@@ -62,12 +69,17 @@ interface ExecError {
   message?: string
 }
 
-function defaultExec(cmd: string, args: string[], opts?: { stdin?: Readable }): Promise<{ stdout: string; stderr: string }> {
+function defaultExec(
+  cmd: string,
+  args: string[],
+  opts?: { stdin?: Readable; env?: Record<string, string> }
+): Promise<{ stdout: string; stderr: string }> {
   if (opts?.stdin !== undefined) {
     return execWithStdin(cmd, args, opts.stdin)
   }
   return new Promise((resolve, reject) => {
-    execFile(cmd, args, { maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
+    const env = opts?.env === undefined ? undefined : { ...process.env, ...opts.env }
+    execFile(cmd, args, { maxBuffer: 16 * 1024 * 1024, ...(env === undefined ? {} : { env }) }, (error, stdout, stderr) => {
       if (error) {
         const withOutput = error as NodeJS.ErrnoException & { stdout?: string; stderr?: string }
         withOutput.stdout = stdout
@@ -200,10 +212,32 @@ async function inspectContainer(exec: ExecFn, name: string): Promise<ContainerSt
   }
 }
 
-function buildCreateArgs(spec: ContainerSpec): string[] {
+// Variables the docker client reads for itself, or that decide which binary
+// `docker` even is. Handing one of these to the client's own environment
+// would change what the client does (DOCKER_HOST points it at another
+// daemon), so a container variable with one of these names stays on argv.
+function clientReadsVariable(key: string): boolean {
+  return key === 'PATH' || key === 'HOME' || key.startsWith('DOCKER_')
+}
+
+// A container's variables are passed by NAME (`-e KEY`), with the value in
+// the docker client's own environment, not as `-e KEY=VALUE`. argv is
+// readable by every local user through `ps` and /proc/<pid>/cmdline for as
+// long as the client runs, and these values are the Postgres superuser
+// password and an app's secrets; a process's environment is readable only by
+// its owner and root. `-e KEY` with no `=` makes the client copy the value
+// from its environment, which also keeps a value with a newline in it
+// intact, which --env-file would not.
+function buildCreateArgs(spec: ContainerSpec): { args: string[]; env: Record<string, string> } {
   const args = ['create', '--name', spec.name]
+  const env: Record<string, string> = {}
   for (const [key, value] of Object.entries(spec.env)) {
-    args.push('-e', `${key}=${value}`)
+    if (clientReadsVariable(key)) {
+      args.push('-e', `${key}=${value}`)
+    } else {
+      args.push('-e', key)
+      env[key] = value
+    }
   }
   for (const port of spec.ports) {
     // Always with an explicit bind address. `-p 15432:5432` (no address) is
@@ -234,7 +268,7 @@ function buildCreateArgs(spec: ContainerSpec): string[] {
   // After the image, as `docker create IMAGE [COMMAND] [ARG...]` reads it.
   // Every element is its own argv entry, never a shell string.
   args.push(...(spec.command ?? []))
-  return args
+  return { args, env }
 }
 
 // Merges the two output streams of `docker logs --timestamps` into one text
@@ -285,9 +319,9 @@ export function mergeTimestampedLogs(stdout: string, stderr: string): string {
 }
 
 export function createDockerRuntime(exec: ExecFn = defaultExec, spawnFn: SpawnFn = defaultSpawn): ComputeRuntime {
-  async function run(args: string[]): Promise<{ stdout: string; stderr: string }> {
+  async function run(args: string[], env?: Record<string, string>): Promise<{ stdout: string; stderr: string }> {
     try {
-      return await exec('docker', args)
+      return await (env === undefined || Object.keys(env).length === 0 ? exec('docker', args) : exec('docker', args, { env }))
     } catch (err) {
       throw toRuntimeUnavailable(`docker ${args[0] ?? ''}`, err)
     }
@@ -314,7 +348,8 @@ export function createDockerRuntime(exec: ExecFn = defaultExec, spawnFn: SpawnFn
       // error after: a failed pull used to arrive as the whole pull log in
       // the hint.
       await ensureImage(exec, spec.image)
-      await run(buildCreateArgs(spec))
+      const create = buildCreateArgs(spec)
+      await run(create.args, create.env)
       return spec.name
     },
 
