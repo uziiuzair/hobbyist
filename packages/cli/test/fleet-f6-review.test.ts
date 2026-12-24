@@ -696,3 +696,46 @@ test('M7: a leave deletes only the Headscale nodes that were the node\'s when it
   })
 })
 
+// --- M9 ---------------------------------------------------------------------------
+
+test('M9: a node asks its voters for the fleet document at the same time, and still keeps the newest', async () => {
+  await withFleet(async (f) => {
+    const a = await join_(f, 'box-a', '100.64.0.2')
+    const b = await join_(f, 'box-b', '100.64.0.3')
+    const c = await join_(f, 'box-c', '100.64.0.4')
+    f.fake.state.relayed.add(c.ip)
+    await promoteVoters(f.ctx)
+    await reconcileIndex(c.ctx)
+    // box-c misses a new document.
+    c.down = true
+    const newer = await updateFleetDocument(f.fake.system, f.ctx.paths, AUTHORITY_IP, fleetIdOf(f.ctx), () => true)
+    c.down = false
+    // Every voter's read is held until all three have been asked: asked one
+    // after another, the first would wait for ever.
+    const open = c.fake.system.openIndex
+    let asked = 0
+    let waited = false
+    let release: () => void = () => {}
+    const all = new Promise<void>((resolve) => (release = resolve))
+    c.fake.system.openIndex = (conn) => {
+      const admin = open(conn)
+      return {
+        ...admin,
+        readPrefix: async (prefix) => {
+          if (++asked === 3) release()
+          await Promise.race([all, new Promise<void>((resolve) => setTimeout(() => ((waited = true), resolve()), 1_000))])
+          return admin.readPrefix(prefix)
+        },
+      }
+    }
+    const self = await fleetSelf(c.ctx)
+    assert.ok(self)
+    assert.ok((await refreshDocumentFromVoters(c.ctx, self)) >= 1)
+    assert.equal(asked, 3)
+    assert.equal(waited, false, 'the voters were asked one after another')
+    const held = await readLocalFleetDocument(fleetLayout(c.ctx.paths.fleetDir).document, { fleetCa: fleetCaPem(f.ctx), fleetId: fleetIdOf(f.ctx) })
+    assert.equal(held?.jwt, newer.jwt)
+    void a
+    void b
+  })
+})

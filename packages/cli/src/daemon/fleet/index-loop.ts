@@ -146,26 +146,38 @@ async function runReconcile(ctx: DaemonContext, apply: boolean): Promise<Reconci
 // has since been demoted or removed could be answered by that one box for
 // as long as chance allowed, and what it serves is whatever that box likes:
 // its etcd server certificate is still good, since no client of etcd reads
-// a revocation list. Asked one at a time, any voter that is still one hands
+// a revocation list. Asked each on its own connection, any voter that is still one hands
 // over the newer document, and this node stops dialling the other. A box
 // that answers with an old document or none changes nothing: only a newer
 // one signed by the fleet CA is kept.
 export async function refreshDocumentFromVoters(ctx: DaemonContext, self: FleetSelf): Promise<number> {
   if (self.nodeId === AUTHORITY_NODE_ID) return 0
   const system = ctx.fleetSystem ?? defaultFleetSystem()
+  // Asked at the same time, each on its own connection, so five voters that
+  // are slow or down hold a pass for one deadline and not five (the F6
+  // review, M9).
+  const answers = await Promise.all(
+    voterIps(self.document).map(async (ip) => {
+      const admin = system.openIndex(nodeIndexConnection(self.layout, self.fleetCa, [ip]))
+      try {
+        // A range read, which is what a node's etcd role allows.
+        return (await admin.readPrefix(FLEET_DOCUMENT_KEY)).entries.find((e) => e.key === FLEET_DOCUMENT_KEY)?.value
+      } catch {
+        // That voter is down, or is no voter: the others are asked all the same.
+        return undefined
+      } finally {
+        admin.close()
+      }
+    })
+  )
+  // Kept one after another: each is weighed against the newest held so far.
   let kept = 0
-  for (const ip of voterIps(self.document)) {
-    const admin = system.openIndex(nodeIndexConnection(self.layout, self.fleetCa, [ip]))
+  for (const jwt of answers) {
+    if (jwt === undefined) continue
     try {
-      // A range read, which is what a node's etcd role allows.
-      const jwt = (await admin.readPrefix(FLEET_DOCUMENT_KEY)).entries.find((e) => e.key === FLEET_DOCUMENT_KEY)?.value
-      if (jwt === undefined) continue
-      const verdict = await keepFleetDocument(self.layout.document, jwt, { fleetCa: self.fleetCa, fleetId: self.fleetId })
-      if (verdict.accepted) kept++
+      if ((await keepFleetDocument(self.layout.document, jwt, { fleetCa: self.fleetCa, fleetId: self.fleetId })).accepted) kept++
     } catch {
-      // That voter is down, or is no voter: the others are asked all the same.
-    } finally {
-      admin.close()
+      // Not a document of this fleet's CA: as if that voter had not answered.
     }
   }
   return kept
