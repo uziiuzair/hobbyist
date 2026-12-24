@@ -165,6 +165,13 @@ jobs:
             || { echo "FAIL: no checkout was created."; exit 1; }
           echo "ok: the whole script ran under a terminal"
 
+      # What a second run of the installer does depends on what the first one
+      # left behind: a box following main stays on main, a box on a release
+      # moves to the newest one. A re-run once moved a main install back to
+      # the last tag, so every case is checked against a local repository.
+      - name: A second run keeps a branch install on its branch
+        run: scripts/test-web-install.sh
+
   site:
     name: site builds
     runs-on: ubuntu-latest
