@@ -99,6 +99,46 @@ test('ensureCreated issues docker create with the exact expected argv when absen
   assert.ok(!calls.some((call) => call.args.some((arg) => arg.includes('secret'))), 'no secret on any argv')
 })
 
+// The review of PR #232. The docker client is a Go program that honours the
+// proxy and certificate variables itself. With DOCKER_HOST set to a tcp
+// address, an app's own HTTPS_PROXY in the client's environment would send
+// `docker create` through the app's proxy.
+test('proxy and certificate variables the docker client honours stay on argv too', async () => {
+  let createArgs: string[] = []
+  let createEnv: Record<string, string> | undefined
+  const exec: ExecFn = async (_cmd, args, opts) => {
+    if (args[0] === 'inspect') {
+      throw notFoundError('Error: No such object: hobby-blog-primary')
+    }
+    if (args[0] === 'create') {
+      createArgs = args
+      createEnv = opts?.env
+    }
+    return { stdout: '[{}]\n', stderr: '' }
+  }
+  const mine = {
+    HTTP_PROXY: 'http://p:1',
+    HTTPS_PROXY: 'http://p:2',
+    NO_PROXY: 'internal',
+    ALL_PROXY: 'socks5://p:3',
+    http_proxy: 'http://p:4',
+    https_proxy: 'http://p:5',
+    no_proxy: 'internal',
+    all_proxy: 'socks5://p:6',
+    SSL_CERT_FILE: '/app/ca.pem',
+    SSL_CERT_DIR: '/app/certs',
+    GODEBUG: 'x509ignoreCN=0',
+  }
+
+  const runtime = createDockerRuntime(exec)
+  await runtime.ensureCreated({ ...sampleSpec(), env: { ...mine, API_KEY: 'k' } })
+
+  for (const [key, value] of Object.entries(mine)) {
+    assert.ok(createArgs.includes(`${key}=${value}`), `${key} is passed by value`)
+  }
+  assert.deepEqual(createEnv, { API_KEY: 'k' })
+})
+
 test('a container variable the docker client reads for itself stays on argv', async () => {
   let createArgs: string[] = []
   let createEnv: Record<string, string> | undefined
