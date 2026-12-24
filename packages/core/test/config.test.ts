@@ -199,3 +199,26 @@ test('assertSocketPathFits refuses a socket path over 103 bytes and names the fi
     }
   )
 })
+
+// A hobby.json is parsed with an unchecked cast, so a wrong
+// freezeStopAfterSeconds reached the hibernator as it was written: a string
+// made the threshold NaN, and zero or a negative number stopped every frozen
+// app on the first tick, with no error either way.
+for (const bad of ['3600', 0, -5, 1.5]) {
+  test(`a hobby.json with freezeStopAfterSeconds ${JSON.stringify(bad)} is refused by name`, () => {
+    const fileCwd = mkdtempSync(join(tmpdir(), 'hobby-config-'))
+    writeFileSync(join(fileCwd, 'hobby.json'), JSON.stringify({ freezeStopAfterSeconds: bad }))
+    assert.throws(
+      () => resolveConfig({ env: {}, cwd: fileCwd }),
+      (err: unknown) => err instanceof HobbyError && err.code === 'usage' && err.message.includes('freezeStopAfterSeconds')
+    )
+  })
+}
+
+test('a hobby.json with freezeStopAfterSeconds as a whole number of seconds, or null for never, is kept', () => {
+  const fileCwd = mkdtempSync(join(tmpdir(), 'hobby-config-'))
+  writeFileSync(join(fileCwd, 'hobby.json'), JSON.stringify({ freezeStopAfterSeconds: 900 }))
+  assert.equal(resolveConfig({ env: {}, cwd: fileCwd }).freezeStopAfterSeconds, 900)
+  writeFileSync(join(fileCwd, 'hobby.json'), JSON.stringify({ freezeStopAfterSeconds: null }))
+  assert.equal(resolveConfig({ env: {}, cwd: fileCwd }).freezeStopAfterSeconds, null)
+})

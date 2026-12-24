@@ -288,6 +288,20 @@ function sanitizeFileConfig(fileConfig: Partial<HobbyConfig>): Partial<HobbyConf
   if ('sleepMode' in sanitized && sanitized.sleepMode !== undefined) {
     sanitized = { ...sanitized, sleepMode: parseSleepMode('sleepMode in the config file', sanitized.sleepMode) }
   }
+  // Null means never. Anything else has to be a whole number of seconds, one
+  // or more, as HOBBY_FREEZE_STOP_AFTER_SECONDS has to be. A string made the
+  // hibernator's threshold NaN, and zero or less stopped every frozen app on
+  // the first tick, both without a word.
+  if ('freezeStopAfterSeconds' in sanitized && sanitized.freezeStopAfterSeconds !== undefined && sanitized.freezeStopAfterSeconds !== null) {
+    const raw: unknown = sanitized.freezeStopAfterSeconds
+    if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 1) {
+      throw new HobbyError(
+        'usage',
+        `freezeStopAfterSeconds in the config file must be a whole number of seconds, 1 or more, or null, got ${JSON.stringify(raw)}`,
+        'give it a number such as 3600, or null to never stop an app that is asleep'
+      )
+    }
+  }
   if ('caddyEnabled' in sanitized) {
     const raw: unknown = sanitized.caddyEnabled
     sanitized = { ...sanitized, caddyEnabled: raw === true }

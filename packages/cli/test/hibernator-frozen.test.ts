@@ -10,7 +10,8 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { createFakeRuntime, resolvePaths, type AppConfig, type HobbyConfig } from '@hobby.sh/core'
 import { createDaemonContext, stopLongFrozen, type AsleepEntry } from '../src/index.js'
-import { holdProjectAsleep } from '../src/daemon/context.js'
+import { getOrCreateWake, holdProjectAsleep, isResourceWakeHeld } from '../src/daemon/context.js'
+import { stopForRelease } from '../src/daemon/routes.js'
 
 function testConfig(overrides: Partial<HobbyConfig> = {}): HobbyConfig {
   return {
@@ -182,4 +183,119 @@ test('a kind with no deepSleep is never touched: a sleeping postgres is not stop
 
   assert.equal(asleep.has(pg.id), false)
   assert.equal(stops(), 1, 'the app only')
+})
+
+// The review of PR #232, finding 4. The entry used to be kept for as long as
+// every tick saw the app asleep, so an app that woke and went back to sleep
+// between two ticks kept the finished entry of its earlier sleep and was
+// never stopped again.
+test('an app that woke and slept again between two ticks gets a new hour, and is stopped at the end of it', async () => {
+  const { ctx, runtime, id, stops } = await setup()
+  const asleep = new Map<string, AsleepEntry>()
+  await stopLongFrozen(ctx, 0, asleep)
+  await stopLongFrozen(ctx, HOUR_MS, asleep)
+  assert.equal(stops(), 1)
+
+  // A wake and a second sleep, with no tick in between to see it awake.
+  await runtime.start(NAME)
+  ctx.store.touchResource(id, new Date(HOUR_MS + 1000))
+  await runtime.freeze(NAME)
+
+  await stopLongFrozen(ctx, HOUR_MS + 2000, asleep)
+  assert.equal(stops(), 1, 'the new sleep has only just begun')
+  assert.equal((await runtime.inspect(NAME)).paused, true)
+
+  await stopLongFrozen(ctx, 2 * HOUR_MS + 2000, asleep)
+  assert.equal(stops(), 2, 'an hour into the second sleep')
+  assert.equal((await runtime.inspect(NAME)).paused, false)
+})
+
+// Finding 5. A wake that arrives while the container is being stopped has to
+// wait for the stop, as it waits for a worker swap, and then start cold.
+test('wakes of an app are held while its long sleep stops it, and let go afterwards', async () => {
+  const { ctx, runtime, id } = await setup()
+  const asleep = new Map<string, AsleepEntry>()
+  await stopLongFrozen(ctx, 0, asleep)
+  const realStop = runtime.stop.bind(runtime)
+  let heldDuringStop: boolean | null = null
+  runtime.stop = async (name, opts) => {
+    heldDuringStop = isResourceWakeHeld(ctx, id)
+    return realStop(name, opts)
+  }
+
+  await stopLongFrozen(ctx, HOUR_MS, asleep)
+
+  assert.equal(heldDuringStop, true)
+  assert.equal(isResourceWakeHeld(ctx, id), false)
+})
+
+test('an app whose wakes are already held by another operation is left for the next tick', async () => {
+  const { ctx, id, stops } = await setup()
+  const asleep = new Map<string, AsleepEntry>()
+  await stopLongFrozen(ctx, 0, asleep)
+  const release = ctx.holdResourceWakes?.(id, 'a test operation')
+
+  await stopLongFrozen(ctx, HOUR_MS, asleep)
+  assert.equal(stops(), 0)
+
+  release?.()
+  await stopLongFrozen(ctx, HOUR_MS + 1, asleep)
+  assert.equal(stops(), 1)
+})
+
+// Finding 3. A frozen container still holds its published port, so the
+// compose file a release hands over could not start its copy of the app.
+test('releasing a project stops an app that is asleep frozen, so its port is free', async () => {
+  const { ctx, runtime, project, id } = await setup()
+
+  const failures = await stopForRelease(ctx, ctx.store.listResources(project.id))
+
+  assert.deepEqual(failures, [])
+  const status = await runtime.inspect(NAME)
+  assert.equal(status.paused, false)
+  assert.equal(status.running, false)
+  assert.equal(ctx.store.getResource(id)?.state, 'sleeping')
+})
+
+// The same, end to end through the wake every request goes through. Before
+// the hold, this wake thawed a container that docker was already stopping.
+test('a request that arrives while the long sleep is stopping the app waits, then starts it cold', async () => {
+  const { ctx, runtime, id } = await setup()
+  Object.assign(ctx, { appProbeFactory: () => async () => true })
+  const asleep = new Map<string, AsleepEntry>()
+  await stopLongFrozen(ctx, 0, asleep)
+  const realStop = runtime.stop.bind(runtime)
+  let letStopFinish: () => void = () => {}
+  const stopMayFinish = new Promise<void>((resolve) => {
+    letStopFinish = resolve
+  })
+  let stopBegan: () => void = () => {}
+  const stopHasBegun = new Promise<void>((resolve) => {
+    stopBegan = resolve
+  })
+  runtime.stop = async (name, opts) => {
+    stopBegan()
+    await stopMayFinish
+    return realStop(name, opts)
+  }
+
+  const stopping = stopLongFrozen(ctx, HOUR_MS, asleep)
+  await stopHasBegun
+  let woke = false
+  const waking = getOrCreateWake(ctx)(id).then(() => {
+    woke = true
+  })
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  assert.equal(woke, false, 'the wake waits for the stop')
+  assert.deepEqual(runtime._freezes.filter((f) => f.op === 'thaw'), [], 'and thaws nothing meanwhile')
+
+  letStopFinish()
+  await stopping
+  await waking
+
+  assert.equal(ctx.store.getResource(id)?.state, 'running')
+  const status = await runtime.inspect(NAME)
+  assert.equal(status.running, true)
+  assert.equal(status.paused, false)
+  assert.deepEqual(runtime._freezes.filter((f) => f.op === 'thaw'), [], 'a cold start, not a thaw')
 })

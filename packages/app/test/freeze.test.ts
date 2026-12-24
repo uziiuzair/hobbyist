@@ -99,7 +99,11 @@ test('sleeping an app freezes its container by default, and the process is never
   assert.deepEqual(deps.runtime._freezes.map((f) => f.op), ['freeze'])
 })
 
-test('a freeze offers hobby\'s own image first for the reclaim, then the app\'s', async () => {
+// The reclaim runs its image privileged, with the host's cgroup tree mounted
+// (reclaimFrozen, packages/core/src/docker.ts). The app's image is somebody
+// else's code and has only ever run unprivileged, so it is never offered,
+// not even on a box with no database image to use instead.
+test('a freeze offers only hobby\'s own image for the reclaim, never the app\'s', async () => {
   const deps = buildDeps()
   const app = await makeApp(deps)
   await startApp(deps, fresh(deps, app))
@@ -107,7 +111,7 @@ test('a freeze offers hobby\'s own image first for the reclaim, then the app\'s'
 
   await stopApp(deps, fresh(deps, app))
 
-  assert.deepEqual(deps.runtime._freezes[0]?.reclaimImages, ['postgres:18-alpine', 'nginx:alpine'])
+  assert.deepEqual(deps.runtime._freezes[0]?.reclaimImages, ['postgres:18-alpine'])
 })
 
 test('waking a frozen app thaws it and starts nothing', async () => {
