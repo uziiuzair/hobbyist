@@ -10,7 +10,11 @@
 //                           so restorePeerCrl can put it back (F3 "Who can
 //                           vote": one voter at a time, rolled back if the
 //                           member refuses its peers with it)
-//   migrateAuthorityEtcd    an authority set up before F3: its etcd server
+//   migrateVoterEtcd        a data voter's etcd.env from before
+//                           auto-compaction: the two settings added, etcd
+//                           restarted (the review of 2026-12-24, S7)
+//   migrateAuthorityEtcd    an authority set up before F3, or before
+//                           auto-compaction: its etcd server
 //                           certificate reissued with the shared name
 //                           `hobby-etcd`, its etcd moved from etcd.conf.yml
 //                           to etcd.env with ETCD_PEER_CRL_FILE, and etcd
@@ -29,7 +33,7 @@ import { HobbyError, type Paths } from '@hobby.sh/core'
 import { certPaths, readAuthorityRecord, withAuthorityIndex, type AuthorityRecord } from './authority.js'
 import { caFiles, loadAuthorityCa, peerRevocationListPath, writeFileAtomic } from './ca-store.js'
 import { AUTHORITY_NODE_ID, ETCD_SERVER_NAME, certificateToPem, generateLeafKeys, issueCertificate, parseCertificate, privateKeyToPem, revocationListIsFrom } from './ca.js'
-import { fleetLayout, renderEtcdEnv, type FleetLayout } from './etcd-config.js'
+import { fleetLayout, renderEtcdEnv, withAutoCompaction, type FleetLayout } from './etcd-config.js'
 import type { FleetSystem } from './system.js'
 
 // Whether an installed etcd service reads etcd.env (F3) rather than
@@ -108,7 +112,10 @@ export async function migrateAuthorityEtcd(paths: Paths, system: FleetSystem): P
   const server = certPaths(layout, 'etcd-server')
   const needsName = existsSync(server.cert) && !namesSharedEtcdName(readFileSync(server.cert, 'utf8'))
   const needsEnv = !existsSync(layout.etcdEnv) || existsSync(layout.legacyEtcdConfig)
-  if (!needsName && !needsEnv) return { changed }
+  // An etcd.env from F3 or F4, before auto-compaction (the review of
+  // 2026-12-24, S7): the same file with the two settings added.
+  const compacted = needsEnv ? null : withAutoCompaction(readFileSync(layout.etcdEnv, 'utf8'))
+  if (!needsName && !needsEnv && compacted === null) return { changed }
   if (!serviceReadsEtcdEnv(await system.services.definition('etcd'))) {
     throw new HobbyError(
       'conflict',
@@ -129,6 +136,10 @@ export async function migrateAuthorityEtcd(paths: Paths, system: FleetSystem): P
     rmSync(layout.legacyEtcdConfig, { force: true })
     changed.push('etcd.env')
   }
+  if (compacted !== null) {
+    writeFileAtomic(layout.etcdEnv, compacted, 0o600)
+    changed.push('etcd.env (auto-compaction)')
+  }
   await system.services.restart('etcd')
   changed.push('etcd restarted')
   const started = Date.now()
@@ -145,4 +156,23 @@ export async function migrateAuthorityEtcd(paths: Paths, system: FleetSystem): P
     }
     await system.sleep(system.timing.pollMs)
   }
+}
+
+// The same move on a data voter, at its daemon's start: an etcd.env the
+// authority's start request wrote before auto-compaction gets the two
+// settings, and this box's etcd is restarted to read them. One voter at a
+// time in practice, since each box does it when its own daemon is next
+// started; the other voters hold the majority meanwhile. Nothing to do on a
+// box that is no voter (it has no etcd.env) or whose file has them.
+export async function migrateVoterEtcd(paths: Paths, system: FleetSystem): Promise<EtcdMigration> {
+  const layout = fleetLayout(paths.fleetDir)
+  const changed: string[] = []
+  if (!existsSync(layout.etcdEnv)) return { changed }
+  const compacted = withAutoCompaction(readFileSync(layout.etcdEnv, 'utf8'))
+  if (compacted === null) return { changed }
+  writeFileAtomic(layout.etcdEnv, compacted, 0o600)
+  changed.push('etcd.env (auto-compaction)')
+  await system.services.restart('etcd')
+  changed.push('etcd restarted')
+  return { changed }
 }

@@ -59,6 +59,19 @@ export interface IndexStatus {
   raftIndex: number
   raftAppliedIndex: number
   isLearner: boolean
+  // The backend file's size on the member that answered, which is what
+  // etcd holds against its quota, and how much of it is in use: the rest is
+  // what a defragmentation gives back.
+  dbSize: number
+  dbSizeInUse: number
+}
+
+// An alarm etcd has raised on one member. `NOSPACE`: the member's backend
+// reached its quota, and the whole cluster refuses puts until it is
+// disarmed. `CORRUPT`: the member's data failed etcd's own check.
+export interface IndexAlarm {
+  memberId: string
+  alarm: 'NOSPACE' | 'CORRUPT'
 }
 
 // One etcd member, as `member list` gives it. A learner that has not
@@ -148,6 +161,17 @@ export interface IndexAdmin {
   addLearner(peerUrl: string): Promise<string>
   promoteMember(id: string): Promise<void>
   removeMember(id: string): Promise<void>
+  // etcd's maintenance API, for the authority's care of the index's space
+  // (index-space.ts). Alarms raised on any member. Each of the other three
+  // needs root.
+  alarms(): Promise<IndexAlarm[]>
+  // Drops every revision but the current one, waiting until etcd has done
+  // it. The revision compacted to.
+  compactNow(): Promise<string>
+  // Defragments the member this connection dials: a connection to one
+  // member, since the call is per member and blocks that member meanwhile.
+  defragment(): Promise<void>
+  disarm(alarm: IndexAlarm): Promise<void>
   close(): void
 }
 
@@ -171,6 +195,10 @@ function unavailable(what: string, err: unknown): HobbyError {
 }
 
 const CALL_DEADLINE_MS = 5000
+// A compaction that waits for the backend, and a defragmentation, which
+// rewrites the whole file: milliseconds at the index's size, seconds at the
+// quota.
+const MAINTENANCE_DEADLINE_MS = 60_000
 
 export const openIndexAdmin: OpenIndexAdmin = (conn) => {
   const client = new Etcd3({
@@ -210,6 +238,8 @@ export const openIndexAdmin: OpenIndexAdmin = (conn) => {
           raftIndex: Number(status.raftIndex),
           raftAppliedIndex: Number(status.raftAppliedIndex),
           isLearner: status.isLearner === true,
+          dbSize: Number(status.dbSize),
+          dbSizeInUse: Number(status.dbSizeInUse ?? status.dbSize),
         }
       } catch (err) {
         throw unavailable('a status request', err)
@@ -403,6 +433,43 @@ export const openIndexAdmin: OpenIndexAdmin = (conn) => {
         await client.cluster.memberRemove({ ID: id }, deadline())
       } catch (err) {
         throw unavailable(`removing the member ${id}`, err)
+      }
+    },
+    async alarms() {
+      try {
+        const res = await client.maintenance.alarm({ action: 'Get', memberID: 0, alarm: 'None' }, deadline())
+        return res.alarms.flatMap((a): IndexAlarm[] => {
+          const alarm = String(a.alarm).toUpperCase()
+          return alarm === 'NOSPACE' || alarm === 'CORRUPT' ? [{ memberId: String(a.memberID), alarm }] : []
+        })
+      } catch (err) {
+        throw unavailable('a read of its alarms', err)
+      }
+    },
+    async compactNow() {
+      try {
+        const revision = String((await client.get(INDEX_PREFIX).options(deadline()).exec()).header.revision)
+        await client.kv.compact({ revision, physical: true }, { deadline: new Date(Date.now() + MAINTENANCE_DEADLINE_MS) }).catch((err: unknown) => {
+          // Compacted to here already, by etcd's own pass or an earlier try.
+          if (!/has been compacted/i.test(err instanceof Error ? err.message : String(err))) throw err
+        })
+        return revision
+      } catch (err) {
+        throw unavailable('a compaction', err)
+      }
+    },
+    async defragment() {
+      try {
+        await client.maintenance.defragment({ deadline: new Date(Date.now() + MAINTENANCE_DEADLINE_MS) })
+      } catch (err) {
+        throw unavailable('a defragmentation', err)
+      }
+    },
+    async disarm(alarm) {
+      try {
+        await client.maintenance.alarm({ action: 'Deactivate', memberID: alarm.memberId, alarm: alarm.alarm === 'NOSPACE' ? 'Nospace' : 'Corrupt' }, deadline())
+      } catch (err) {
+        throw unavailable(`disarming the ${alarm.alarm} alarm`, err)
       }
     },
     close() {

@@ -33,6 +33,19 @@ export const ELECTION_TIMEOUT_MS = 5000
 export const MAX_LEARNERS = 2
 // The size F0's footprint run used. The index holds pointers, never data.
 export const QUOTA_BACKEND_BYTES = 256 * 1024 * 1024
+// etcd's own auto-compaction (the review of 2026-12-24, S7). Without it
+// every write is a revision kept for ever, the backend only grows, and at
+// the quota etcd raises NOSPACE and refuses every put. By revision, not by
+// time: nothing in the fleet reads an old revision or watches from one
+// (every read is at the current revision, every compare is of a key's
+// current mod revision), so history is worth nothing, and a count bounds
+// what is kept whatever the write rate, where an hour of history is as big
+// as the hour was busy. etcd runs it every 5 minutes and keeps the newest
+// 1000 revisions, a few hundred kilobytes of pointers. It does not stop a
+// member that writes megabytes inside five minutes; the authority clears
+// that alarm itself (index-space.ts).
+export const AUTO_COMPACTION_MODE = 'revision'
+export const AUTO_COMPACTION_RETENTION = '1000'
 
 export interface EtcdMember {
   name: string
@@ -96,6 +109,8 @@ export function renderEtcdEnv(opts: EtcdConfigOptions): string {
     ['ETCD_ELECTION_TIMEOUT', String(ELECTION_TIMEOUT_MS)],
     ['ETCD_MAX_LEARNERS', String(MAX_LEARNERS)],
     ['ETCD_QUOTA_BACKEND_BYTES', String(QUOTA_BACKEND_BYTES)],
+    ['ETCD_AUTO_COMPACTION_MODE', AUTO_COMPACTION_MODE],
+    ['ETCD_AUTO_COMPACTION_RETENTION', AUTO_COMPACTION_RETENTION],
     ['ETCD_LOGGER', 'zap'],
     ['ETCD_LOG_LEVEL', 'info'],
     ['ETCD_LOG_OUTPUTS', 'stderr'],
@@ -128,6 +143,22 @@ export function parseEtcdEnv(text: string): Record<string, string> {
     if (m !== null) out[m[1] as string] = m[2] as string
   }
   return out
+}
+
+// An etcd.env written before auto-compaction was turned on, with the two
+// settings put in after the quota, or null when it has them already. Every
+// other line is kept as it is: a data voter's file names the cluster as it
+// was when the voter joined, which only its first start reads.
+export function withAutoCompaction(text: string): string | null {
+  const have = parseEtcdEnv(text)
+  if (have['ETCD_AUTO_COMPACTION_MODE'] === AUTO_COMPACTION_MODE && have['ETCD_AUTO_COMPACTION_RETENTION'] === AUTO_COMPACTION_RETENTION) return null
+  const lines = text.split('\n').filter((line) => !/^ETCD_AUTO_COMPACTION_(MODE|RETENTION)=/.test(line.trim()))
+  const added = [value('ETCD_AUTO_COMPACTION_MODE', AUTO_COMPACTION_MODE), value('ETCD_AUTO_COMPACTION_RETENTION', AUTO_COMPACTION_RETENTION)]
+  const quota = lines.findIndex((line) => line.startsWith('ETCD_QUOTA_BACKEND_BYTES='))
+  // After the quota, or before the file's last (empty) line.
+  const at = quota >= 0 ? quota + 1 : lines[lines.length - 1] === '' ? lines.length - 1 : lines.length
+  lines.splice(at, 0, ...added)
+  return lines.join('\n')
 }
 
 // Where this node's fleet files live under $HOBBY_HOME/fleet/.

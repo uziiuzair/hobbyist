@@ -3760,6 +3760,10 @@ export async function cmdFleetStatus(io: Io, paths: Paths, positionals: string[]
       ? `etcd has ${status.etcd.voters} voting member${status.etcd.voters === 1 ? '' : 's'}${status.etcd.learners > 0 ? ` and ${status.etcd.learners} learner${status.etcd.learners === 1 ? '' : 's'}` : ''}.`
       : `I could not reach etcd: ${status.etcd.error ?? 'no voter is listed'}.`
   )
+  for (const alarm of status.etcd.alarms ?? []) {
+    if (alarm.startsWith('NOSPACE')) io.err(`etcd has raised ${alarm}: the index is full and takes no writes. The authority compacts and defragments it every minute, and says in its log when it cannot.`)
+    else io.err(`etcd has raised ${alarm}: that member's data failed etcd's own check, and I leave it for you to look at.`)
+  }
   for (const m of status.members) {
     const health = m.health === null ? '' : m.health.ok ? `  healthy, ${m.health.ms} ms` : `  not answering: ${m.health.error ?? ''}`
     io.out(`  ${m.label.padEnd(16)} ${m.role.padEnd(9)} ${m.meshAddress.padEnd(16)} etcd ${m.etcd}${health}`)

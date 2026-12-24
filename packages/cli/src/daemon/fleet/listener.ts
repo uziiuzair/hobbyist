@@ -54,7 +54,8 @@ import { fleetLayout } from './etcd-config.js'
 import { SWEEP_EVERY_MS, claimJoin, confirmJoin, sweepMeshNodes } from './invites.js'
 import { renewAuthorityCertificates, RENEW_CHECK_EVERY_MS } from './renewal.js'
 import { defaultFleetSystem } from './system.js'
-import { migrateAuthorityEtcd } from './etcd-member.js'
+import { migrateAuthorityEtcd, migrateVoterEtcd } from './etcd-member.js'
+import { tendIndexSpace } from './index-space.js'
 import { isJoined, readJoinRecord } from './join.js'
 import { acceptPushedDocument, nodeMeshPaths, prepareVoter, rollbackNodePeerCrl, setNodePeerCrl, startVoter, stopVoter } from './voter-node.js'
 import { promoteVoters } from './voters.js'
@@ -548,6 +549,14 @@ export function startFleetListenerManager(ctx: DaemonContext, opts: { port?: num
     } catch (err) {
       console.error(`fleet: the index does not have the newest fleet document yet, and I try again in a minute: ${err instanceof Error ? err.message : String(err)}`)
     }
+    // S7: etcd's space, before anything is added to it.
+    try {
+      const space = await tendIndexSpace(ctx)
+      if (space.defragmented.length > 0) console.error(`fleet: compacted the index and defragmented ${space.defragmented.join(', ')}${space.disarmed.length > 0 ? `, and disarmed ${space.disarmed.join(', ')}` : ''}`)
+      if (space.held !== null) console.error(`fleet: the index needs its space tended (${space.alarms.join(', ') || 'a member is past half its quota'}) and I have not finished: ${space.held}`)
+    } catch (err) {
+      console.error(`fleet: I could not look at the index's space, and try again in a minute: ${err instanceof Error ? err.message : String(err)}`)
+    }
     if (opts.voterPass === false) return
     try {
       const pass = await promoteVoters(ctx)
@@ -685,6 +694,13 @@ export function startNodeListenerManager(ctx: DaemonContext, opts: { port?: numb
     const files = certPaths(layout, 'listener')
     if (!existsSync(files.cert) || !existsSync(files.key) || !existsSync(layout.document) || !existsSync(layout.nodeFleetCa)) {
       return { running: false, url: null, reason: 'the listener certificate, the fleet CA or the fleet document is missing' }
+    }
+    // A voter whose etcd.env is from before auto-compaction (S7).
+    try {
+      const moved = await migrateVoterEtcd(ctx.paths, ctx.fleetSystem ?? defaultFleetSystem())
+      if (moved.changed.length > 0) console.error(`fleet: turned on auto-compaction for this voter's etcd: ${moved.changed.join(', ')}`)
+    } catch (err) {
+      console.error(`fleet: ${err instanceof Error ? err.message : String(err)}`)
     }
     let cached: { stamp: string; document: VerifiedFleetDocument } | null = null
     const document = async (): Promise<VerifiedFleetDocument> => {

@@ -13,15 +13,20 @@ import { test } from 'node:test'
 import { HobbyError, openDatabase } from '@hobby.sh/core'
 import type { DaemonContext } from '../src/daemon/context.js'
 import { startDaemon } from '../src/daemon/server.js'
+import { migrateAuthorityEtcd, migrateVoterEtcd } from '../src/daemon/fleet/etcd-member.js'
+import { certPaths, writeFleetDocumentToIndex } from '../src/daemon/fleet/authority.js'
+import { tendIndexSpace } from '../src/daemon/fleet/index-space.js'
 import { createInvite } from '../src/daemon/fleet/invites.js'
+import { fleetStatus } from '../src/daemon/fleet/status.js'
+import { promoteVoters } from '../src/daemon/fleet/voters.js'
 import { joinFleet } from '../src/daemon/fleet/join.js'
 import { decryptWithIdentity, generateRecoveryKey, readRecoveryKeyFile } from '../src/daemon/fleet/recovery.js'
 import { identityToRecipient } from 'age-encryption'
 import { startFleetListenerManager } from '../src/daemon/fleet/listener.js'
 import { fakeFleet, type FakeFleet } from './fleet-fakes.js'
-import { authorityDocument, hobby, wireNode, withFleet, type Fleet } from './fleet-harness.js'
+import { authorityDocument, hobby, join_, wireNode, withFleet, type Fleet } from './fleet-harness.js'
 import { writeFileAtomic } from '../src/daemon/fleet/ca-store.js'
-import { fleetLayout } from '../src/daemon/fleet/etcd-config.js'
+import { fleetLayout, parseEtcdEnv, renderEtcdEnv } from '../src/daemon/fleet/etcd-config.js'
 import { buildContext, withSocketDaemon } from './identity-helpers.js'
 
 function socketCall(socketPath: string, method: string, path: string, body?: unknown): Promise<{ status: number; body: any }> {
@@ -267,5 +272,152 @@ test('S6: the recovery key file is whole before the daemon is asked to use it', 
     const res = await hobby(['fleet', 'init', '--name', 'acme', '--host', 'auth.acme.test', '--recovery-key-out', file, '--json'], env)
     assert.equal(res.code, 0, res.err.join('\n'))
     assert.equal(authorityRecordOf(ctx).recoveryRecipient, await identityToRecipient(readRecoveryKeyFile(atLastStep)))
+  })
+})
+
+// --- S7: etcd's history is compacted, and a full index is cleared ------------------------
+
+test('S7: every etcd.env turns on etcd\'s own auto-compaction, by revision', () => {
+  const env = parseEtcdEnv(
+    renderEtcdEnv({
+      name: 'authority',
+      meshIp: '100.64.0.1',
+      dataDir: '/d',
+      clusterState: 'new',
+      initialCluster: [{ name: 'authority', meshIp: '100.64.0.1' }],
+      clusterToken: 't',
+      serverCert: '/s.crt',
+      serverKey: '/s.key',
+      peerCert: '/p.crt',
+      peerKey: '/p.key',
+      fleetCa: '/ca.crt',
+      peerCa: '/pca.crt',
+      peerCrl: '/p.crl',
+    })
+  )
+  assert.equal(env['ETCD_AUTO_COMPACTION_MODE'], 'revision')
+  assert.equal(env['ETCD_AUTO_COMPACTION_RETENTION'], '1000')
+  assert.equal(env['ETCD_QUOTA_BACKEND_BYTES'], String(256 * 1024 * 1024))
+})
+
+const MIB = 1024 * 1024
+
+// A member's put loop took the index to its quota: etcd raised NOSPACE.
+function fillIndex(f: Fleet, live = 20 * 1024): void {
+  f.fake.state.etcd.space = { size: 256 * MIB, inUse: 255 * MIB, live }
+  f.fake.state.etcd.alarms = [{ memberId: f.fake.state.cluster.members[0]?.id ?? '100', alarm: 'NOSPACE' }]
+}
+
+test('S7: with NOSPACE raised the authority compacts, defragments each member in turn and disarms, and the index takes writes again', async () => {
+  await withFleet(async (f) => {
+    await join_(f, 'box-a', '100.64.0.2')
+    await join_(f, 'box-b', '100.64.0.3')
+    await promoteVoters(f.ctx)
+    fillIndex(f)
+    const before = await fleetStatus(f.ctx)
+    assert.deepEqual(before.etcd.alarms, ['NOSPACE on authority'])
+    const said = await hobby(['fleet', 'status'], f.env)
+    assert.match(said.err.join('\n'), /etcd has raised NOSPACE on authority: the index is full and takes no writes/)
+    // A write is refused, as etcd refuses it.
+    const jwt = (await authorityDocument(f.ctx)).jwt
+    await assert.rejects(writeFleetDocumentToIndex(f.fake.system, f.ctx.paths, '100.64.0.1', jwt), /database space exceeded/)
+
+    f.fake.events.length = 0
+    const result = await tendIndexSpace(f.ctx)
+    assert.deepEqual(result.alarms, ['NOSPACE on authority'])
+    assert.equal(result.compacted, true)
+    assert.deepEqual(result.defragmented.sort(), ['100.64.0.1', '100.64.0.2', '100.64.0.3'])
+    assert.deepEqual(result.disarmed, ['NOSPACE on authority'])
+    assert.equal(result.held, null)
+    // Compaction first, each member by itself on its own connection, the
+    // alarm last.
+    const did = f.fake.events.filter((e) => /^index\.(compactNow|defragment|disarm)/.test(e))
+    assert.equal(did[0], 'index.compactNow')
+    assert.deepEqual(did.slice(1, 4).sort(), ['index.defragment:https://100.64.0.1:2379', 'index.defragment:https://100.64.0.2:2379', 'index.defragment:https://100.64.0.3:2379'])
+    assert.match(did[4] ?? '', /^index\.disarm:NOSPACE:/)
+    assert.deepEqual((await fleetStatus(f.ctx)).etcd.alarms, [])
+    await writeFleetDocumentToIndex(f.fake.system, f.ctx.paths, '100.64.0.1', jwt)
+
+    // Nothing to do, nothing done.
+    f.fake.events.length = 0
+    const quiet = await tendIndexSpace(f.ctx)
+    assert.equal(quiet.compacted, false)
+    assert.deepEqual(f.fake.events.filter((e) => /^index\.(compactNow|defragment|disarm)/.test(e)), [])
+  })
+})
+
+test('S7: a file past half the quota is compacted and defragmented before etcd refuses anything', async () => {
+  await withFleet(async (f) => {
+    f.fake.state.etcd.space = { size: 130 * MIB, inUse: 129 * MIB, live: 20 * 1024 }
+    const result = await tendIndexSpace(f.ctx)
+    assert.equal(result.compacted, true)
+    assert.deepEqual(result.defragmented, ['100.64.0.1'])
+    assert.deepEqual(result.disarmed, [])
+    assert.equal(f.fake.state.etcd.space.size, 20 * 1024)
+  })
+})
+
+test('S7: nothing is defragmented during a voter change or while a member is silent, and an index full of live keys keeps its alarm', async () => {
+  await withFleet(async (f) => {
+    await join_(f, 'box-a', '100.64.0.2')
+    await join_(f, 'box-b', '100.64.0.3')
+    await promoteVoters(f.ctx)
+    const touched = (): string[] => f.fake.events.filter((e) => /^index\.(compactNow|defragment|disarm)/.test(e))
+
+    fillIndex(f)
+    const votersFile = fleetLayout(f.ctx.paths.fleetDir).voters
+    const state = JSON.parse(readFileSync(votersFile, 'utf8'))
+    writeFileSync(votersFile, JSON.stringify({ ...state, change: { kind: 'add', nodes: ['node-x'], stage: 'learners', startedAt: new Date().toISOString() } }))
+    f.fake.events.length = 0
+    assert.match((await tendIndexSpace(f.ctx)).held ?? '', /a voter change is under way/)
+    assert.deepEqual(touched(), [])
+    writeFileSync(votersFile, JSON.stringify(state))
+
+    // One voter's etcd is down.
+    const down = f.fake.state.cluster.members.find((m) => m.peerUrl.includes('100.64.0.3'))
+    assert.ok(down)
+    down.started = false
+    assert.match((await tendIndexSpace(f.ctx)).held ?? '', /not every member answers \(100\.64\.0\.3\)/)
+    assert.deepEqual(touched(), [])
+    down.started = true
+
+    // Full of live keys: compacting and defragmenting frees nothing.
+    fillIndex(f, 250 * MIB)
+    const full = await tendIndexSpace(f.ctx)
+    assert.equal(full.compacted, true)
+    assert.deepEqual(full.disarmed, [])
+    assert.match(full.held ?? '', /full of live keys, not history/)
+    assert.equal(f.fake.state.etcd.alarms.length, 1)
+  })
+})
+
+test('S7: an etcd.env from before auto-compaction is moved over at daemon start, on the authority and on a voter, and etcd restarted', async () => {
+  await withFleet(async (f) => {
+    const a = await join_(f, 'box-a', '100.64.0.2')
+    await join_(f, 'box-b', '100.64.0.3')
+    await promoteVoters(f.ctx)
+    for (const [ctx, fake, migrate] of [
+      [f.ctx, f.fake, migrateAuthorityEtcd],
+      [a.ctx, a.fake, migrateVoterEtcd],
+    ] as const) {
+      const file = fleetLayout(ctx.paths.fleetDir).etcdEnv
+      // As F3 and F4 wrote it.
+      const old = readFileSync(file, 'utf8').split('\n').filter((line) => !line.startsWith('ETCD_AUTO_COMPACTION_')).join('\n')
+      writeFileSync(file, old)
+      fake.events.length = 0
+      const moved = await migrate(ctx.paths, fake.system)
+      assert.deepEqual(moved.changed, ['etcd.env (auto-compaction)', 'etcd restarted'])
+      assert.ok(fake.events.includes('services.restart:etcd'))
+      const now = parseEtcdEnv(readFileSync(file, 'utf8'))
+      assert.equal(now['ETCD_AUTO_COMPACTION_MODE'], 'revision')
+      assert.equal(now['ETCD_AUTO_COMPACTION_RETENTION'], '1000')
+      // Every other setting is as it was, and the file is still 0600.
+      assert.deepEqual({ ...now, ETCD_AUTO_COMPACTION_MODE: undefined, ETCD_AUTO_COMPACTION_RETENTION: undefined }, { ...parseEtcdEnv(old), ETCD_AUTO_COMPACTION_MODE: undefined, ETCD_AUTO_COMPACTION_RETENTION: undefined })
+      assert.equal(fs.statSync(file).mode & 0o777, 0o600)
+      // A second start changes nothing and restarts nothing.
+      fake.events.length = 0
+      assert.deepEqual((await migrate(ctx.paths, fake.system)).changed, [])
+      assert.equal(fake.events.includes('services.restart:etcd'), false)
+    }
   })
 })

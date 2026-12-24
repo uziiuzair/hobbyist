@@ -20,6 +20,7 @@ import { readLocalFleetDocument, type FleetDocument } from './document.js'
 import { fleetLayout } from './etcd-config.js'
 import type { IndexConnection, IndexMember } from './index-client.js'
 import { readRecreated, type RecreatedName } from './index-loop.js'
+import { alarmText } from './index-space.js'
 import { fleetSelf, listingOf, nodeIndexConnection, readIndex, voterIps, withIndex, type FleetListing } from './index-node.js'
 import { planReconcile } from './index-view.js'
 import { isJoined, readJoinRecord, stampState, type StampState } from './join.js'
@@ -78,7 +79,10 @@ export interface FleetStatus {
   node: { id: string; label: string; meshIp: string } | null
   epoch: number | null
   members: MemberStatus[]
-  etcd: { reachable: boolean; error: string | null; clusterId: string | null; voters: number; learners: number }
+  // `alarms`: what etcd has raised, as `NOSPACE on <member>` (S7). While
+  // NOSPACE is one, the index takes no writes; the authority clears it. Null
+  // when this box could not ask.
+  etcd: { reachable: boolean; error: string | null; clusterId: string | null; voters: number; learners: number; alarms: string[] | null }
   // The authority only.
   voters: {
     held: string[]
@@ -208,7 +212,7 @@ export async function fleetStatus(ctx: DaemonContext, now: Date = new Date()): P
       node: null,
       epoch: null,
       members: [],
-      etcd: { reachable: false, error: null, clusterId: null, voters: 0, learners: 0 },
+      etcd: { reachable: false, error: null, clusterId: null, voters: 0, learners: 0, alarms: null },
       voters: null,
       certificates: [],
       index: null,
@@ -228,7 +232,7 @@ async function readFleetStatus(ctx: DaemonContext, now: Date): Promise<FleetStat
     node: null,
     epoch: null,
     members: [],
-    etcd: { reachable: false, error: null, clusterId: null, voters: 0, learners: 0 },
+    etcd: { reachable: false, error: null, clusterId: null, voters: 0, learners: 0, alarms: null },
     voters: null,
     certificates: [],
     index: null,
@@ -246,10 +250,13 @@ async function readFleetStatus(ctx: DaemonContext, now: Date): Promise<FleetStat
     let etcdMembers: IndexMember[] | null = null
     let error: string | null = null
     let clusterId: string | null = null
+    let alarms: string[] | null = null
     const admin = system.openIndex(authorityIndexConnection(paths, meshIp, 'root'))
     try {
       etcdMembers = await admin.memberList()
       clusterId = (await admin.status()).clusterId
+      const members = etcdMembers
+      alarms = (await admin.alarms()).map((a) => alarmText(a, members))
     } catch (err) {
       error = reason(err)
     } finally {
@@ -277,6 +284,7 @@ async function readFleetStatus(ctx: DaemonContext, now: Date): Promise<FleetStat
         clusterId,
         voters: etcdMembers?.filter((m) => !m.isLearner).length ?? 0,
         learners: etcdMembers?.filter((m) => m.isLearner).length ?? 0,
+        alarms,
       },
       voters: {
         held: state.held,
@@ -300,11 +308,18 @@ async function readFleetStatus(ctx: DaemonContext, now: Date): Promise<FleetStat
   let etcdMembers: IndexMember[] | null = null
   let error: string | null = null
   let clusterId: string | null = null
+  let alarms: string[] | null = null
   if (voters.length > 0) {
     const admin = system.openIndex(conn(voters))
     try {
       etcdMembers = await admin.memberList()
       clusterId = (await admin.status()).clusterId
+      const members = etcdMembers
+      // A node's own user may not be let read them: then it cannot say.
+      alarms = await admin.alarms().then(
+        (found) => found.map((a) => alarmText(a, members)),
+        () => null
+      )
     } catch (err) {
       error = reason(err)
     } finally {
@@ -333,6 +348,7 @@ async function readFleetStatus(ctx: DaemonContext, now: Date): Promise<FleetStat
       clusterId,
       voters: etcdMembers?.filter((m) => !m.isLearner).length ?? 0,
       learners: etcdMembers?.filter((m) => m.isLearner).length ?? 0,
+      alarms,
     },
     voters: null,
     certificates: certificatesOf(paths, ['node-client', 'listener', 'etcd-server', 'etcd-peer'], now),

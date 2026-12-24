@@ -12,7 +12,7 @@ import { HobbyError } from '@hobby.sh/core'
 import type { DnsProbe } from '../src/daemon/fleet/dns-check.js'
 import type { FleetSystem } from '../src/daemon/fleet/system.js'
 import type { FleetService } from '../src/daemon/fleet/services.js'
-import type { IndexConnection, IndexMember, IndexStatus } from '../src/daemon/fleet/index-client.js'
+import type { IndexAlarm, IndexConnection, IndexMember, IndexStatus } from '../src/daemon/fleet/index-client.js'
 import type { HeadscaleNode } from '../src/daemon/fleet/headscale.js'
 
 export const MESH_IP = '100.64.0.1'
@@ -73,10 +73,16 @@ export interface FakeEtcd {
   down: boolean
   // Runs before each index call, to make something happen in between.
   before: ((op: string, cn: string) => void | Promise<void>) | null
+  // Alarms raised (S7). While NOSPACE is one, every put is refused.
+  alarms: IndexAlarm[]
+  // Every member's backend file: its size, how much is in use, and how
+  // much of that is live keys. A compaction brings `inUse` down to `live`,
+  // a defragmentation `size` down to `inUse`.
+  space: { size: number; inUse: number; live: number }
 }
 
 export function fakeEtcd(): FakeEtcd {
-  return { users: [], roles: ['root'], authEnabled: false, kv: new Map(), meta: new Map(), revision: 1, leases: new Set(), nextLease: 1, cutOff: new Set(), down: false, before: null }
+  return { users: [], roles: ['root'], authEnabled: false, kv: new Map(), meta: new Map(), revision: 1, leases: new Set(), nextLease: 1, cutOff: new Set(), down: false, before: null, alarms: [], space: { size: 24 * 1024, inUse: 16 * 1024, live: 16 * 1024 } }
 }
 
 // A lease running out: etcd drops it with every key on it.
@@ -277,7 +283,11 @@ export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number |
         call(`index.${op}`)
         await etcd.before?.(op, cn)
         if (etcd.down || etcd.cutOff.has(state.meshIp)) throw new HobbyError('runtime_unavailable', 'etcd refused a call: 14 UNAVAILABLE: no connection established (fake)')
+        if (/^(putKey|transact|grantLease)/.test(op) && etcd.alarms.some((a) => a.alarm === 'NOSPACE')) {
+          throw new HobbyError('runtime_unavailable', 'etcd refused a write: etcdserver: mvcc: database space exceeded (fake)')
+        }
       }
+      const space = (): { dbSize: number; dbSizeInUse: number } => ({ dbSize: etcd.space.size, dbSizeInUse: etcd.space.inUse })
       const metaOf = (key: string): { value: string; create: number; mod: number; lease: string | null } | null => {
         const value = etcd.kv.get(key)
         if (value === undefined) {
@@ -312,13 +322,13 @@ export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number |
             if (!only.started) throw new Error('connect ECONNREFUSED (fake learner not started)')
             if (only.behind > 0) {
               only.behind--
-              return { version: '3.6.17', leader: '42', memberId: only.id, clusterId: '7', authEnabled: null, raftIndex: 2, raftAppliedIndex: 2, isLearner: true }
+              return { version: '3.6.17', leader: '42', memberId: only.id, clusterId: '7', authEnabled: null, raftIndex: 2, raftAppliedIndex: 2, isLearner: true, ...space() }
             }
-            return { version: '3.6.17', leader: '42', memberId: only.id, clusterId: '7', authEnabled: null, raftIndex: cluster.raftIndex, raftAppliedIndex: cluster.raftIndex, isLearner: true }
+            return { version: '3.6.17', leader: '42', memberId: only.id, clusterId: '7', authEnabled: null, raftIndex: cluster.raftIndex, raftAppliedIndex: cluster.raftIndex, isLearner: true, ...space() }
           }
           if (only !== undefined && !only.started) throw new Error('connect ECONNREFUSED (fake member not started)')
           ensureRunning()
-          return { version: '3.6.17', leader: '42', memberId: only?.id ?? '42', clusterId: '7', authEnabled: state.etcd.authEnabled, raftIndex: cluster.raftIndex, raftAppliedIndex: cluster.raftIndex, isLearner: false }
+          return { version: '3.6.17', leader: '42', memberId: only?.id ?? '42', clusterId: '7', authEnabled: state.etcd.authEnabled, raftIndex: cluster.raftIndex, raftAppliedIndex: cluster.raftIndex, isLearner: false, ...space() }
         },
         async memberList(): Promise<IndexMember[]> {
           call('index.memberList')
@@ -459,6 +469,27 @@ export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number |
             },
             abandon: () => {},
           }
+        },
+        async alarms() {
+          call('index.alarms')
+          ensureRunning()
+          return etcd.alarms.map((a) => ({ ...a }))
+        },
+        async compactNow() {
+          call('index.compactNow')
+          ensureRunning()
+          etcd.space.inUse = etcd.space.live
+          return String(etcd.revision)
+        },
+        async defragment() {
+          call(`index.defragment:${conn.endpoints.join(',')}`)
+          ensureRunning()
+          etcd.space.size = etcd.space.inUse
+        },
+        async disarm(alarm) {
+          call(`index.disarm:${alarm.alarm}:${alarm.memberId}`)
+          ensureRunning()
+          etcd.alarms = etcd.alarms.filter((a) => !(a.memberId === alarm.memberId && a.alarm === alarm.alarm))
         },
         close() {
           events.push('index.close')

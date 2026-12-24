@@ -91,7 +91,7 @@ expect_ok "etcd v3.6.17 on PATH"            in_c "etcd --version | grep -q 'etcd
 expect_ok "headscale 0.29.7 from the .deb"   in_c "dpkg-query -W -f '\${Version}' headscale | grep -qx 0.29.7"
 expect_ok "tailscale 1.104.7"                in_c "tailscale version | head -1 | grep -qx 1.104.7"
 expect_ok "the vendor tailscaled.service"    in_c "grep -q '^ExecStart=/usr/sbin/tailscaled' /etc/systemd/system/tailscaled.service"
-expect_ok "hobby-etcd.service reads the config file" in_c "grep -qx 'ExecStart=/usr/local/bin/etcd --config-file /root/.hobby/fleet/etcd/etcd.conf.yml' /etc/systemd/system/hobby-etcd.service"
+expect_ok "hobby-etcd.service reads etcd.env" in_c "grep -qx 'EnvironmentFile=/root/.hobby/fleet/etcd/etcd.env' /etc/systemd/system/hobby-etcd.service && grep -qx 'ExecStart=/usr/local/bin/etcd' /etc/systemd/system/hobby-etcd.service"
 expect_refused "hobby.service does not require docker" in_c "grep -v '^#' /etc/systemd/system/hobby.service | grep -qi docker"
 expect_ok "a corrupted download is refused" in_c "$INSTALL_ENV; FLEET_DL=\$(mktemp -d); have() { command -v \"\$1\" >/dev/null 2>&1; }
   ! (fleet_fetch https://pkgs.tailscale.com/stable/tailscale_1.104.7_arm64.tgz.sha256 x.tgz 0000000000000000000000000000000000000000000000000000000000000000) 2>/dev/null && [ ! -e \$FLEET_DL/x.tgz ]"
@@ -128,12 +128,12 @@ fi
 MESH_IP="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["mesh"]["ip"])' "$WORK/result.json")"
 
 hdr "what is running is what the daemon wrote"
-expect_ok "etcd was started from the unit with the generated config" in_c "grep -qx '/usr/local/bin/etcd --config-file /root/.hobby/fleet/etcd/etcd.conf.yml' /work/logs/etcd.cmd"
+expect_ok "etcd was started from the unit, with etcd.env and no config file" in_c "grep -qx '/usr/local/bin/etcd' /work/logs/etcd.cmd && ! [ -e /root/.hobby/fleet/etcd/etcd.conf.yml ]"
 expect_ok "Headscale runs as its own user" in_c "grep -q '^runuser -u headscale -- /usr/bin/headscale serve' /work/logs/headscale.cmd"
 expect_ok "Headscale's config names https://$FLEET_HOST" in_c "grep -qx 'server_url: \"https://$FLEET_HOST\"' /etc/headscale/config.yaml"
 expect_ok "the TLS key is 0640 root:headscale" in_c "stat -c '%a %U %G' /etc/headscale/tls/server.key | grep -qx '640 root headscale'"
-expect_ok "etcd listens on the mesh address only" in_c "grep -qx 'listen-client-urls: \"https://$MESH_IP:2379\"' /root/.hobby/fleet/etcd/etcd.conf.yml"
-expect_ok "the config file and every key are 0600" in_c "[ \$(stat -c %a /root/.hobby/fleet/etcd/etcd.conf.yml) = 600 ] && for k in /root/.hobby/fleet/certs/*.key; do [ \$(stat -c %a \$k) = 600 ] || exit 1; done"
+expect_ok "etcd listens on the mesh address only" in_c "grep -qx \"ETCD_LISTEN_CLIENT_URLS='https://$MESH_IP:2379'\" /root/.hobby/fleet/etcd/etcd.env"
+expect_ok "etcd.env and every key are 0600" in_c "[ \$(stat -c %a /root/.hobby/fleet/etcd/etcd.env) = 600 ] && for k in /root/.hobby/fleet/certs/*.key; do [ \$(stat -c %a \$k) = 600 ] || exit 1; done"
 
 hdr "etcd, from outside the daemon, with etcdctl and the issued certificates"
 CERTS=/root/.hobby/fleet/certs
@@ -172,6 +172,17 @@ else
 fi
 CLUSTER_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["etcdClusterId"])' "$WORK/document.json" 2>/dev/null || echo none)"
 expect_ok "the document's etcdClusterId is etcd's cluster id ($CLUSTER_ID)" in_c "$ECTL --cert $CERTS/root.crt --key $CERTS/root.key endpoint status -w json | grep -q '\"cluster_id\":$CLUSTER_ID[,}]'"
+
+hdr "etcd's space (the review of 2026-12-24, S7)"
+expect_ok "etcd.env turns on auto-compaction by revision, keeping 1000" in_c "grep -qx \"ETCD_AUTO_COMPACTION_MODE='revision'\" /root/.hobby/fleet/etcd/etcd.env && grep -qx \"ETCD_AUTO_COMPACTION_RETENTION='1000'\" /root/.hobby/fleet/etcd/etcd.env"
+expect_ok "and the running etcd read it" in_c "grep -q 'auto-compaction-mode\\\":\\\"revision' /work/logs/etcd.log"
+space="$(in_c "$DRIVE space" 2>&1 || true)"
+printf '%s\n' "$space" > "$WORK/space.json"
+if python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["quiet"]["compacted"] is False and d["quiet"]["alarms"]==[], d; assert [a["alarm"] for a in d["raised"]]==["NOSPACE"], d; assert d["putWhileRaised"].startswith("refused") and "space" in d["putWhileRaised"], d; t=d["tended"]; assert t["alarms"]==["NOSPACE on authority"] and t["compacted"] and t["defragmented"]==[sys.argv[2]] and t["disarmed"]==["NOSPACE on authority"] and t["held"] is None, d; assert d["after"]==[] and d["putAfter"]=="taken", d' "$WORK/space.json" "$MESH_IP" 2>/dev/null; then
+  pass "with NOSPACE raised a put is refused; tendIndexSpace compacts, defragments and disarms, and a put is taken again :: $(cut -c1-400 "$WORK/space.json")"
+else
+  fail "the authority clearing NOSPACE :: $space"
+fi
 
 hdr "the recovery key and the export"
 expect_ok "the recovery key file is 0600 and holds one age identity" in_c "[ \$(stat -c %a /work/recovery.key) = 600 ] && grep -c '^AGE-SECRET-KEY-1' /work/recovery.key | grep -qx 1"

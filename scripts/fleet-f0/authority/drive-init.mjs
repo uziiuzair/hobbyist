@@ -276,6 +276,56 @@ if (command === 'check') {
   }
 }
 
+// The review of 2026-12-24, S7, against the real etcd: NOSPACE raised through
+// etcd's own alarm API (as etcd raises it at its quota), a put refused, then
+// tendIndexSpace (index-space.ts), which compacts, defragments and disarms
+// with the daemon's own client, and a put taken again.
+if (command === 'space') {
+  const { tendIndexSpace } = await import(`${DIST}/index-space.js`)
+  const { Etcd3 } = await import('/repo/node_modules/etcd3/lib/index.js')
+  const layout = fleetLayout(paths.fleetDir)
+  const record = JSON.parse(readFileSync(layout.authorityRecord, 'utf8'))
+  const files = certPaths(layout, 'root')
+  const conn = {
+    endpoints: [`https://${record.meshIp}:2379`],
+    serverName: 'authority',
+    caPem: readFileSync(join(paths.fleetCaDir, 'fleet-ca.crt'), 'utf8'),
+    certPem: readFileSync(files.cert, 'utf8'),
+    keyPem: readFileSync(files.key, 'utf8'),
+  }
+  const admin = openIndexAdmin(conn)
+  const raw = new Etcd3({
+    hosts: conn.endpoints,
+    credentials: { rootCertificate: Buffer.from(conn.caPem), certChain: Buffer.from(conn.certPem), privateKey: Buffer.from(conn.keyPem) },
+    grpcOptions: { 'grpc.ssl_target_name_override': 'authority' },
+  })
+  // On a client of its own: etcd3 stops using a client for some seconds
+  // after a refused call (its circuit breaker).
+  const put = () => {
+    const writer = openIndexAdmin(conn)
+    return writer.putKey(`${INDEX_PREFIX}probe-space`, 'x').then(() => 'taken', (err) => `refused: ${err.message}`).finally(() => writer.close())
+  }
+  const ctx = { paths, fleetSystem: defaultFleetSystem('linux') }
+  try {
+    const status = await admin.status()
+    const quiet = await tendIndexSpace(ctx)
+    await raw.maintenance.alarm({ action: 'Activate', memberID: status.memberId, alarm: 'Nospace' })
+    const raised = await admin.alarms()
+    const putWhileRaised = await put()
+    const tended = await tendIndexSpace(ctx)
+    const after = await admin.alarms()
+    const putAfter = await put()
+    process.stdout.write(`${JSON.stringify({ dbSize: status.dbSize, dbSizeInUse: status.dbSizeInUse, quiet, raised, putWhileRaised, tended, after, putAfter })}\n`)
+    process.exit(0)
+  } catch (err) {
+    process.stdout.write(`${JSON.stringify({ error: err.message })}\n`)
+    process.exit(3)
+  } finally {
+    admin.close()
+    raw.close()
+  }
+}
+
 if (command === 'document') {
   const layout = fleetLayout(paths.fleetDir)
   const record = JSON.parse(readFileSync(layout.authorityRecord, 'utf8'))
