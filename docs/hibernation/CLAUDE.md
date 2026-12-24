@@ -181,9 +181,13 @@ in August and neither built nor declined until this change.
 (`packages/core/src/docker.ts`) implements freeze as `docker pause` followed
 by `reclaimFrozen`, which writes the container's `memory.reclaim` from a
 short privileged helper container, because the daemon may not be root and on
-macOS is not on the machine that has the cgroup. The helper runs the first
-image already on the box, never a pull. The reclaim is best effort: any
-failure leaves a correctly frozen container that holds its memory.
+macOS is not on the machine that has the cgroup. The helper runs an image
+already on the box, never a pull, and the only image `restContainer` offers
+it is hobby's own Postgres image (`HobbyConfig.image`). The app's image is
+never offered: the helper is privileged and mounts the host's cgroup tree,
+and an app's image has only ever run unprivileged. On a box with no Postgres
+image the reclaim is skipped. The reclaim is best effort: any failure, or no
+image, leaves a correctly frozen container that holds its memory.
 
 `restContainer` (`packages/app/src/app.ts`) is the one place an app's
 container is put to rest, called by `stopApp` and by the end of
@@ -212,6 +216,24 @@ workerd.
 - A frozen container does not survive the host or docker restarting. It
   comes back exited, and `startApp` starts it cold, as before.
 - A runtime with no `freeze` stops.
+
+**Four rules added after the review of PR #232, each with a test in
+`packages/cli/test/hibernator-frozen.test.ts`:**
+
+- The stop after a long sleep (`stopLongFrozen`,
+  `packages/cli/src/daemon/hibernator.ts`) runs under the resource's own wake
+  hold (`holdResourceWakes`, `packages/cli/src/daemon/context.ts`). A request
+  that arrives while docker is stopping the container waits, then starts the
+  app cold. `buildWake` reads that hold a second time after waking the bound
+  database, so a stop that began during that wait is seen too.
+- The hour belongs to one sleep. `AsleepEntry.wokenAt` holds the resource's
+  `lastActiveAt`, which every wake writes, so an app that woke and slept
+  again between two ticks starts a new hour.
+- A release stops an app that is asleep frozen (`stopForRelease`,
+  `packages/cli/src/daemon/routes.ts`). A frozen container still holds its
+  published port, and the compose file's copy of the app could not bind it.
+- `freezeStopAfterSeconds` in `hobby.json` must be a whole number of seconds,
+  1 or more, or null (`sanitizeFileConfig`, `packages/core/src/config.ts`).
 
 **Reconcile** (`packages/cli/src/daemon/reconcile.ts`) has a `frozen` bucket.
 Docker reports a paused container as running and its published port still

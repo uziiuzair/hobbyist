@@ -256,14 +256,18 @@ async function ensureContainer(deps: AppDeps, config: AppConfig, network: string
 //
 // A freeze that fails falls back to a stop rather than failing the sleep:
 // asleep the slow way is still asleep, and the next wake handles either.
-// The reclaim images are hobby's own postgres image first, since every box
-// with a database has it and it has a shell, then the app's own.
+// The one reclaim image is hobby's own postgres image, which every box with
+// a database has and which has a shell. Never the app's: the reclaim runs
+// its image privileged with the host's cgroup tree mounted (reclaimFrozen,
+// packages/core/src/docker.ts), and an app's image is somebody else's code
+// that has only ever run unprivileged. A box with no database image keeps
+// the frozen memory resident, which freeze reports and the line below logs.
 async function restContainer(deps: AppDeps, config: AppConfig): Promise<void> {
   const mode = deps.config.sleepMode ?? DEFAULT_SLEEP_MODE
   if (mode === 'freeze' && deps.runtime.freeze !== undefined) {
     try {
       const result = await deps.runtime.freeze(config.containerName, {
-        reclaimImages: [deps.config.image, ...(config.image === null ? [] : [config.image])],
+        reclaimImages: [deps.config.image],
       })
       if (!result.reclaimed) {
         console.error(
@@ -547,10 +551,12 @@ export async function stopApp(deps: AppDeps, resource: AppResource): Promise<voi
 // never sleeps under it (tick, packages/cli/src/daemon/hibernator.ts). And on
 // a box with no swap its memory was never pushed out at all.
 //
-// The same state moves stopApp makes, for the same reason: `stopping` is
-// written before the first await, so a wake cannot land between deciding to
-// stop this container and stopping it. Resolves true when it stopped a
-// frozen container, false when there was nothing frozen to stop.
+// The same state moves stopApp makes. `stopping` alone does not keep a wake
+// out, since a wake never reads it: the hibernator calls this under the
+// resource's wake hold (stopLongFrozen, packages/cli/src/daemon/
+// hibernator.ts), and that is what makes a request arriving mid-stop wait.
+// Resolves true when it stopped a frozen container, false when there was
+// nothing frozen to stop.
 export async function deepSleepApp(deps: AppDeps, resource: AppResource): Promise<boolean> {
   const current = deps.store.getResource(resource.id)
   if (current === null || current.kind !== 'app' || current.state !== 'sleeping') {

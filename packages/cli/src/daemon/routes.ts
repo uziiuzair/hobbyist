@@ -2413,6 +2413,30 @@ function renderQueueEjectNotice(backlogs: QueueBacklog[]): string {
 // The compose file is still rendered before anything else runs, because it is
 // rendered from the store rows, credentials included, and it is the artifact
 // the whole call exists to produce.
+// What a release stops, and what it could not. Exported for its test.
+//
+// A running resource is stopped. So is one that is asleep without having
+// been stopped, which today is an app asleep frozen: its container is paused,
+// not exited, and a paused container still holds its published port, so the
+// compose file's copy of the app could not bind it. Nothing else would ever
+// stop it either, since stopLongFrozen leaves a released project alone.
+export async function stopForRelease(ctx: DaemonContext, resources: readonly Resource[]): Promise<string[]> {
+  const failures: string[] = []
+  for (const resource of resources) {
+    const handler = ctx.kinds.get(resource.kind)
+    try {
+      if (resource.state === 'running') {
+        await handler.stop(ctx, resource)
+      } else if (resource.state === 'sleeping' && handler.deepSleep !== undefined) {
+        await handler.deepSleep(ctx, resource)
+      }
+    } catch (err) {
+      failures.push(`${resource.name}: ${errorMessage(err)}`)
+    }
+  }
+  return failures
+}
+
 async function ejectRoute(ctx: DaemonContext, name: string, release: boolean): Promise<RouteResult> {
   const project = getProjectByNameOrThrow(ctx, name)
   const resources = ctx.store.listResources(project.id)
@@ -2555,15 +2579,7 @@ async function ejectRoute(ctx: DaemonContext, name: string, release: boolean): P
   // Stopped, not removed. A stopped container holds no port and no data
   // directory, so the compose file can start cleanly beside it, and leaving it
   // in place is what makes `hobby adopt` a state change rather than a rebuild.
-  const failures: string[] = []
-  for (const resource of resources) {
-    if (resource.state !== 'running') continue
-    try {
-      await ctx.kinds.get(resource.kind).stop(ctx, resource)
-    } catch (err) {
-      failures.push(`${resource.name}: ${errorMessage(err)}`)
-    }
-  }
+  const failures = await stopForRelease(ctx, resources)
 
   ctx.store.setProjectReleased(project.id, new Date())
 

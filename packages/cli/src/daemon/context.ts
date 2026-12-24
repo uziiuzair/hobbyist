@@ -320,6 +320,29 @@ function buildWake(ctx: DaemonContext): (resourceId: string) => Promise<void> {
       // and charging it to the app as well would leave the app refused after
       // `hobby wake` has fixed the database.
       await wakeBoundDatabase(ctx, resource)
+      // The resource's own hold, read a second time. Waking the database
+      // above can take seconds, and the stop after a long sleep
+      // (stopLongFrozen, hibernator.ts) may have taken the hold in that
+      // time. Nothing is awaited between this check and the handler writing
+      // `starting`, so from here either this wake goes first or that stop
+      // does, never both at once on one container.
+      const late = resourceWakeFence(ctx, resourceId)
+      if (late !== undefined) {
+        await late.fence
+        resource = ctx.store.getResource(resourceId)
+        if (resource === null) {
+          throw new HobbyError('resource_not_found', `no resource with id ${resourceId}`)
+        }
+        if (resource.state === 'running') {
+          refusals.delete(resourceId)
+          return
+        }
+        const failed = late.failures.get(resourceId)
+        if (failed !== undefined) {
+          const project = ctx.store.getProject(resource.projectId)
+          throw heldRestartFailed(project === null ? resource.name : `${project.name}/${resource.name}`, late.what, failed)
+        }
+      }
       // Dispatched by kind rather than calling startPostgres directly, which
       // is what makes this one wake path serve every kind: an app waking on
       // an HTTP request and a database waking on a connection are the same

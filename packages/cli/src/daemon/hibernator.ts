@@ -6,7 +6,7 @@
 // the only place in this file that touches real time or a real resource.
 
 import { DEFAULT_FREEZE_STOP_AFTER_SECONDS, createStopSignal, guardFor, type ActivityGuardResult, type Resource, type ResourceState } from '@hobby.sh/core'
-import { boundDatabase, isProjectHeld, type DaemonContext } from './context.js'
+import { boundDatabase, holdResourceWakes, isProjectHeld, isResourceWakeHeld, type DaemonContext } from './context.js'
 
 export interface ShouldSleepInput {
   state: ResourceState
@@ -130,11 +130,25 @@ function defaultSleepFor(ms: number): Promise<void> {
 // round trip, not one per tick, and is dropped when the resource leaves
 // `sleeping`.
 //
+// An entry belongs to one sleep, named by `wokenAt`: the resource's
+// lastActiveAt, which every wake writes (startApp) and nothing writes while
+// it is asleep. A tick runs every few seconds and an app can wake and sleep
+// again between two of them, so "still sleeping" does not mean "the same
+// sleep". Without this the finished entry of the earlier sleep was kept, and
+// the app stayed frozen, with its database held awake under it, for good.
+//
+// The stop itself runs under the resource's own wake hold
+// (holdResourceWakes, context.ts), the one a worker swap takes. A request
+// that arrives while docker is stopping the container waits for the stop and
+// then starts the app cold, where before it could thaw a container that was
+// about to be killed and be recorded as a failed wake.
+//
 // Exported and handed its clock and its map so the whole thing is testable
 // with no timer.
 export interface AsleepEntry {
   since: number
   done: boolean
+  wokenAt: number | null
 }
 
 export async function stopLongFrozen(
@@ -154,9 +168,10 @@ export async function stopLongFrozen(
       continue
     }
     seen.add(resource.id)
+    const wokenAt = resource.lastActiveAt === null ? null : resource.lastActiveAt.getTime()
     let entry = asleepSince.get(resource.id)
-    if (entry === undefined) {
-      entry = { since: nowMs, done: false }
+    if (entry === undefined || entry.wokenAt !== wokenAt) {
+      entry = { since: nowMs, done: false, wokenAt }
       asleepSince.set(resource.id, entry)
     }
     if (threshold === null || entry.done || nowMs - entry.since < threshold * 1000) {
@@ -165,13 +180,18 @@ export async function stopLongFrozen(
     // The same two reasons tick gives for leaving a resource alone: a
     // released project is not hobby's, and an operation holding the project
     // is stopping and starting these containers itself. Neither marks the
-    // entry done, so the next tick tries again.
+    // entry done, so the next tick tries again. The same goes for a resource
+    // whose own wakes are held: a redeploy is replacing its container.
     const project = ctx.store.getProject(resource.projectId)
-    if (project?.releasedAt != null || isProjectHeld(ctx, resource.projectId)) {
+    if (project?.releasedAt != null || isProjectHeld(ctx, resource.projectId) || isResourceWakeHeld(ctx, resource.id)) {
       continue
     }
     entry.done = true
     const label = `${project?.name ?? resource.projectId}/${resource.name}`
+    // Taken with nothing awaited since the check above, and before deepSleep
+    // reads the state, so a wake either began first (deepSleep then finds the
+    // resource no longer `sleeping` and does nothing) or waits here.
+    const release = holdResourceWakes(ctx, resource.id, 'the stop after a long sleep')
     try {
       if (await handler.deepSleep(ctx, resource)) {
         console.error(
@@ -182,6 +202,8 @@ export async function stopLongFrozen(
       // Not retried. It is still frozen and still wakes; a stop that fails
       // every ten seconds for a day is worse than one that failed once.
       console.error(`hibernator: failed to stop frozen ${label}: ${errorMessage(err)}`)
+    } finally {
+      release()
     }
   }
   for (const id of asleepSince.keys()) {
