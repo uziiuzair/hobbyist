@@ -654,6 +654,90 @@ What is already settled by the design and holds here: an upload is unpacked
 into a folder the daemon chooses, never one the caller names, and deploying is
 a developer's route marked as running code.
 
+---
+
+# Phase G: what a fleet asks of identity (added 2026-12-09, from the review of PR #230)
+
+ADR 0024 (PROPOSED, PR #230, Fahed's) joins several boxes into a fleet. Its
+rework of 2026-12-09 (`4b5faf3`) leans on this plan for four things that are
+not in it. They are listed here so identity is built with them in mind. The
+fleet itself (the mesh, the index, the fleet listener, the fleet document) is
+not built and is not this plan's work.
+
+How a fleet uses identity, in one paragraph: one box in the fleet holds the
+org and its accounts, and is called the identity node. A person signs in once
+and their personal token (Task E1) is good on every box. When a person asks
+box R to change a project that lives on box O, R does not pass the token to
+O. R asks the identity node "may this person make this exact request?", and
+the identity node answers with a short signed pass that only O will accept,
+once, for 30 seconds. The source is section F5 of
+`docs/fleet/specs/2026-11-23-mesh-and-membership-design.md` on PR #230.
+
+Order: G1 can be built now. G2 to G4 need Phase E. G3 to G5 also need the
+fleet, so they wait for ADR 0024 to be accepted and its F0 measurements to
+pass.
+
+### Task G1: decide a request without running it (buildable now)
+
+Today the gate (Task C4) decides and the route runs in one motion. A fleet
+needs the decision on its own: given a principal, a method and a path, return
+the action, the project and allow or refuse, using the same route table and
+classes (Tasks C1 and C2), and run nothing. Interface:
+`decideRequest(identity, principal, method, path): { action, projectId, allowed, reason }`.
+The gate then calls this same function, so there is one place that decides.
+**Tests named:** for every row of the route table, `decideRequest` and the
+gate agree; a path with a query string classifies the same as without; an
+unknown path is refused as admin-only, as the gate does today; nothing is
+written and no handler is called.
+
+### Task G2: a personal token is checked by the box that holds the accounts (needs E1)
+
+On the identity node nothing changes. On any other box in a fleet,
+`resolvePrincipal` cannot look an `hbp_` token up locally, because
+`identity.db` is on another box. It asks the identity node. Until the fleet
+exists this is a seam only: the lookup behind `verifyPersonalToken` becomes
+an interface with one local implementation. **Tests named:** the local
+implementation passes every E1 test unchanged; a lookup that cannot reach its
+store fails closed with 401 and a message that says sign-in is unavailable,
+never with box-owner power.
+
+### Task G3: the authorize endpoint and the signed pass (needs E1 and the fleet)
+
+`POST /v1/fleet/identity/authorize` on the identity node's fleet listener,
+callable only by a box holding a member certificate. It takes the token, the
+method, the path with its query string, the SHA-256 of the body, and the box
+the pass is for. It runs G2 then G1, and if allowed returns a pass signed
+with the identity node's own key: person, action, project, audience, method,
+path, body digest, issued at, expires 30 seconds later, and a one-use id. The
+caller never names the action. It is not a Better Auth route, so it stays
+outside the Task B4 allowlist, and it is added to "What is outside this
+table" in `docs/identity/specs/2026-12-02-route-classification.md`. A wrong
+token here counts against the same throttle as a wrong token anywhere.
+**Tests named:** a member with CLI access off is refused and no pass is made;
+switching access off refuses the very next call; the pass names the action
+the path implies even when the caller is malicious; a caller without a member
+certificate gets nothing; the signing key never leaves the box and is not in
+`identity.db` exports handed to products.
+
+### Task G4: no second org inside a fleet (needs the fleet)
+
+`hobby create org` (Task C3) is refused on a box that is in a fleet, with a
+message that says the fleet has, or can only get, its org from a box that
+joins with one. Accepted limitation, Uzair 2026-12-09: a fleet that starts
+with no org gets one only by a box that already has an org joining it.
+**Tests named:** refused on a fleet box whether or not the fleet has an org;
+unchanged on a box that is not in a fleet.
+
+### Task G5: say plainly that an admin acts on every box (needs the fleet)
+
+No new code. An org admin can do everything that is not socket-only (10.2),
+and in a fleet that holds on every box, including one that was solo before it
+joined. The join step, `docs/identity/CLAUDE.md` and the Studio People screen
+say so in one sentence each, and ADR 0026 gains a dated note pointing at ADR
+0024. **Tests named:** none. Walked by reading the three places.
+
+---
+
 ## Decisions made while writing this plan, for Uzair to check
 
 1. **The router becomes a table in Phase C (Task C1).** The design assumed a route table existed. It does not. Making `class` a required field of each route is stronger than the design's "a test compares two tables", because an unclassified route cannot be written at all.
@@ -670,4 +754,5 @@ a developer's route marked as running code.
 - External SAML sign-in and SCIM sync.
 - Retiring the operator password.
 - Going from an org back to solo.
-- Multi-node, which is ADR 0024 and Fahed's.
+- Multi-node, which is ADR 0024 and Fahed's. Phase G lists only what a fleet
+  needs from identity.
