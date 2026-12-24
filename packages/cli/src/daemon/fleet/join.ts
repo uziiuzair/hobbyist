@@ -369,6 +369,13 @@ async function runJoin(ctx: DaemonContext, system: FleetSystem, input: FleetJoin
   })
   const meshIp = current.meshIp
   if (meshIp === undefined) throw new HobbyError('internal', 'the mesh step is recorded as done with no mesh IP')
+  // The pre-auth key did its one job at the mesh step, so it does not stay
+  // in join.json for as long as an unfinished join does (the review of
+  // 2026-12-24, M9). The secret does: a resumed claim proves itself with it.
+  if (current.token !== undefined && current.token.authKey !== '') {
+    current.token = { ...current.token, authKey: '' }
+    saveJoinRecord(layout, current)
+  }
 
   await step('claim', async () => {
     writeFileAtomic(layout.nodeFleetCa, token.caPem, 0o644)

@@ -22,6 +22,7 @@ import { fleetStatus } from '../src/daemon/fleet/status.js'
 import { promoteVoters } from '../src/daemon/fleet/voters.js'
 import { nodeMeshPaths } from '../src/daemon/fleet/voter-node.js'
 import { joinFleet } from '../src/daemon/fleet/join.js'
+import { decodeJoinToken } from '../src/daemon/fleet/token.js'
 import { decryptWithIdentity, generateRecoveryKey, readRecoveryKeyFile } from '../src/daemon/fleet/recovery.js'
 import { identityToRecipient } from 'age-encryption'
 import { startFleetListenerManager } from '../src/daemon/fleet/listener.js'
@@ -560,5 +561,20 @@ test('M4: a voter that named its etcd with a comma and an equals sign cannot add
     const cluster = parseEtcdEnv(readFileSync(fleetLayout(c.ctx.paths.fleetDir).etcdEnv, 'utf8'))['ETCD_INITIAL_CLUSTER'] ?? ''
     assert.equal(cluster.includes('evil'), false, cluster)
     assert.ok(cluster.includes(`${a.id}=https://100.64.0.2:2380`), cluster)
+  })
+})
+
+test('M9: once the box is on the mesh, the spent pre-auth key is no longer in join.json, and the join still resumes', async () => {
+  await withFleet(async (f) => {
+    let broken = true
+    const node = await joiningNode(f, '100.64.0.2', (path) => (broken && path === '/v1/fleet/join' ? { status: 503, body: { error: { code: 'runtime_unavailable', message: 'etcd is away' } } } : null))
+    await assert.rejects(joinFleet(node.ctx, { token: node.token, label: 'box-b' }), /fleet join stopped at claim/)
+    const { authKey, secret } = decodeJoinToken(node.token)
+    const kept = readFileSync(fleetLayout(node.ctx.paths.fleetDir).join, 'utf8')
+    assert.equal(kept.includes(authKey), false, 'the pre-auth key is gone')
+    assert.ok(kept.includes(secret), 'the secret stays: a resumed claim proves itself with it')
+    broken = false
+    await joinFleet(node.ctx, { resume: true })
+    assert.equal(readFileSync(fleetLayout(node.ctx.paths.fleetDir).join, 'utf8').includes(secret), false)
   })
 })
