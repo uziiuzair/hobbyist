@@ -199,13 +199,17 @@ assert r["left"] and not r["forced"] and r["authorityKnows"] and r["removeComman
 assert r["released"] == ["shop"], r
 assert r["replacedBy"] is None and r["alsoDemoted"] == [sys.argv[2]], r
 assert r["projects"] == 1, r
+# The box logged out by itself, cleanly, before the authority deleted it
+# from Headscale (the F6 review, S4): no note of a logout that failed.
+assert not any("tailscale logout said" in x for x in r["notes"]), r["notes"]
 print(r["notes"])
 PY
+expect_ok "Headscale still lists box-a just after the answer: the authority waits out its grace" hs_has "$M_A"
 expect_ok "one voter" voters_are 1
 expect_ok "the document: box-a out, box-b a non-voter" bash -c "[ '$(members)' = 'authority:authority,box-b:nonvoter' ]"
 expect_ok "nothing of box-a is in the index" bash -c "[ -z \"\$1\" ] && [ -z \"\$2\" ]" _ "$(keys "/hobby/v1/nodes/$ID_A/")" "$(keys /hobby/v1/names/shop)"
 expect_ok "etcd has no user for box-a" in_a "! $ROOT user list | grep -qx '$ID_A'"
-expect_ok "Headscale drops box-a moments after answering it" until_ok 30 hs_hasnt "$M_A"
+expect_ok "Headscale drops box-a once the grace after the answer is over (30 s)" until_ok 75 hs_hasnt "$M_A"
 expect_ok "the leave is recorded finished" until_ok 20 in_a "$export_env hobby fleet status --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d[\"removals\"]==[], d[\"removals\"]'"
 expect_ok "box-a: no fleet folder, etcd stopped" in_na "! [ -e /root/.hobby/fleet ] && ! ps -eo stat=,comm= | awk '\$2==\"etcd\" && \$1 !~ /^Z/' | grep -q ."
 note "tailscaled on box-a after its leave: $(in_na "tailscale status --json 2>/dev/null | grep -o '\"BackendState\": *\"[A-Za-z]*\"'" || echo 'no answer') :: $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["notes"])' "$WORK/leave.json")"
