@@ -106,7 +106,7 @@ test('on a fresh box it runs every step in order and shows the recovery key once
     const up = fake.events.find((e) => e.startsWith('tailscale.up.args:'))
     assert.equal(
       up,
-      'tailscale.up.args:--login-server https://auth.acme.test --authkey hskey-1 --hostname authority --accept-dns=false --accept-routes=false --timeout 60s'
+      'tailscale.up.args:--login-server https://auth.acme.test --hostname authority --accept-dns=false --accept-routes=false --timeout 60s'
     )
     // The mesh step reads the state before `tailscale up`, and etcd is
     // checked before its users are made.
@@ -664,4 +664,23 @@ test('hobby --help lists fleet init and the export as built', async () => {
   const built = text.slice(0, text.indexOf('planned, not built:'))
   assert.match(built, /hobby fleet init --name <fleet> --host <dns name> \[--tls-cert <f> --tls-key <f>\]/)
   assert.match(built, /hobby fleet authority export --out <file>/)
+})
+
+// Review S1: the same for the authority's own ten minute key.
+test('the authority\'s pre-auth key is never an argument of tailscale up, and never in the error a failed mesh step gives', async () => {
+  const fake = fakeFleet()
+  const seen: string[] = []
+  fake.system.tailscale.up = async (...given: unknown[]) => {
+    seen.push(...(given[0] as string[]))
+    throw new Error(`Command failed: tailscale up ${given.flat().join(' ')}`)
+  }
+  await withFleet(async (env) => {
+    const res = await hobby(INIT, env)
+    assert.equal(res.code, 1)
+    assert.match(res.err.join('\n'), /fleet init stopped at mesh: this box did not come onto the mesh/)
+    const key = fake.state.keys[0]?.key as string
+    assert.ok(key.length > 0)
+    assert.equal(seen.some((arg) => arg.includes(key)), false, 'the key was an argument')
+    assert.equal(res.err.join('\n').includes(key), false, 'the key is in the error')
+  }, fake)
 })

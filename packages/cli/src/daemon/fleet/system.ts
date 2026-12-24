@@ -6,7 +6,7 @@
 import { execFile } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { runTailscale, runTailscaleStatus } from '../tailnet.js'
+import { runTailscale, runTailscaleStatus, runTailscaleUp } from '../tailnet.js'
 import { defaultDnsProbe, type DnsProbe } from './dns-check.js'
 import { fleetRequest, type FleetHttp } from './fleet-client.js'
 import { HEADSCALE_CONFIG_PATH, HEADSCALE_STATE_DIR, HEADSCALE_TLS_DIR, headscaleCli, type HeadscaleClient } from './headscale.js'
@@ -19,7 +19,10 @@ import { serviceManagerFor, type ServiceManager } from './services.js'
 export interface TailscaleControl {
   // `tailscale status --json`, raw.
   status(): Promise<string>
-  up(args: string[]): Promise<void>
+  // `tailscale up <args>` with the pre-auth key. The key is its own
+  // parameter because it must never be an argument of the command, where
+  // `ps` and a failure's message would show it (tailnet.ts runTailscaleUp).
+  up(args: string[], authKey: string): Promise<void>
   logout(): Promise<void>
   // `tailscale ping -c 1` to a mesh IP, to warm a path before reading
   // whether it is direct (F3 "Voter count"). Resolves whatever the answer:
@@ -89,8 +92,8 @@ export function groupIdFrom(groupFile: string, name: string): number | null {
 
 export const realTailscale: TailscaleControl = {
   status: () => runTailscaleStatus(),
-  async up(args) {
-    await runTailscale(['up', ...args], { timeout: 90_000 })
+  async up(args, authKey) {
+    await runTailscaleUp(args, authKey, { timeout: 90_000 })
   },
   async logout() {
     await runTailscale(['logout'], { timeout: 30_000 })

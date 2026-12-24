@@ -4,8 +4,10 @@
 // comment on it in src/daemon/context.ts).
 
 import assert from 'node:assert/strict'
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { dirname } from 'node:path'
 import { test } from 'node:test'
-import { createTailnetDetector, parseTailscaleStatus, runTailscaleStatus } from '../src/daemon/tailnet.js'
+import { createTailnetDetector, parseTailscaleStatus, runTailscale, runTailscaleStatus, runTailscaleUp } from '../src/daemon/tailnet.js'
 
 test('parseTailscaleStatus returns the DNS name without its trailing dot when running', () => {
   const stdout = JSON.stringify({
@@ -103,4 +105,59 @@ test('runTailscaleStatus finds the CLI inside the macOS app bundle when nothing 
 
 test('runTailscaleStatus rejects when no candidate answers', async () => {
   await assert.rejects(runTailscaleStatus((_file, _args, _opts, done) => done(new Error('ENOENT'), '')))
+})
+
+// Review S1: execFile's error message is the whole command line, so a
+// pre-auth key given as an argument came back in the rejection.
+test('a tailscale command that fails never repeats its arguments in the error', async () => {
+  const failure = runTailscale(['up', '--login-server', 'https://auth.acme.test', '--authkey', 'hskey-secret-1'], {
+    exec: (file, args, _opts, done) => done(Object.assign(new Error(`Command failed: ${file} ${args.join(' ')}`), { code: 1, cmd: `${file} ${args.join(' ')}` }), ''),
+  })
+  await assert.rejects(failure, (err: Error) => {
+    assert.doesNotMatch(err.message, /hskey-secret-1/)
+    assert.doesNotMatch(String((err as { cmd?: unknown }).cmd ?? ''), /hskey-secret-1/)
+    assert.match(err.message, /^tailscale up failed/)
+    return true
+  })
+})
+
+test('runTailscaleUp gives the key as a 0600 file, never as an argument, and removes the file', async () => {
+  let seenArgs: string[] = []
+  let fileMode = 0
+  let dirMode = 0
+  let fileText = ''
+  let path = ''
+  await runTailscaleUp(['--login-server', 'https://auth.acme.test'], 'hskey-secret-2', {
+    exec: (_file, args, _opts, done) => {
+      seenArgs = args
+      path = (args.find((a) => a.startsWith('--auth-key=file:')) ?? '').slice('--auth-key=file:'.length)
+      fileMode = statSync(path).mode & 0o777
+      dirMode = statSync(dirname(path)).mode & 0o777
+      fileText = readFileSync(path, 'utf8')
+      done(null, '')
+    },
+  })
+  assert.deepEqual(seenArgs.slice(0, 3), ['up', '--login-server', 'https://auth.acme.test'])
+  assert.equal(seenArgs.some((a) => a.includes('hskey-secret-2')), false)
+  assert.equal(fileMode, 0o600)
+  assert.equal(dirMode, 0o700)
+  assert.equal(fileText.trim(), 'hskey-secret-2')
+  assert.equal(existsSync(path), false, 'the key file is removed')
+  assert.equal(existsSync(dirname(path)), false)
+})
+
+test('runTailscaleUp removes the key file when the command fails, and scrubs the key from what tailscale said', async () => {
+  let path = ''
+  const failure = runTailscaleUp(['--timeout', '60s'], 'hskey-secret-3', {
+    exec: (_file, args, _opts, done) => {
+      path = (args.find((a) => a.startsWith('--auth-key=file:')) ?? '').slice('--auth-key=file:'.length)
+      done(Object.assign(new Error(`Command failed: tailscale ${args.join(' ')}`), { code: 1 }), '', 'backend error: invalid key "hskey-secret-3": not found\n')
+    },
+  })
+  await assert.rejects(failure, (err: Error) => {
+    assert.equal(err.message, 'tailscale up failed: backend error: invalid key "[redacted]": not found')
+    assert.equal(err.message.includes(path), false)
+    return true
+  })
+  assert.equal(existsSync(path), false)
 })

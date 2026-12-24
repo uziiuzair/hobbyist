@@ -43,7 +43,7 @@ import { chmodSync, chownSync, existsSync, mkdirSync, readFileSync, renameSync, 
 import { join } from 'node:path'
 import { HobbyError, normalizeHostname, validateName } from '@hobby.sh/core'
 import { getOrg } from '@hobby.sh/identity'
-import { parseTailscaleIp } from '../tailnet.js'
+import { parseTailscaleIp, redactSecrets } from '../tailnet.js'
 import type { DaemonContext } from '../context.js'
 import {
   AUTHORITY_CERTS,
@@ -357,15 +357,13 @@ async function runInit(
         await system.tailscale.up([
           '--login-server',
           `https://${host}`,
-          '--authkey',
-          key,
           '--hostname',
           AUTHORITY_HOSTNAME,
           '--accept-dns=false',
           '--accept-routes=false',
           '--timeout',
           '60s',
-        ])
+        ], key)
       } catch (err) {
         upError = err
       }
@@ -373,7 +371,7 @@ async function runInit(
       if (joined.value === null) {
         throw new HobbyError(
           'runtime_unavailable',
-          `this box did not come onto the mesh${upError === null ? '' : `: ${reason(upError)}`}`,
+          `this box did not come onto the mesh${upError === null ? '' : `: ${redactSecrets(reason(upError), [key])}`}`,
           `tailscale status, and journalctl -u tailscaled -u headscale, say why`
         )
       }

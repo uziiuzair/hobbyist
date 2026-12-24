@@ -242,10 +242,9 @@ export function fakeFleet(opts: { platform?: NodeJS.Platform; groupId?: number |
         if (!state.running.has('tailscaled')) throw new Error('tailscaled is not running')
         return status()
       },
-      async up(args) {
+      async up(args, key) {
         call('tailscale.up')
         events.push(`tailscale.up.args:${args.join(' ')}`)
-        const key = args[args.indexOf('--authkey') + 1]
         const mesh = (opts.meshOf ?? fake).state
         const found = mesh.keys.find((k) => k.key === key && !k.used)
         if (found !== undefined) {

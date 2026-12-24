@@ -5,10 +5,11 @@
 //   keys     a P-256 key each for the node's client and listener
 //            certificates, written 0600 to fleet/certs/, and a PKCS#10
 //            signing request for each (@peculiar/x509, ca.ts)
-//   mesh     step 2: `tailscale up --login-server https://<host> --authkey
-//            <key> --hostname <label> --accept-dns=false
-//            --accept-routes=false`, decided by BackendState Running within
-//            30 seconds, never by the exit code
+//   mesh     step 2: `tailscale up --login-server https://<host>
+//            --hostname <label> --accept-dns=false --accept-routes=false
+//            --auth-key=file:<a 0600 file>`, the key never an argument
+//            (tailnet.ts runTailscaleUp), decided by BackendState Running
+//            within 30 seconds, never by the exit code
 //   claim    steps 3 to 6 from this side: the join endpoint on the
 //            authority's fleet listener at the token's mesh IP, checked
 //            before the secret is sent to chain to the token's fleet CA,
@@ -63,6 +64,7 @@ import { fleetLayout, type FleetLayout } from './etcd-config.js'
 import type { FleetHttpResponse } from './fleet-client.js'
 import { readMeshIp, waitFor } from './init.js'
 import { labelProblem, type JoinAnswer } from './invites.js'
+import { redactSecrets } from '../tailnet.js'
 import { defaultFleetSystem, type FleetSystem } from './system.js'
 import { decodeJoinToken, type JoinToken } from './token.js'
 
@@ -302,8 +304,11 @@ async function runJoin(ctx: DaemonContext, system: FleetSystem, input: FleetJoin
     } catch (err) {
       if (err instanceof JoinRefused) throw err.error
       const carryOn = 'run `hobby fleet join --resume` to carry on from this step'
-      if (err instanceof HobbyError) throw new HobbyError(err.code, `fleet join stopped at ${name}: ${err.message}`, err.hint === undefined ? carryOn : `${err.hint}, then ${carryOn}`)
-      throw new HobbyError('internal', `fleet join stopped at ${name}: ${reason(err)}`, carryOn)
+      // Whatever a step's failure says, the token's two secrets are never
+      // in it.
+      const said = redactSecrets(reason(err), [token.authKey, token.secret])
+      if (err instanceof HobbyError) throw new HobbyError(err.code, `fleet join stopped at ${name}: ${said}`, err.hint === undefined ? carryOn : `${err.hint}, then ${carryOn}`)
+      throw new HobbyError('internal', `fleet join stopped at ${name}: ${said}`, carryOn)
     }
     current.done = [...current.done, name]
     saveJoinRecord(layout, current)
@@ -334,15 +339,13 @@ async function runJoin(ctx: DaemonContext, system: FleetSystem, input: FleetJoin
       await system.tailscale.up([
         '--login-server',
         `https://${token.host}`,
-        '--authkey',
-        token.authKey,
         '--hostname',
         current.label,
         '--accept-dns=false',
         '--accept-routes=false',
         '--timeout',
         '60s',
-      ])
+      ], token.authKey)
     } catch (err) {
       upError = err
     }
@@ -350,7 +353,7 @@ async function runJoin(ctx: DaemonContext, system: FleetSystem, input: FleetJoin
     if (joined.value === null) {
       throw new HobbyError(
         'runtime_unavailable',
-        `this box did not come onto the fleet's mesh${upError === null ? '' : `: ${reason(upError)}`}`,
+        `this box did not come onto the fleet's mesh${upError === null ? '' : `: ${redactSecrets(reason(upError), [token.authKey, token.secret])}`}`,
         'tailscale status says why; a spent or expired invite needs a new one'
       )
     }

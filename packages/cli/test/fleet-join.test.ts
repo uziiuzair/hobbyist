@@ -148,7 +148,7 @@ async function requests(commonName = 'hobby-join'): Promise<{ client: string; li
 async function onMesh(authority: Authority, token: string, meshIp: string, hostname = 'box'): Promise<void> {
   const box = fakeFleet({ meshIp, meshOf: authority.fake })
   box.state.running.add('tailscaled')
-  await box.system.tailscale.up(['--authkey', decodeJoinToken(token).authKey, '--hostname', hostname])
+  await box.system.tailscale.up(['--hostname', hostname], decodeJoinToken(token).authKey)
 }
 
 function joinBody(token: string, reqs: { client: string; listener: string }, extra: Record<string, unknown> = {}): Record<string, unknown> {
@@ -254,7 +254,7 @@ test('a data node joins: on the mesh, certificates for its id and mesh IP, a non
 
     // tailscale up as F2 step 2 says, with the invite's key.
     const up = node.fake.events.find((e) => e.startsWith('tailscale.up.args:'))
-    assert.equal(up, `tailscale.up.args:--login-server https://auth.acme.test --authkey ${decodeJoinToken(token).authKey} --hostname box-b --accept-dns=false --accept-routes=false --timeout 60s`)
+    assert.equal(up, `tailscale.up.args:--login-server https://auth.acme.test --hostname box-b --accept-dns=false --accept-routes=false --timeout 60s`)
 
     // Certificates chained to the fleet CA, for the node's own keys.
     const layout = fleetLayout(node.ctx.paths.fleetDir)
@@ -732,5 +732,26 @@ test('the real fleet listener takes the join endpoint with no client certificate
     } finally {
       await manager.close()
     }
+  })
+})
+
+// Review S1: the pre-auth key went to `tailscale up` as an argument, which
+// every local user reads from `ps`, and execFile's error, which is the whole
+// command line, went into the join's refusal.
+test('the invite\'s pre-auth key is never an argument of tailscale up, and never in the error a failed mesh step gives', async () => {
+  await withAuthority(async (a) => {
+    const token = await invite(a)
+    const authKey = decodeJoinToken(token).authKey
+    const node = dataNode(a)
+    const seen: string[] = []
+    // As execFile fails: with everything it was given in the message.
+    node.fake.system.tailscale.up = async (...given: unknown[]) => {
+      seen.push(...(given[0] as string[]))
+      throw new Error(`Command failed: tailscale up ${given.flat().join(' ')}`)
+    }
+    const err = await rejects(joinFleet(node.ctx, { token, label: 'box-b' }), /fleet join stopped at mesh: this box did not come onto the fleet's mesh/)
+    assert.equal(seen.some((arg) => arg.includes(authKey)), false, 'the key was an argument')
+    assert.equal(err.message.includes(authKey), false, 'the key is in the error')
+    assert.equal(String(err.hint ?? '').includes(authKey), false)
   })
 })
