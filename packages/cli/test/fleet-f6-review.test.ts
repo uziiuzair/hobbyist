@@ -624,6 +624,34 @@ test('M4: the authority is asked whether it will take the leave before anything 
   })
 })
 
+// --- M6 ---------------------------------------------------------------------------
+
+test('M6: the member step does not take out an etcd member whose address another member holds now', async () => {
+  await withFleet(async (f) => {
+    const a = await join_(f, 'box-a', '100.64.0.2')
+    const b = await join_(f, 'box-b', '100.64.0.3')
+    await promoteVoters(f.ctx)
+    // Stopped after the mesh step, as a removal with no majority is.
+    f.fake.failAt.add('index.memberList')
+    await assert.rejects(removeNode(f.ctx, 'box-b'))
+    f.fake.failAt.delete('index.memberList')
+    assert.deepEqual(readRemovals(f.ctx.paths)[0]?.done, ['mesh'])
+    // Days later Headscale has handed the address on, and the box that got
+    // it is a member and a voter at it.
+    await updateFleetDocument(f.fake.system, f.ctx.paths, AUTHORITY_IP, fleetIdOf(f.ctx), (draft) => {
+      draft.members.push({ id: 'node-00000000-0000-4000-8000-00000000000d', label: 'box-d', meshAddress: b.ip, role: 'voter', certFingerprints: ['d'.repeat(64)], joinedAt: new Date().toISOString() })
+    })
+    const before = f.fake.events.length
+    const result = await removeNode(f.ctx, 'box-b')
+    assert.equal(result.finished, true)
+    assert.deepEqual(f.fake.events.slice(before).filter((e) => e.startsWith('index.removeMember:')), [])
+    assert.match(result.notes.join('\n'), /the etcd member at 100\.64\.0\.3 is box-d's now, so I left it/)
+    assert.equal(etcdMembers(f).length, 3)
+    assert.deepEqual(roles((await authorityDocument(f.ctx)).document), ['authority:authority', 'box-a:voter', 'box-d:voter'])
+    void a
+  })
+})
+
 // --- M7 ---------------------------------------------------------------------------
 
 test('M7: a leave deletes only the Headscale nodes that were the node\'s when it began', async () => {

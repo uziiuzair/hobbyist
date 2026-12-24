@@ -312,13 +312,19 @@ const STEPS: Record<RemovalStep, (run: Run) => Promise<void>> = {
       const unread = new HobbyError('runtime_unavailable', `I could not read etcd's member list: ${reason(err)}`, '`journalctl -u hobby-etcd` on the voters says why. Nothing in the index was changed, and the next minute\'s sweep tries again')
       throw await memberFailure(a, record, document, null, reason(err), unread)
     }
-    const member = memberFor(members, record.meshAddress)
+    // etcd knows a member by its address, and Headscale may have handed the
+    // address on since this removal began, days ago if it stopped for want
+    // of a majority. A member another node of the document holds now is
+    // not this one's, as in the mesh step.
+    const holder = document.members.find((m) => m.meshAddress === record.meshAddress && m.id !== record.id)
+    if (holder !== undefined) notes.push(`the etcd member at ${record.meshAddress} is ${holder.label}'s now, so I left it`)
+    const member = holder === undefined ? memberFor(members, record.meshAddress) : undefined
     // What etcd and the document say now, not what the document said when
     // the removal began: a promotion finished since made it a voter.
     if ((member !== undefined && !member.isLearner) || document.members.some((m) => m.id === record.id && m.role === 'voter')) record.wasVoter = true
     // Decided before the first `member remove`, so nothing but that call
     // stands between the two.
-    const extra = await secondVoterOut(a, record, state, document, members)
+    const extra = await secondVoterOut(a, record, state, document, members, member)
     const out = async (label: string, id: string): Promise<void> => {
       // etcd's own words, before `retryMembership` puts the label in front.
       let raw = ''
@@ -459,11 +465,10 @@ const STEPS: Record<RemovalStep, (run: Run) => Promise<void>> = {
 // when taking it out leaves an even number of voting members and no
 // non-voter can be promoted in its place. Kept in the record before either
 // member is removed, so a run stopped between the two takes the same one.
-async function secondVoterOut(a: Authority, record: RemovalRecord, state: VoterState, document: FleetDocument, members: readonly IndexMember[]): Promise<FleetMember | null> {
+async function secondVoterOut(a: Authority, record: RemovalRecord, state: VoterState, document: FleetDocument, members: readonly IndexMember[], own: IndexMember | undefined): Promise<FleetMember | null> {
   const others = document.members.filter((m) => m.id !== record.id)
   const before = record.alsoDemoted?.[0]
   if (before !== undefined) return others.find((m) => m.id === before) ?? null
-  const own = memberFor(members, record.meshAddress)
   // It is out of etcd already, or never voted: the count is as it was.
   if (own === undefined || own.isLearner) return null
   const voting = members.filter((m) => !m.isLearner && m.id !== own.id)
