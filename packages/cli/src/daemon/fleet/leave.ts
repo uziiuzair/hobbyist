@@ -101,6 +101,13 @@ function errorMessage(response: FleetHttpResponse): string {
   return typeof body?.error?.message === 'string' ? body.error.message : `status ${response.status}`
 }
 
+// What the authority's listener said of this box's certificate when it
+// refused it, or null when the refusal was about something else.
+function certificateRefusal(response: FleetHttpResponse): 'revoked' | 'unlisted' | null {
+  const said = (response.body as { error?: { certificate?: unknown } } | null)?.error?.certificate
+  return said === 'revoked' || said === 'unlisted' ? said : null
+}
+
 const AUTHORITY_CANNOT = "this box is a fleet's authority, and the authority cannot leave its own fleet"
 const AUTHORITY_HINT = 'a fleet is ended by every data node leaving and the authority box being switched off'
 
@@ -251,10 +258,11 @@ async function runLeave(ctx: DaemonContext, system: FleetSystem, input: FleetLea
       result.replacedBy = typeof answer.replacedBy === 'string' ? answer.replacedBy : null
       result.alsoDemoted = Array.isArray(answer.alsoDemoted) ? answer.alsoDemoted.filter((x): x is string => typeof x === 'string') : []
       if (Array.isArray(answer.notes)) result.notes.push(...answer.notes.filter((x): x is string => typeof x === 'string'))
-    } else if (response.status === 403 && /revoked|not listed for any member/.test(errorMessage(response))) {
+    } else if (response.status === 403 && certificateRefusal(response) !== null) {
       // The authority itself, checked against the pinned CA, no longer knows
       // this box's certificate: an earlier run got this far and lost the
-      // answer.
+      // answer. Read from the field its listener sets for exactly that
+      // (listener.ts identifyCaller), not from the words of a message.
       result.notes.push('the authority had taken this box out already')
     } else {
       throw new HobbyError(

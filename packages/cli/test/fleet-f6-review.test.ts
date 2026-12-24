@@ -379,5 +379,87 @@ for (const how of ['remove', 'leave'] as const) {
   })
 }
 
+// --- S8 ---------------------------------------------------------------------------
+
+test('S8: a leave that fails after the document step still answers that the node is out, and the sweep finishes the rest', async () => {
+  await withFleet(async (f) => {
+    const a = await join_(f, 'box-a', '100.64.0.2')
+    const b = await join_(f, 'box-b', '100.64.0.3')
+    const c = await join_(f, 'box-c', '100.64.0.4')
+    f.fake.state.relayed.add(c.ip)
+    await promoteVoters(f.ctx)
+    f.fake.state.relayed.clear()
+    // box-a's etcd refuses its peers with the new list: the crl step throws.
+    a.peerRefuses = true
+    const result = await leaveFleet(b.ctx)
+    assert.equal(result.authorityKnows, true)
+    assert.match(result.notes.join('\n'), /the authority has taken this box out and still has to finish: crl: /)
+    assert.ok(!existsSync(b.ctx.paths.fleetDir))
+    assert.ok(!(await authorityDocument(f.ctx)).document.members.some((m) => m.id === b.id))
+    const open = readRemovals(f.ctx.paths)[0]
+    assert.equal(open?.finishedAt, undefined)
+    assert.match(open?.waiting ?? '', /^crl: /)
+    a.peerRefuses = false
+    assert.deepEqual(await finishRemovals(f.ctx), ['finished the leave of box-b'])
+    assert.ok(!onMesh(f, b.ip))
+  })
+})
+
+test('S8: asked again by a request that was already past the certificate check, the authority answers the same', async () => {
+  await withFleet(async (f) => {
+    await join_(f, 'box-a', '100.64.0.2')
+    const b = await join_(f, 'box-b', '100.64.0.3')
+    // The first answer is lost.
+    const http = b.fake.system.fleetHttp
+    let lost = false
+    b.fake.system.fleetHttp = async (req) => {
+      const response = await http(req)
+      if (req.path === '/v1/fleet/leave' && !lost) {
+        lost = true
+        throw new HobbyError('runtime_unavailable', 'socket hang up (fake)')
+      }
+      return response
+    }
+    await assert.rejects(leaveFleet(b.ctx), /could not ask the authority/)
+    // A second request that queued behind the first on the voter lock: its
+    // certificate was checked against the document that still listed it.
+    const again = await leaveMember(f.ctx, b.id, {})
+    assert.equal(again.status, 200)
+    assert.deepEqual([(again.body as { left: boolean }).left, (again.body as { node: string }).node], [true, b.id])
+    assert.equal((again.body as { document: string }).document, (await authorityDocument(f.ctx)).jwt)
+    // A node that never left gets no such answer.
+    await assert.rejects(leaveMember(f.ctx, 'node-00000000-0000-4000-8000-000000000000', {}), /is not a data node of this fleet/)
+    // And once the leave is finished and the mesh closed, it is the same.
+    await finishRemovals(f.ctx)
+    assert.equal((await leaveMember(f.ctx, b.id, {})).status, 200)
+  })
+})
+
+test('S8: "already out" is read from what the listener says of the certificate, not from the words of a message', async () => {
+  await withFleet(async (f) => {
+    await join_(f, 'box-a', '100.64.0.2')
+    const b = await join_(f, 'box-b', '100.64.0.3')
+    const layout = fleetLayout(b.ctx.paths.fleetDir)
+    const client = { certPem: readFileSync(join(layout.certsDir, 'node-client.crt'), 'utf8'), keyPem: '' }
+    // Some other 403 whose words happen to say "revoked".
+    const http = b.fake.system.fleetHttp
+    b.fake.system.fleetHttp = async (req) => (req.path === '/v1/fleet/leave' ? { status: 403, body: { error: { code: 'forbidden', message: 'the proxy in front revoked this request' } } } : http(req))
+    await assert.rejects(leaveFleet(b.ctx), /the authority did not take this box out/)
+    assert.ok(existsSync(b.ctx.paths.fleetDir))
+    b.fake.system.fleetHttp = http
+
+    // The listener's own refusal of a revoked certificate says which it is.
+    await removeNode(f.ctx, 'box-b')
+    const refused = await dispatchFleetCall(
+      [...FLEET_ROUTES, ...authorityRoutes(f.ctx)],
+      { method: 'POST', path: '/v1/fleet/leave', peer: await peerOf({ host: AUTHORITY_IP, port: 7438, method: 'POST', path: '/v1/fleet/leave', caPem: fleetCaPem(f.ctx), expect: 'authority', client }, fleetCaPem(f.ctx)), remoteAddress: b.ip, body: {} },
+      await authorityDocument(f.ctx),
+      'authority'
+    )
+    assert.equal(refused.status, 403)
+    assert.equal((refused.body as { error: { certificate?: string } }).error.certificate, 'revoked')
+  })
+})
+
 
 void hobby

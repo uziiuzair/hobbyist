@@ -80,7 +80,11 @@ export interface FleetCaller {
   fingerprint: string
 }
 
-export type CallerCheck = { ok: true; caller: FleetCaller } | { ok: false; status: 401 | 403; message: string }
+// `certificate` says, for a caller to act on, that the certificate chains to
+// this fleet's CA and the document no longer knows it: revoked, or listed
+// for no member. A node that asked to leave reads its own being out from
+// that (leave.ts), not from the words of `message`.
+export type CallerCheck = { ok: true; caller: FleetCaller } | { ok: false; status: 401 | 403; message: string; certificate?: 'revoked' | 'unlisted' }
 
 const CLIENT_AUTH = '1.3.6.1.5.5.7.3.2'
 
@@ -94,11 +98,11 @@ export function identifyCaller(peer: PeerCertificate, document: FleetDocument): 
   }
   const fingerprint = createHash('sha256').update(peer.der).digest('hex')
   if (document.revoked.some((r) => r.fingerprint === fingerprint)) {
-    return { ok: false, status: 403, message: 'that certificate has been revoked' }
+    return { ok: false, status: 403, message: 'that certificate has been revoked', certificate: 'revoked' }
   }
   const member: FleetMember | undefined = document.members.find((m) => m.certFingerprints.includes(fingerprint))
   if (member === undefined) {
-    return { ok: false, status: 403, message: 'that certificate is not listed for any member of the fleet' }
+    return { ok: false, status: 403, message: 'that certificate is not listed for any member of the fleet', certificate: 'unlisted' }
   }
   let certificate: x509.X509Certificate
   try {
@@ -253,7 +257,11 @@ export async function dispatchFleetCall(
       return await found.route.handler({ document, self, remoteAddress: call.remoteAddress }, call.body, params)
     }
     const who = identifyCaller(call.peer, document.document)
-    if (!who.ok) return errorResult(who.status, who.status === 401 ? 'unauthenticated' : 'forbidden', who.message)
+    if (!who.ok) {
+      const refused = errorResult(who.status, who.status === 401 ? 'unauthenticated' : 'forbidden', who.message)
+      if (who.certificate !== undefined) (refused.body as { error: { certificate?: string } }).error.certificate = who.certificate
+      return refused
+    }
     if (found === null) return errorResult(404, 'not_found', `unknown route: ${call.method} ${url.pathname}`)
     if (found.route.access === 'authority' && who.caller.node !== AUTHORITY_NODE_ID) {
       return errorResult(403, 'forbidden', 'only the authority may call this')

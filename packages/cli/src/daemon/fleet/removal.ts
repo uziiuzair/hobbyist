@@ -438,6 +438,9 @@ async function runSteps(a: Authority, record: RemovalRecord, notes: string[], un
     } catch (err) {
       record.waiting = `${step}: ${reason(err)}`
       saveRecord(a.paths, record)
+      // A document already written is not kept from the nodes by a later
+      // step failing.
+      if (run.document !== null) await pushDocument(a, run.document).catch(() => [])
       throw err
     }
     record.done = [...record.done, step]
@@ -581,12 +584,35 @@ function scheduleFinish(ctx: DaemonContext, a: Authority): void {
 
 // `POST /v1/fleet/leave` on the authority's fleet listener, from the node
 // that is leaving, by its client certificate.
+//
+// Once the document step has taken the node out, the answer is always that
+// it is out, with the document as proof: a later step that fails (the peer
+// list, the voters) is the sweep's to finish and is said in a note, and a
+// request that got past the certificate check before the document changed
+// (it queued on the voter lock behind the first) is answered the same
+// again. Telling a node whose certificate is revoked that it is "still a
+// member" would leave it nothing to do but `--force`.
 export async function leaveMember(ctx: DaemonContext, nodeId: string, body: unknown): Promise<RouteResult> {
   const dropIdentity = typeof body === 'object' && body !== null && (body as { dropIdentity?: unknown }).dropIdentity === true
   return withVoterLock(async () => {
     const a = authorityOf(ctx)
+    const answer = async (record: RemovalRecord, notes: string[]): Promise<RouteResult> => {
+      if (record.kind === 'leave' && record.finishedAt === undefined) {
+        // From here the node is sent its answer, and its Headscale node is
+        // left alone for the grace after it.
+        record.answeredAt = new Date().toISOString()
+        saveRecord(a.paths, record)
+        scheduleFinish(ctx, a)
+      }
+      const out: LeaveAnswer = { left: true, node: nodeId, document: (await currentDocument(a)).jwt, replacedBy: record.replacedBy ?? null, alsoDemoted: record.alsoDemoted ?? [], notes }
+      return { status: 200, body: out }
+    }
     const document = (await currentDocument(a)).document
     const member = document.members.find((m) => m.id === nodeId)
+    if (member === undefined) {
+      const before = [...readRemovals(a.paths)].reverse().find((r) => r.id === nodeId && r.done.includes('document'))
+      if (before !== undefined) return answer(before, ['the authority had taken this box out already'])
+    }
     if (member === undefined || member.role === 'authority') throw new HobbyError('conflict', `${nodeId} is not a data node of this fleet`)
     if (document.identity !== null && document.identity.node === nodeId && !dropIdentity) {
       throw new HobbyError(
@@ -599,21 +625,19 @@ export async function leaveMember(ctx: DaemonContext, nodeId: string, body: unkn
     if (record === undefined) record = newRecord(member, 'leave', dropIdentity)
     saveRecord(a.paths, record)
     const notes: string[] = []
-    if (record.kind === 'leave') {
-      await settleVoterChange(ctx, a, notes)
-      await runSteps(a, record, notes, 'mesh')
-      // From here the node is sent its answer, and its Headscale node is
-      // left alone for the grace after it.
-      record.answeredAt = new Date().toISOString()
-      saveRecord(a.paths, record)
-      scheduleFinish(ctx, a)
-    } else {
-      // The operator began a `remove` of this node, and it is still here.
-      await runSteps(a, record, notes)
+    try {
+      if (record.kind === 'leave') {
+        await settleVoterChange(ctx, a, notes)
+        await runSteps(a, record, notes, 'mesh')
+      } else {
+        // The operator began a `remove` of this node, and it is still here.
+        await runSteps(a, record, notes)
+      }
+    } catch (err) {
+      if (!record.done.includes('document')) throw err
+      notes.push(`the authority has taken this box out and still has to finish: ${record.waiting ?? reason(err)}. It tries again every minute, and \`hobby fleet status\` on it says how far it is`)
     }
-    const after = await currentDocument(a)
-    const answer: LeaveAnswer = { left: true, node: nodeId, document: after.jwt, replacedBy: record.replacedBy ?? null, alsoDemoted: record.alsoDemoted ?? [], notes }
-    return { status: 200, body: answer }
+    return answer(record, notes)
   })
 }
 
