@@ -755,3 +755,20 @@ test('the invite\'s pre-auth key is never an argument of tailscale up, and never
     assert.equal(String(err.hint ?? '').includes(authKey), false)
   })
 })
+
+// The review of 2026-12-24, M9.
+test('a signing request whose key is not ECDSA P-256 is refused before the invite is claimed, so the invite still works', async () => {
+  await withAuthority(async (a) => {
+    const token = await invite(a)
+    await onMesh(a, token, '100.64.0.21')
+    const good = await requests()
+    const p384 = await webcrypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-384' }, true, ['sign', 'verify'])
+    const odd = (
+      await x509.Pkcs10CertificateRequestGenerator.create({ name: 'CN=odd', keys: p384, signingAlgorithm: { name: 'ECDSA', hash: 'SHA-384' } })
+    ).toString('pem')
+    await rejects(claimJoin(a.ctx, '100.64.0.21', joinBody(token, { client: odd, listener: good.listener })), /P-256/)
+    assert.equal(readInvites(a.ctx.paths)[0]?.state, 'open')
+    const res = await claimJoin(a.ctx, '100.64.0.21', joinBody(token, good))
+    assert.equal(res.status, 200, JSON.stringify(res.body))
+  })
+})

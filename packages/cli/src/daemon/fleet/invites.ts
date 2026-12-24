@@ -268,6 +268,13 @@ async function requestKey(pem: string, which: string): Promise<string> {
     throw new HobbyError('usage', `the ${which} signing request is not PKCS#10`)
   }
   if (!(await request.verify())) throw new HobbyError('usage', `the ${which} signing request is not signed by the key it carries`)
+  // Here, before the invite is claimed: found only at signing, a key of
+  // another kind left the invite `claimed` for good with nothing signed (the
+  // review of 2026-12-24, M9).
+  const algorithm = request.publicKey.algorithm as { name?: string; namedCurve?: string }
+  if (algorithm.name !== 'ECDSA' || algorithm.namedCurve !== 'P-256') {
+    throw new HobbyError('usage', `every leaf certificate is ECDSA P-256, and the key of the ${which} signing request is not`)
+  }
   return createHash('sha256').update(new Uint8Array(request.publicKey.rawData)).digest('hex')
 }
 
