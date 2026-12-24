@@ -1902,7 +1902,7 @@ above, each item says what changes; the accepted decisions stay.
     one member rewriting one key could fill the backend, after which etcd
     raises NOSPACE and the whole cluster refuses writes until someone
     disarms it by hand (`scripts/fleet-f0/47-etcd-nospace.sh`, against
-    v3.6.17: 153 writes of 100 kB to one key filled a 16 MiB quota).
+    v3.6.17: about 150 writes of 100 kB to one key filled a 16 MiB quota).
     `etcd-config.ts` `renderEtcdEnv` now sets
     `ETCD_AUTO_COMPACTION_MODE=revision` and
     `ETCD_AUTO_COMPACTION_RETENTION=1000`. By revision and not by time
